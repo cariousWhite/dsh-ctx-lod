@@ -1,0 +1,6 @@
+# TEST-ENVIRONMENT ONLY.
+# Pass this as an extra --patch overlay to an isolated profile; do not copy it
+# into the real desktop profile. It changes no folding policy.
+- id: ctxlod
+  config:
+    enableExpTools: true

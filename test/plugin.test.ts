@@ -124,6 +124,25 @@ describe('Cordis host entry', () => {
     }
   })
 
+  it('registers the read-only experiment tool only when enableExpTools is true', () => {
+    const off = createPluginContext()
+    apply(off.ctx, {})
+    expect(off.tools.map(tool => tool.name)).toEqual(['ctx_recall'])
+    off.ctx.dispose()
+
+    const on = createPluginContext()
+    expect(() => apply(on.ctx, { enableExpTools: true })).not.toThrow()
+    expect(on.tools.map(tool => tool.name)).toEqual(['ctx_recall', 'ctx_exp_turn_summary'])
+    expect(on.sections).toHaveLength(1)
+    on.ctx.dispose()
+    expect(on.tools).toEqual([])
+    expect(on.sections).toEqual([])
+
+    const rejected = createPluginContext()
+    expect(() => apply(rejected.ctx, { enableExpTools: 'yes' } as never)).toThrow(RangeError)
+    expect(rejected.tools).toEqual([])
+  })
+
   it('registers the single ctx_recall tool and static prompt section', () => {
     const { ctx, tools, sections } = createPluginContext()
     apply(ctx, {})

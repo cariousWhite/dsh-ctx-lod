@@ -170,5 +170,6 @@ declare module '@deepseek-ai/dsh-session/types' {
 declare module '@deepseek-ai/dsh-llm/types' {
   interface LlmRequestPurposeMap {
     'ctxlod-lod2': true
+    'ctxlod-exp-turn-summary': true
   }
 }

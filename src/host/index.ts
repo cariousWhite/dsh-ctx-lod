@@ -17,6 +17,7 @@ import { registerRecallPrompt } from './prompt.js'
 import { createRecallTool } from './recall.js'
 import { Orchestrator } from './orchestrator.js'
 import { Lod2Baker } from './baker.js'
+import { createExpTurnSummaryTool } from './exp-turn-summary.js'
 
 export const name = 'ctxlod'
 export const inject = ['tools', 'systemPrompt', 'sessions', 'agents', 'llm'] as const
@@ -28,12 +29,15 @@ export interface Config {
   readonly summaryProvider?: string
   /** Optional explicit summary model; must be paired with summaryProvider. */
   readonly summaryModel?: string
+  /** Opt-in read-only experiment tool. Off by default; never changes fold policy. */
+  readonly enableExpTools?: boolean
 }
 
 interface NormalizedConfig {
   readonly mode: 'default'
   readonly summaryProvider?: string
   readonly summaryModel?: string
+  readonly enableExpTools?: true
 }
 
 function normalizedConfig(config: Config): NormalizedConfig {
@@ -41,7 +45,7 @@ function normalizedConfig(config: Config): NormalizedConfig {
     throw new RangeError('dsh-ctx-lod: config must be an object')
   }
   for (const key of Object.keys(config)) {
-    if (key !== 'mode' && key !== 'summaryProvider' && key !== 'summaryModel') {
+    if (key !== 'mode' && key !== 'summaryProvider' && key !== 'summaryModel' && key !== 'enableExpTools') {
       throw new RangeError('dsh-ctx-lod: unsupported config key "' + key + '"')
     }
   }
@@ -56,6 +60,9 @@ function normalizedConfig(config: Config): NormalizedConfig {
     || typeof config.summaryModel !== 'string' || config.summaryModel.trim().length === 0)) {
     throw new RangeError('dsh-ctx-lod: summaryProvider and summaryModel must be non-empty strings')
   }
+  if (config.enableExpTools !== undefined && typeof config.enableExpTools !== 'boolean') {
+    throw new RangeError('dsh-ctx-lod: enableExpTools must be a boolean')
+  }
   return {
     mode,
     ...(hasProvider
@@ -64,6 +71,7 @@ function normalizedConfig(config: Config): NormalizedConfig {
           summaryModel: (config.summaryModel as string).trim(),
         }
       : {}),
+    ...(config.enableExpTools === true ? { enableExpTools: true as const } : {}),
   }
 }
 
@@ -73,7 +81,17 @@ export function apply(ctx: Context, config: Config = {}): void {
   assertCompactionAutoDisabled(ctx.get('compaction'))
 
   const resolvedConfig = normalizedConfig(config)
-  const configHash = computeConfigHash(resolvedConfig)
+  // Experimental tool visibility is not a folding policy. Keeping it out of the
+  // config hash avoids changing managed-session markers merely by switching it on.
+  const configHash = computeConfigHash({
+    mode: resolvedConfig.mode,
+    ...(resolvedConfig.summaryProvider === undefined || resolvedConfig.summaryModel === undefined
+      ? {}
+      : {
+          summaryProvider: resolvedConfig.summaryProvider,
+          summaryModel: resolvedConfig.summaryModel,
+        }),
+  })
   const guard = new SessionGuard({
     configHash,
     logger: ctx.logger,
@@ -104,6 +122,12 @@ export function apply(ctx: Context, config: Config = {}): void {
       orchestrator.recordRecall(session, returnedSeqs)
     },
   })), 'ctxlod.ctx_recall'))
+  if (resolvedConfig.enableExpTools === true) {
+    disposers.push(ctx.effect(() => ctx.tools.register(createExpTurnSummaryTool({
+      llm: ctx.llm,
+      getMessageProjections: () => ctx.sessions.messageProjections,
+    })), 'ctxlod.ctx_exp_turn_summary'))
+  }
   disposers.push(registerRecallPrompt(ctx, session => guard.isManaged(session)))
   guard.attach(ctx)
   orchestrator.attach(ctx)
@@ -147,6 +171,7 @@ export * from './recall.js'
 export * from './commit.js'
 export * from './orchestrator.js'
 export * from './baker.js'
+export * from './exp-turn-summary.js'
 export * from '../core/solver.js'
 export * from '../core/token-calibrator.js'
 export * from '../core/lod1.js'
