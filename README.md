@@ -37,20 +37,17 @@ Experiment A is local and deterministic: it reports three-class token estimates 
 
 The tool never appends to the Session, never writes `plugin:` records, never replaces a surface node, and never executes a returned tool call. DSH `0.3.0-rc.2` has no `toolChoice` field on `LlmCallConfig`/`GenerateOptions` (and the DeepSeek adapter serializes no `tool_choice`), so the original `tools` array is kept for the hot prefix and any model-returned tool-call block is rejected as an invalid summary instead of being dispatched.
 
-### Safe test-profile loading
+### Enabling for a fork test
 
-1. Build the local bundle with `npm run build`; do not install it into the real `desktop` profile.
-2. Use a disposable test profile and, for maximum isolation, a copied test `DSH_HOME`/session store containing a **fork** of the target session. Install the local directory as a plugin in that test profile only.
-3. Add the opt-in overlay only to that test profile (or pass it as a launcher overlay):
+The tool is opt-in. Install the local bundle in the profile you use for the test, then add the following to that profile's `cordis.patch.yml` (or pass the repository's `experiments/enable-exp-tools.patch.yml` as a launcher `--patch` overlay):
 
-   ```yaml
-   - id: ctxlod
-     config:
-       enableExpTools: true
-   ```
+```yaml
+- id: ctxlod
+  config:
+    enableExpTools: true
+```
 
-   The repository carries the same overlay at `experiments/enable-exp-tools.patch.yml`, intended to be passed with the DSH launcher's `--patch` flag (or copied only into the test profile's own patch layer).
-4. Restart/reload the test profile, confirm the model has `ctx_exp_turn_summary`, then fork the target conversation and call it there. Start with `{"runLlm": false}` to confirm the selected boundary and statistics; rerun with defaults to make the single self-summary call. Never expose this setting to the real desktop profile or its real sessions.
+Reload or restart, then confirm `ctx_exp_turn_summary` is exposed. Existing conversational sessions remain legacy with zero automatic folds or state-marker writes; the globally registered experiment tool is usable from their fork. In the fork, call with `{"runLlm": false}` first and record `target.turnIndex`. A completed dry-run turn becomes the latest ended turn, so pass that explicit `turnIndex` (or its `startSeq`/`endSeq`) to the real call rather than `{}`.
 
 ## Deferred, non-blocking
 
