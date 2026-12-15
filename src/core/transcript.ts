@@ -1,0 +1,409 @@
+/**
+ * Deterministic LOD1 transcript builder. Preserves human/assistant/subagent and
+ * outbound prompt bodies verbatim while stripping only bounded known wrappers.
+ * Mechanical tool outcomes are delegated to ToolAnchorBuilder.
+ */
+
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { estimateTokens } from './tokens.js'
+import {
+  MESSAGE_TOOLS,
+  ToolAnchorBuilder,
+} from './tools-anchor.js'
+
+export interface OmittedMetrics {
+  reasoningTokens: number
+  toolArgsTokens: number
+  toolOutTokens: number
+  imageCount: number
+}
+
+export interface TranscriptImage {
+  readonly seq: number
+  readonly attachmentId: string
+  readonly mediaType: string
+  readonly name?: string
+}
+
+export interface TranscriptBuild {
+  readonly lines: string[]
+  readonly images: TranscriptImage[]
+  readonly metrics: OmittedMetrics
+}
+
+/** Periodic injected reminders are omitted from LOD1 body; other contexts keep anchors. */
+export const PERIODIC_REMINDER_KINDS: ReadonlySet<string> = new Set([
+  'time-context',
+  'runtime-context',
+  'ptc-mode',
+  'repeat-tool-reminder',
+  'todo-reminder',
+  'latest-reminder',
+  'skill-catalog',
+])
+
+/**
+ * Bounded wrapper trailer removal: anchored to the very end, one line, at most
+ * 300 non-newline chars after a short lead. Never uses a greedy [\s\S]* matcher.
+ */
+export const DELEGATION_TRAILER = /(?:\r?\n){1,2}(?:When you finish[^\n]{0,260}(?:send_message|report|reply|respond)[^\n]{0,40}|Use [\x60]?send_message[\x60]?[^\n]{0,300}|You can reply[^\n]{0,300}|To reply[^\n]{0,300}|Reply (?:to|using)[^\n]{0,300})\s*$/i
+
+export const AGENT_MESSAGE_PREFIX = /^Agent (.+?) sent a message:[ \t]*(?:\r?\n)?/
+export const SUBAGENT_SETTLED_PREFIX = /^Background subagent (.+?) (?:finished|was stopped|ran out of room|declined|failed|ended)\b[^\n]*(?:(?:\r?\n)+|$)/
+export const CLOSING_MESSAGE_LABEL = /^(?:\s*\r?\n)*[ \t]*Its closing message:[ \t]*(?:\r?\n)?/
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function oneLine(text: string, maxChars = 160): string {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  return clean.length <= maxChars ? clean : clean.slice(0, Math.max(0, maxChars - 1)) + '…'
+}
+
+function textStrings(blocks: readonly unknown[]): string[] {
+  const texts: string[] = []
+  for (const block of blocks) {
+    if (isRecord(block) && block.type === 'text' && typeof block.text === 'string') texts.push(block.text)
+  }
+  return texts
+}
+
+function joinTextBlocks(texts: readonly string[]): string {
+  return texts.join('\n')
+}
+
+function blockDigest(blocks: readonly unknown[]): string {
+  const parts: string[] = []
+  for (const block of blocks) {
+    if (!isRecord(block)) continue
+    const type = typeof block.type === 'string' ? block.type : 'unknown'
+    if (type === 'tool-addition' || type === 'tool-removal') {
+      parts.push(type + ':' + String(block.toolName ?? '?'))
+    } else if (type === 'tool-call') {
+      parts.push('tool-call:' + String(block.name ?? '?'))
+    } else {
+      parts.push(type)
+    }
+  }
+  return parts.join(',') || 'empty'
+}
+
+export function stripAgentMessage(blocks: readonly unknown[]): { name: string; text: string } {
+  const texts = textStrings(blocks)
+  let name = 'agent'
+  const first = texts[0]
+  if (first !== undefined) {
+    const match = AGENT_MESSAGE_PREFIX.exec(first)
+    if (match !== null) {
+      name = (match[1] ?? 'agent').trim() || 'agent'
+      const rest = first.slice(match[0].length)
+      if (rest.trim().length === 0) texts.shift()
+      else texts[0] = rest
+    }
+  }
+  let text = joinTextBlocks(texts)
+  text = text.replace(DELEGATION_TRAILER, '')
+  return { name, text }
+}
+
+export function stripSubagentSettlement(blocks: readonly unknown[], fallbackName = 'subagent'): { name: string; text: string } {
+  const texts = textStrings(blocks)
+  let name: string | undefined
+  const first = texts[0]
+  if (first !== undefined) {
+    const match = SUBAGENT_SETTLED_PREFIX.exec(first)
+    if (match !== null) {
+      name = (match[1] ?? '').trim()
+      const rest = first.slice(match[0].length)
+      if (rest.trim().length === 0) texts.shift()
+      else texts[0] = rest
+    }
+  }
+  let closingLabelStripped = false
+  for (let index = 0; index < texts.length; index += 1) {
+    const current = texts[index]!
+    if (current.trim() === 'Its closing message:') {
+      texts.splice(index, 1)
+      closingLabelStripped = true
+      break
+    }
+    if (CLOSING_MESSAGE_LABEL.test(current)) {
+      texts[index] = current.replace(CLOSING_MESSAGE_LABEL, '')
+      closingLabelStripped = true
+      break
+    }
+  }
+  if (!closingLabelStripped) {
+    // No label present: preserve all remaining text exactly.
+  }
+  return { name: name !== undefined && name.length > 0 ? name : fallbackName, text: joinTextBlocks(texts) }
+}
+
+function contentOfMessage(data: unknown): readonly unknown[] {
+  if (!isRecord(data)) return []
+  if (Array.isArray(data.content)) return data.content
+  if (isRecord(data.message) && Array.isArray(data.message.content)) return data.message.content
+  return []
+}
+
+function userContent(data: unknown): readonly unknown[] {
+  if (!isRecord(data) || !Array.isArray(data.content)) return []
+  return data.content
+}
+
+function userSource(data: unknown): Record<string, unknown> {
+  if (!isRecord(data) || !isRecord(data.source)) return {}
+  return data.source
+}
+
+function sourceKindOf(source: Record<string, unknown>): string | undefined {
+  return typeof source.kind === 'string' ? source.kind : undefined
+}
+
+function reasoningTokensOf(blocks: readonly unknown[]): number {
+  let total = 0
+  for (const block of blocks) {
+    if (isRecord(block) && block.type === 'reasoning' && typeof block.text === 'string') total += estimateTokens(block.text)
+  }
+  return total
+}
+
+function resultCallIdOf(event: SessionEvent): string | undefined {
+  if (event.type !== 'tool/result') return undefined
+  const data = event.data as unknown
+  if (!isRecord(data) || !isRecord(data.message)) return undefined
+  if (typeof data.message.toolCallId === 'string' && data.message.toolCallId.length > 0) return data.message.toolCallId
+  if (isRecord(data.message.source) && typeof data.message.source.callId === 'string' && data.message.source.callId.length > 0) {
+    return data.message.source.callId
+  }
+  return undefined
+}
+
+function isErrorResultOf(event: SessionEvent): boolean {
+  if (event.type !== 'tool/result') return false
+  const data = event.data as unknown
+  return isRecord(data) && isRecord(data.message) && data.message.isError === true
+}
+
+function toolCallData(event: SessionEvent): { name: string; callId?: string; arguments: string } {
+  const data = (event.type === 'tool/call' ? event.data : {}) as unknown
+  if (!isRecord(data)) return { name: 'tool', arguments: '' }
+  return {
+    name: typeof data.name === 'string' && data.name.length > 0 ? data.name : 'tool',
+    ...(typeof data.callId === 'string' ? { callId: data.callId } : {}),
+    arguments: typeof data.arguments === 'string' ? data.arguments : JSON.stringify(data.arguments ?? ''),
+  }
+}
+
+function parseArgs(argumentsRaw: string): Record<string, unknown> {
+  try {
+    const parsed: unknown = JSON.parse(argumentsRaw)
+    return isRecord(parsed) ? parsed : {}
+  } catch {
+    return {}
+  }
+}
+
+function argText(args: Record<string, unknown>, key: string): string | undefined {
+  const value = args[key]
+  return typeof value === 'string' ? value : undefined
+}
+
+function imagePlaceholder(image: TranscriptImage): string {
+  return '[image seq=' + String(image.seq) + ' attachmentId="' + image.attachmentId + '" mime="'
+    + image.mediaType + '" | omitted; ctx_recall(seq=' + String(image.seq) + ')]'
+}
+
+function contextAnchor(seq: number, kind: string, source: Record<string, unknown>): string {
+  const summary = typeof source.summary === 'string' ? ' summary="' + oneLine(source.summary, 160) + '"' : ''
+  const form = typeof source.form === 'string' ? ' form=' + source.form : ''
+  return '[Context#' + String(seq) + ' kind=' + oneLine(kind, 80) + form + summary + ' | anchor]'
+}
+
+/**
+ * Build ordered LOD1 body lines from raw events already selected by sourceSpans.
+ * Input order must be ascending seq and contain each selected raw event once.
+ */
+export function buildTranscript(events: readonly SessionEvent[]): TranscriptBuild {
+  const lines: string[] = []
+  const anchors = new ToolAnchorBuilder()
+  const metrics: OmittedMetrics = { reasoningTokens: 0, toolArgsTokens: 0, toolOutTokens: 0, imageCount: 0 }
+  const imageSeen = new Set<string>()
+  const images: TranscriptImage[] = []
+  const failureWatchedCalls = new Map<string, { name: string; seq: number }>()
+
+  const collectImages = (blocks: readonly unknown[], seq: number): void => {
+    for (const block of blocks) {
+      if (!isRecord(block) || block.type !== 'image') continue
+      metrics.imageCount += 1
+      if (!isRecord(block.attachment)) continue
+      const attachmentId = block.attachment.attachmentId
+      const mediaType = block.attachment.mediaType
+      if (typeof attachmentId !== 'string' || typeof mediaType !== 'string' || attachmentId.length === 0) continue
+      if (imageSeen.has(attachmentId)) continue
+      imageSeen.add(attachmentId)
+      images.push({
+        seq,
+        attachmentId,
+        mediaType,
+        ...(typeof block.attachment.name === 'string' ? { name: block.attachment.name } : {}),
+      })
+    }
+  }
+
+  const flushOpsBeforeMessage = (): void => {
+    const produced = anchors.flushOps()
+    if (produced.length > 0) lines.push(...produced)
+  }
+
+  const pushLabeled = (label: string, text: string): void => {
+    flushOpsBeforeMessage()
+    lines.push(text.length > 0 ? label + '\n' + text : label)
+  }
+
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index]!
+    const seq = Number(event.seq)
+    const type = event.type
+
+    if (type === 'assistant/message') {
+      const blocks = contentOfMessage(event.data as unknown)
+      collectImages(blocks, seq)
+      metrics.reasoningTokens += reasoningTokensOf(blocks)
+      const text = joinTextBlocks(textStrings(blocks))
+      if (text.length > 0) pushLabeled('[Assistant#' + String(seq) + ']', text)
+      continue
+    }
+
+    if (type === 'user/message') {
+      const blocks = userContent(event.data as unknown)
+      collectImages(blocks, seq)
+      metrics.reasoningTokens += reasoningTokensOf(blocks)
+      const source = userSource(event.data as unknown)
+      const kind = sourceKindOf(source)
+      if (kind !== undefined && PERIODIC_REMINDER_KINDS.has(kind)) continue
+      if (kind === undefined || kind === 'user') {
+        pushLabeled('[User#' + String(seq) + ']', joinTextBlocks(textStrings(blocks)))
+        continue
+      }
+      if (kind === 'agent-message') {
+        const stripped = stripAgentMessage(blocks)
+        pushLabeled('[From-Agent#' + String(seq) + ' ' + oneLine(stripped.name, 60) + ']', stripped.text)
+        continue
+      }
+      if (kind === 'subagent-settled') {
+        const fallback = typeof source.senderSessionId === 'string' ? source.senderSessionId : 'subagent'
+        const stripped = stripSubagentSettlement(blocks, fallback)
+        pushLabeled('[Subagent#' + String(seq) + ' ' + oneLine(stripped.name, 60) + ']', stripped.text)
+        continue
+      }
+      if (kind === 'skill-invocation') {
+        flushOpsBeforeMessage()
+        const name = typeof source.name === 'string' ? source.name : 'skill'
+        lines.push('[Skill-Invocation#' + String(seq) + ' name=' + oneLine(name, 80) + ' | anchor; ctx_recall(seq=' + String(seq) + ')]')
+        continue
+      }
+      const surfaceOp = (event as unknown as { surfaceOp?: unknown }).surfaceOp
+      if (surfaceOp !== null && typeof surfaceOp === 'object') {
+        // A foreign replacement (e.g. a host compaction checkpoint) is kept as
+        // an opaque, fully readable context body; never expand its shadowed seqs.
+        pushLabeled('[Context#' + String(seq) + ' kind=' + oneLine(kind, 80) + ' | opaque replacement]', joinTextBlocks(textStrings(blocks)))
+        continue
+      }
+      flushOpsBeforeMessage()
+      lines.push(contextAnchor(seq, kind, source))
+      continue
+    }
+
+    if (type === 'system/message' || type === 'developer/message') {
+      const blocks = contentOfMessage(event.data as unknown)
+      collectImages(blocks, seq)
+      metrics.reasoningTokens += reasoningTokensOf(blocks)
+      const data = event.data as unknown
+      const msg = isRecord(data) && isRecord(data.message) ? data.message : {}
+      const source = isRecord(msg.source) ? msg.source : {}
+      const kind = typeof source.kind === 'string' ? source.kind : 'unknown'
+      flushOpsBeforeMessage()
+      lines.push('[' + (type === 'developer/message' ? 'Developer' : 'System') + '#' + String(seq)
+        + ' source=' + oneLine(kind, 60) + ' blocks=' + blockDigest(blocks)
+        + ' | anchor; ctx_recall(seq=' + String(seq) + ')]')
+      continue
+    }
+
+    if (type === 'tool/call') {
+      const call = toolCallData(event)
+      const args = parseArgs(call.arguments)
+      if (MESSAGE_TOOLS.has(call.name)) {
+        if (call.name === 'subagent' || call.name === 'subagent_fork') {
+          const name = argText(args, 'name') ?? argText(args, 'description') ?? 'subagent'
+          const prompt = argText(args, 'prompt') ?? call.arguments
+          pushLabeled('[To-Subagent#' + String(seq) + ' ' + oneLine(name, 80) + ']', prompt)
+          if (call.callId !== undefined) failureWatchedCalls.set(call.callId, { name: call.name, seq })
+          continue
+        }
+        if (call.name === 'send_message') {
+          const name = argText(args, 'agent') ?? argText(args, 'recipient') ?? argText(args, 'to') ?? 'agent'
+          const message = argText(args, 'message') ?? call.arguments
+          pushLabeled('[To-Agent#' + String(seq) + ' ' + oneLine(name, 80) + ']', message)
+          if (call.callId !== undefined) failureWatchedCalls.set(call.callId, { name: call.name, seq })
+          continue
+        }
+        if (call.name === 'schedule_create') {
+          const title = argText(args, 'title') ?? 'schedule'
+          const prompt = argText(args, 'prompt') ?? call.arguments
+          pushLabeled('[To-Schedule#' + String(seq) + ' ' + oneLine(title, 100) + ']', prompt)
+          if (call.callId !== undefined) failureWatchedCalls.set(call.callId, { name: call.name, seq })
+          continue
+        }
+      }
+      metrics.toolArgsTokens += estimateTokens(call.arguments)
+      if (call.name === 'skill') {
+        flushOpsBeforeMessage()
+        const name = argText(args, 'name') ?? argText(args, 'skill') ?? 'skill'
+        lines.push('[Skill-Call#' + String(seq) + ' name=' + oneLine(name, 80) + ' | anchor; ctx_recall(seq=' + String(seq) + ')]')
+        if (call.callId !== undefined) failureWatchedCalls.set(call.callId, { name: call.name, seq })
+        continue
+      }
+      anchors.observeCall({
+        seq,
+        ...(call.callId === undefined ? {} : { callId: call.callId }),
+        name: call.name,
+        arguments: call.arguments,
+      })
+      continue
+    }
+
+    if (type === 'tool/result') {
+      const blocks = contentOfMessage(event.data as unknown)
+      collectImages(blocks, seq)
+      metrics.reasoningTokens += reasoningTokensOf(blocks)
+      metrics.toolOutTokens += estimateTokens(joinTextBlocks(textStrings(blocks)))
+      const resultCallId = resultCallIdOf(event)
+      if (isErrorResultOf(event) && resultCallId !== undefined) {
+        const watched = failureWatchedCalls.get(resultCallId)
+        if (watched !== undefined) {
+          flushOpsBeforeMessage()
+          lines.push('[Tool-Failure#' + String(seq) + '] callSeq=' + String(watched.seq)
+            + ' name=' + watched.name + ' isError=true | ctx_recall(seq=' + String(seq) + ')')
+        }
+      }
+      anchors.observeResult({
+        seq,
+        ...(resultCallId === undefined ? {} : { callId: resultCallId }),
+        isError: isErrorResultOf(event),
+      })
+      continue
+    }
+  }
+
+  lines.push(...anchors.finish().lines)
+  if (images.length > 0) {
+    lines.push('<images>')
+    for (const image of images) lines.push(imagePlaceholder(image))
+    lines.push('</images>')
+  }
+  return { lines, images, metrics }
+}
+
+export { imagePlaceholder }
