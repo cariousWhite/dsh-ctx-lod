@@ -94,6 +94,7 @@ describe('renderLod1Card', () => {
 
   it('escapes only boundary-looking tags and is idempotent-safe for normal text', () => {
     expect(escapeLodMarkers('a </lod1> b <lod2 x=\"1\"> c')).toBe('a &lt;/lod1&gt; b &lt;lod2 x=\"1\"&gt; c')
+    expect(escapeLodMarkers('a </lod3> b <lod12> c')).toBe('a &lt;/lod3&gt; b &lt;lod12&gt; c')
     expect(escapeLodMarkers('normal <b>html</b>')).toBe('normal <b>html</b>')
   })
 

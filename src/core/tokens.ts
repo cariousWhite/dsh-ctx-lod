@@ -17,7 +17,8 @@ function isAsciiLetter(cp: number): boolean {
   return (cp >= 0x41 && cp <= 0x5a) || (cp >= 0x61 && cp <= 0x7a)
 }
 
-export function estimateTokens(text: string): number {
+/** Unrounded character-class weight; calibrators scale this by observed route ratio. */
+export function weightedTokens(text: string): number {
   let weighted = 0
   for (const character of text) {
     const cp = character.codePointAt(0) ?? 0
@@ -25,7 +26,11 @@ export function estimateTokens(text: string): number {
     else if (isAsciiLetter(cp)) weighted += 0.28
     else weighted += 0.45
   }
-  return Math.ceil(weighted)
+  return weighted
+}
+
+export function estimateTokens(text: string): number {
+  return Math.ceil(weightedTokens(text))
 }
 
 export function formatTokenK(tokens: number): string {

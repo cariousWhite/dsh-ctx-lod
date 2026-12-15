@@ -241,6 +241,7 @@ export class MemorySessionData {
 
   get seq(): number { return this.events.length }
   get isEmpty(): boolean { return this.events.length === 0 }
+  getState(): undefined { return undefined }
   snapshotEvents(from = 0, to = this.events.length): AnyRecord[] { return this.events.slice(from, to) }
   async readEvents(from = 0, to = this.events.length): Promise<AnyRecord[]> { return this.events.slice(from, to) }
   append(events: AnyRecord[]): void { this.events.push(...events) }

@@ -90,7 +90,16 @@ describe('Cordis host entry', () => {
 
   it('declares the expected plugin name and required services', () => {
     expect(name).toBe('ctxlod')
-    expect(inject).toEqual(['tools', 'systemPrompt', 'sessions', 'agents'])
+    expect(inject).toEqual(['tools', 'systemPrompt', 'sessions', 'agents', 'llm'])
+  })
+
+  it('accepts the default recursive mode and rejects unsupported modes', () => {
+    const { ctx } = createPluginContext()
+    expect(() => apply(ctx, { mode: 'default' })).not.toThrow()
+    ctx.dispose()
+    const rejected = createPluginContext()
+    expect(() => apply(rejected.ctx, { mode: 'precision-first' as never })).toThrow(RangeError)
+    expect(rejected.tools).toEqual([])
   })
 
   it('registers the single ctx_recall tool and static prompt section', () => {

@@ -62,7 +62,11 @@ export function hasConversationHistory(events: readonly SessionEvent[]): boolean
 }
 
 export function findStateRecord(events: readonly SessionEvent[]): CtxlodStateRecord | undefined {
-  for (const event of events) {
+  // Append-only logs may carry several state markers after config changes.
+  // The latest valid record, not the first one, is authoritative.
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event === undefined) continue
     const record = pluginRecordOf(event)
     if (record?.type === STATE_RECORD_TYPE && isValidStateRecord(record.data)) return record.data
   }
@@ -189,6 +193,7 @@ export class SessionGuard {
   private readonly recallToolName: string
   private readonly createdWhileActive = new Set<string>()
   private readonly classes = new Map<string, SessionClassification>()
+  private readonly stateRecords = new Map<string, CtxlodStateRecord>()
   private readonly pending = new Map<string, Promise<SessionClassification>>()
   private readonly restrictions = new WeakMap<Agent, () => void>()
   private readonly restrictionDisposers = new Set<() => void>()
@@ -225,6 +230,8 @@ export class SessionGuard {
       const id = String(session.id)
       this.createdWhileActive.delete(id)
       this.classes.delete(id)
+      this.stateRecords.delete(id)
+      this.pending.delete(id)
     }))
   }
 
@@ -239,6 +246,11 @@ export class SessionGuard {
 
   classificationOf(session: Pick<Session, 'id'>): SessionClassification {
     return this.classes.get(String(session.id)) ?? 'unknown'
+  }
+
+  /** Last state marker read or written by this guard for a managed session. */
+  stateRecordOf(session: Pick<Session, 'id'>): CtxlodStateRecord | undefined {
+    return this.stateRecords.get(String(session.id))
   }
 
   async classify(
@@ -272,7 +284,9 @@ export class SessionGuard {
     }
     if (inactive()) return 'unknown'
 
-    if (findStateRecord(events) !== undefined) {
+    const stateRecord = findStateRecord(events)
+    if (stateRecord !== undefined) {
+      this.stateRecords.set(id, stateRecord)
       this.classes.set(id, 'managed')
       return 'managed'
     }
@@ -288,11 +302,13 @@ export class SessionGuard {
     // A new session gets its durable marker before any later restart can see it
     // as an unmarked old session. Failure degrades to in-memory management only.
     try {
-      await safeAppendLodRecord(session, {
+      const record: CtxlodStateRecord = {
         schemaVersion: 1,
         managed: true,
         activeConfigHash: this.configHash,
-      }, this.appendRecord)
+      }
+      await safeAppendLodRecord(session, record, this.appendRecord)
+      this.stateRecords.set(id, record)
     } catch (error: unknown) {
       if (inactive()) return 'unknown'
       this.logger.warn(`dsh-ctx-lod: could not persist state marker for session ${id}: ${error instanceof Error ? error.message : String(error)}`)
@@ -338,5 +354,6 @@ export class SessionGuard {
     this.restrictionDisposers.clear()
     this.createdWhileActive.clear()
     this.classes.clear()
+    this.stateRecords.clear()
   }
 }

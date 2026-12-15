@@ -1,0 +1,811 @@
+/**
+ * Multi-session lazy orchestration for Phase 3A.
+ *
+ * No global batch, timer, dialog, or rewriting of legacy sessions. A managed
+ * session is projected only in `agent/pre-step`, commits only at HWM, and
+ * refreshes calibration/cache state from successfully committed usage.
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import type { ModelSelection, PreStepDecision } from '@deepseek-ai/dsh-agent'
+import type {} from '@deepseek-ai/dsh-agent'
+import type {
+  GenerateOptions,
+  LlmRuntime,
+  TokenUsage,
+} from '@deepseek-ai/dsh-llm'
+import { isAgentLoopRequest } from '@deepseek-ai/dsh-llm'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-session'
+import type { Span } from '../core/spans.js'
+import {
+  isReplaceEvent,
+  normalizeSourceSpans,
+  ownFoldSourceOf,
+  planFoldSpan,
+} from '../core/spans.js'
+import { renderLod1Card, rawEventText } from '../core/lod1.js'
+import {
+  solve,
+  type PrebakeRequest,
+  type SolverBlock,
+  type SolverRules,
+} from '../core/solver.js'
+import { weightedTokens } from '../core/tokens.js'
+import {
+  TokenCalibrator,
+  type CalibratorTelemetry,
+  type TokenCalibratorOptions,
+} from '../core/token-calibrator.js'
+import {
+  lodLevelOfKind,
+  type CtxlodStateRecord,
+  type LodArtifact,
+} from '../types.js'
+import {
+  commitHigherLodFold,
+  commitLod1Fold,
+} from './commit.js'
+import {
+  safeAppendLodRecord,
+  type GuardLogger,
+  type SessionGuard,
+} from './guard.js'
+
+export const DEFAULT_TAIL_TURNS = 2
+const RAW_SURFACE_TYPES: ReadonlySet<string> = new Set([
+  'user/message',
+  'assistant/message',
+  'tool/result',
+  'developer/message',
+])
+
+type UnknownRecord = Record<string, unknown>
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function finiteNonNegative(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function positiveFinite(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+}
+
+interface TurnIndex {
+  readonly seqToTurn: ReadonlyMap<number, number>
+  readonly protectedRanges: readonly Span[]
+}
+
+function intersects(spans: readonly Span[], ranges: readonly Span[]): boolean {
+  return spans.some(([start, end]) =>
+    ranges.some(([rangeStart, rangeEnd]) => start <= rangeEnd && end >= rangeStart))
+}
+
+function readTurnIndex(
+  events: readonly SessionEvent[],
+  isForkChild: boolean,
+  tailTurns: number,
+  inheritedEventCount = 0,
+): TurnIndex {
+  // Key turns by their durable start seq, not by the loop's numeric label, so
+  // resumed/forked logs with overlapping labels can never merge two turns.
+  const turns = new Map<number, { startSeq: number; endSeq?: number }>()
+  const seqToTurn = new Map<number, number>()
+  let openTurn: number | undefined
+  for (let seq = 0; seq < events.length; seq += 1) {
+    const event = events[seq]
+    if (event === undefined) continue
+    if (event.type === 'turn/start') {
+      if (openTurn !== undefined) {
+        // A malformed/crash-orphaned open turn ends before the next start, so
+        // its missing turn/end can never protect the remainder of the session.
+        const previous = turns.get(openTurn)
+        if (previous !== undefined && previous.endSeq === undefined) {
+          previous.endSeq = Math.max(previous.startSeq, seq - 1)
+        }
+      }
+      openTurn = seq
+      turns.set(seq, { startSeq: seq })
+      continue
+    }
+    if (event.type === 'turn/end') {
+      if (openTurn !== undefined) {
+        const turn = turns.get(openTurn)
+        if (turn !== undefined) turn.endSeq = seq
+        openTurn = undefined
+      }
+      continue
+    }
+    if (openTurn !== undefined) seqToTurn.set(seq, openTurn)
+  }
+
+  const ordered = [...turns.entries()].sort((a, b) => a[1].startSeq - b[1].startSeq)
+  const protectedTurns = new Set<number>()
+  if (openTurn !== undefined) protectedTurns.add(openTurn)
+  const closed = ordered.filter(([id, turn]) => turn.endSeq !== undefined && id !== openTurn)
+  if (tailTurns > 0) {
+    for (const [id] of closed.slice(-tailTurns)) protectedTurns.add(id)
+  }
+  if (isForkChild) {
+    const firstOwn = ordered.find(([, turn]) => turn.startSeq >= inheritedEventCount)
+    if (firstOwn !== undefined) protectedTurns.add(firstOwn[0])
+    else if (inheritedEventCount === 0 && ordered.length > 0) protectedTurns.add(ordered[0]![0])
+  }
+
+  for (let seq = 0; seq < events.length; seq += 1) {
+    const event = events[seq]
+    if (event?.type !== 'user/message') continue
+    const data = event.data as unknown
+    if (!isRecord(data) || !isRecord(data.source) || data.source.kind !== 'agent-message') continue
+    const turn = seqToTurn.get(seq)
+    if (turn !== undefined) protectedTurns.add(turn)
+  }
+
+  const ranges: Span[] = []
+  for (const turnId of protectedTurns) {
+    const turn = turns.get(turnId)
+    if (turn === undefined) continue
+    ranges.push([turn.startSeq, turn.endSeq ?? Math.max(turn.startSeq, events.length - 1)])
+  }
+  return { seqToTurn, protectedRanges: ranges }
+}
+
+function hitSpanContained(hit: readonly Span[], parent: readonly Span[]): boolean {
+  return hit.every(([start, end]) =>
+    parent.some(([parentStart, parentEnd]) => start >= parentStart && end <= parentEnd))
+}
+
+export interface ArtifactSource {
+  /** Return immutable ready higher-LOD bricks for one session. */
+  list(sessionId: string): readonly LodArtifact[]
+}
+
+export interface OrchestratorOptions {
+  readonly configHash: string
+  readonly guard: SessionGuard
+  readonly logger?: GuardLogger
+  readonly calibrator?: TokenCalibratorOptions
+  readonly artifactSource?: ArtifactSource
+  readonly onPrebakeRequest?: (request: PrebakeRequest) => void
+  readonly tailTurns?: number
+  readonly solverRules?: Partial<SolverRules>
+}
+
+export interface OrchestratorTelemetry {
+  readonly configHash: string
+  readonly lastCachedNodeSeq: number | null
+  readonly lastCachedIdx: number | null
+  readonly blockCount: number
+  readonly calibrator: CalibratorTelemetry
+}
+
+interface PendingRequest {
+  readonly weightedUnits: number
+  readonly staticWeightedUnits: number
+  readonly imageCount: number
+  readonly lastSurfaceNodeSeq: number | null
+}
+
+interface RecallHeat {
+  /** Span sets of blocks hit at recall time (survive consolidation by containment). */
+  readonly spans: readonly (readonly Span[])[]
+  /** Requested seqs not covered by the last block snapshot; matched later. */
+  readonly seqs: readonly number[]
+}
+
+interface SessionState {
+  readonly session: Session
+  readonly calibrator: TokenCalibrator
+  lastConfigHash: string
+  lastCachedNodeSeq: number | null
+  baseTokens: number
+  blocks: readonly SolverBlock[]
+  pendingRequest?: PendingRequest
+  /** One entry per successful recall call. */
+  readonly heatHits: RecallHeat[]
+  /** Every observed own-fold seq -> immutable original source spans. */
+  readonly foldAliases: Map<number, readonly Span[]>
+  readonly emittedPrebake: Set<string>
+  readonly requestedPrebakeParents: Set<number>
+}
+
+function accumulateContent(content: unknown, state: { units: number; images: number }): void {
+  if (!Array.isArray(content)) return
+  for (const raw of content) {
+    if (!isRecord(raw)) continue
+    if (raw.type === 'image') {
+      // Offloaded images are sent as text placeholders, not visual tokens.
+      if (raw.offloaded !== true) state.images += 1
+      continue
+    }
+    if ((raw.type === 'text' || raw.type === 'reasoning') && typeof raw.text === 'string') {
+      state.units += weightedTokens(raw.text)
+      continue
+    }
+    if (raw.type === 'tool-call') {
+      state.units += weightedTokens(String(raw.name ?? '') + '\n' + String(raw.arguments ?? ''))
+      continue
+    }
+    try {
+      state.units += weightedTokens(JSON.stringify(raw))
+    } catch {
+      // Non-serializable request blocks are not expected; ignore this fragment.
+    }
+  }
+}
+
+/** Weighted text and image occurrences actually sent by one model request. */
+export function weighGenerateOptions(options: GenerateOptions): { weightedUnits: number; imageCount: number } {
+  const state = { units: 0, images: 0 }
+  if (typeof options.system === 'string') state.units += weightedTokens(options.system)
+  for (const message of options.messages) {
+    accumulateContent(message.content, state)
+  }
+  if (Array.isArray(options.tools) && options.tools.length > 0) {
+    try {
+      state.units += weightedTokens(JSON.stringify(options.tools))
+    } catch {
+      // Ignore malformed auxiliary tool metadata.
+    }
+  }
+  return { weightedUnits: state.units, imageCount: state.images }
+}
+
+function weighStaticOptions(options: GenerateOptions): number {
+  let units = 0
+  if (typeof options.system === 'string') units += weightedTokens(options.system)
+  if (Array.isArray(options.tools) && options.tools.length > 0) {
+    try {
+      units += weightedTokens(JSON.stringify(options.tools))
+    } catch {
+      // Ignore malformed auxiliary tool metadata.
+    }
+  }
+  return units
+}
+
+function usageFromEvent(event: SessionEvent): TokenUsage | undefined {
+  if (event.type !== 'assistant/message') return undefined
+  const data = event.data as unknown
+  if (!isRecord(data) || !isRecord(data.usage)) return undefined
+  const usage = data.usage
+  if (!finiteNonNegative(usage.inputTokens) || !finiteNonNegative(usage.outputTokens)) return undefined
+  if (usage.cacheReadTokens !== undefined && !finiteNonNegative(usage.cacheReadTokens)) return undefined
+  if (usage.cacheWriteTokens !== undefined && !finiteNonNegative(usage.cacheWriteTokens)) return undefined
+  if (usage.reasoningTokens !== undefined && !finiteNonNegative(usage.reasoningTokens)) return undefined
+  if (usage.totalTokens !== undefined && !finiteNonNegative(usage.totalTokens)) return undefined
+  return { ...usage } as unknown as TokenUsage
+}
+
+interface BuildBlocksInput {
+  readonly events: readonly SessionEvent[]
+  readonly surfaceNodes: readonly number[]
+  readonly nodeTokens: readonly number[]
+  readonly calibrator: TokenCalibrator
+  readonly turnIndex: TurnIndex
+  readonly heatHits: readonly RecallHeat[]
+}
+
+function zoomHeatFor(
+  block: Pick<SolverBlock, 'sourceSpans' | 'foldSeq'>,
+  heatHits: readonly RecallHeat[],
+): number {
+  return heatHits.reduce((count, hit) => {
+    const spanHit = hit.spans.some(group => hitSpanContained(group, block.sourceSpans))
+    const seqHit = hit.seqs.some(seq =>
+      block.foldSeq === seq || block.sourceSpans.some(([start, end]) => seq >= start && seq <= end))
+    return count + (spanHit || seqHit ? 1 : 0)
+  }, 0)
+}
+
+function buildBlocks(input: BuildBlocksInput): SolverBlock[] {
+  const { events, surfaceNodes, nodeTokens, calibrator, turnIndex, heatHits } = input
+  const blocks: SolverBlock[] = []
+  let index = 0
+  while (index < surfaceNodes.length) {
+    const seq = surfaceNodes[index] as number
+    const event = events[seq]
+    if (event === undefined) throw new Error('orchestrator: surface node seq ' + String(seq) + ' is missing from the event snapshot')
+    const own = ownFoldSourceOf(event)
+    if (own !== undefined) {
+      const level = lodLevelOfKind(own.kind)
+      if (level === undefined) throw new Error('orchestrator: invalid own fold kind at seq ' + String(seq))
+      const spans = normalizeSourceSpans(own.sourceSpans)
+      blocks.push({
+        id: 'fold:' + String(seq),
+        startIndex: index,
+        endIndex: index,
+        kind: 'artifact',
+        level,
+        currentTokens: nodeTokens[index] ?? 0,
+        rawTokens: calibrator.priceMeasured(own.rawTokens),
+        sourceSpans: spans,
+        protected: intersects(spans, turnIndex.protectedRanges),
+        zoomHeat: zoomHeatFor({ sourceSpans: spans, foldSeq: seq }, heatHits),
+        foldSeq: seq,
+      })
+      index += 1
+      continue
+    }
+
+    const rawEligible = RAW_SURFACE_TYPES.has(event.type) && !isReplaceEvent(event)
+    const turn = turnIndex.seqToTurn.get(seq)
+    if (!rawEligible || turn === undefined) {
+      const spans: Span[] = [[seq, seq]]
+      blocks.push({
+        id: 'opaque:' + String(index) + ':' + String(seq),
+        startIndex: index,
+        endIndex: index,
+        kind: 'opaque',
+        level: 0,
+        currentTokens: nodeTokens[index] ?? 0,
+        rawTokens: nodeTokens[index] ?? 0,
+        sourceSpans: spans,
+        protected: true,
+        zoomHeat: 0,
+      })
+      index += 1
+      continue
+    }
+
+    const startIndex = index
+    let endIndex = index
+    while (endIndex + 1 < surfaceNodes.length) {
+      const nextSeq = surfaceNodes[endIndex + 1] as number
+      const nextEvent = events[nextSeq]
+      if (nextEvent === undefined) break
+      if (!RAW_SURFACE_TYPES.has(nextEvent.type) || isReplaceEvent(nextEvent) || ownFoldSourceOf(nextEvent) !== undefined) break
+      if (turnIndex.seqToTurn.get(nextSeq) !== turn) break
+      endIndex += 1
+    }
+
+    let spans: Span[] | undefined
+    let rawTokens = 0
+    for (let nodeIndex = startIndex; nodeIndex <= endIndex; nodeIndex += 1) rawTokens += nodeTokens[nodeIndex] ?? 0
+    try {
+      const plan = planFoldSpan({ events, surfaceNodes }, startIndex, endIndex)
+      if (plan.startIndex !== startIndex || plan.endIndex !== endIndex) {
+        spans = undefined
+      } else {
+        spans = plan.sourceSpans
+      }
+    } catch {
+      spans = undefined
+    }
+
+    if (spans === undefined) {
+      const opaqueSpans: Span[] = [[seq, seq]]
+      for (let nodeIndex = startIndex + 1; nodeIndex <= endIndex; nodeIndex += 1) {
+        const nodeSeq = surfaceNodes[nodeIndex] as number
+        opaqueSpans.push([nodeSeq, nodeSeq])
+      }
+      blocks.push({
+        id: 'opaque-turn:' + String(turn) + ':' + String(startIndex),
+        startIndex,
+        endIndex,
+        kind: 'opaque',
+        level: 0,
+        currentTokens: rawTokens,
+        rawTokens,
+        sourceSpans: normalizeSourceSpans(opaqueSpans),
+        protected: true,
+        zoomHeat: 0,
+      })
+    } else {
+      blocks.push({
+        id: 'turn:' + String(turn) + ':' + String(startIndex),
+        startIndex,
+        endIndex,
+        kind: 'raw-turn',
+        level: 0,
+        currentTokens: rawTokens,
+        rawTokens,
+        sourceSpans: spans,
+        protected: intersects(spans, turnIndex.protectedRanges),
+        zoomHeat: zoomHeatFor({ sourceSpans: spans }, heatHits),
+        turn,
+      })
+    }
+    index = endIndex + 1
+  }
+  return blocks
+}
+
+export class Orchestrator {
+  readonly configHash: string
+  private readonly ctx: Context
+  private readonly guard: SessionGuard
+  private readonly logger: GuardLogger
+  private readonly calibratorOptions: TokenCalibratorOptions
+  private readonly artifactSource: ArtifactSource
+  private readonly onPrebakeRequest: ((request: PrebakeRequest) => void) | undefined
+  private readonly tailTurns: number
+  private readonly solverRules: Partial<SolverRules> | undefined
+  private readonly states = new Map<string, SessionState>()
+  private readonly listeners: (() => void)[] = []
+  private readonly contextWindows = new Map<string, number | null>()
+  private disposed = false
+
+  constructor(ctx: Context, options: OrchestratorOptions) {
+    const tailTurns = options.tailTurns ?? DEFAULT_TAIL_TURNS
+    if (!Number.isInteger(tailTurns) || tailTurns < 0) {
+      throw new RangeError('orchestrator: tailTurns must be a non-negative integer')
+    }
+    this.ctx = ctx
+    this.guard = options.guard
+    this.configHash = options.configHash
+    this.logger = options.logger ?? console
+    this.calibratorOptions = options.calibrator ?? {}
+    this.artifactSource = options.artifactSource ?? { list: () => [] }
+    this.onPrebakeRequest = options.onPrebakeRequest
+    this.tailTurns = tailTurns
+    this.solverRules = options.solverRules
+  }
+
+  attach(ctx: Context): void {
+    this.listeners.push(ctx.on('agent/pre-step', async (payload, next): Promise<PreStepDecision> => {
+      if (this.disposed || !this.guard.isManaged(payload.agent.session) || payload.signal.aborted) {
+        return next()
+      }
+      try {
+        await this.project(payload.agent.session, payload.modelSelection, payload.signal)
+      } catch (error: unknown) {
+        this.logger.warn('dsh-ctx-lod: pre-step projection skipped: ' + errorMessage(error))
+      }
+      return next()
+    }))
+
+    this.listeners.push(ctx.on('llm/stream', (options, next) => {
+      if (this.disposed || !isAgentLoopRequest(options)) return next()
+      try {
+        this.noteMainRequest(options)
+      } catch (error: unknown) {
+        this.logger.warn('dsh-ctx-lod: request observation failed: ' + errorMessage(error))
+      }
+      return next()
+    }))
+
+    this.listeners.push(ctx.on('session/event', (session, event) => {
+      if (this.disposed) return
+      try {
+        this.noteCommittedEvent(session, event)
+      } catch (error: unknown) {
+        this.logger.warn('dsh-ctx-lod: usage update failed: ' + errorMessage(error))
+      }
+    }))
+
+    this.listeners.push(ctx.on('session/disposed', (session) => {
+      this.states.delete(String(session.id))
+    }))
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    for (const off of this.listeners.splice(0)) {
+      try { off() } catch { /* listeners may already be disposed */ }
+    }
+    this.states.clear()
+    this.contextWindows.clear()
+  }
+
+  private ensureState(session: Session): SessionState {
+    const id = String(session.id)
+    const existing = this.states.get(id)
+    if (existing !== undefined) return existing
+    const persistedHash = this.guard.stateRecordOf(session)?.activeConfigHash ?? this.configHash
+    const state: SessionState = {
+      session,
+      calibrator: new TokenCalibrator(this.calibratorOptions),
+      lastConfigHash: persistedHash,
+      lastCachedNodeSeq: null,
+      baseTokens: 0,
+      blocks: [],
+      heatHits: [],
+      foldAliases: new Map(),
+      emittedPrebake: new Set(),
+      requestedPrebakeParents: new Set(),
+    }
+    this.states.set(id, state)
+    return state
+  }
+
+  private async syncConfigHash(state: SessionState): Promise<void> {
+    if (state.lastConfigHash === this.configHash) return
+    // Old frozen cards are never re-rendered. Only the session marker and
+    // future projections adopt the new hash.
+    try {
+      const record: CtxlodStateRecord = {
+        schemaVersion: 1,
+        managed: true,
+        activeConfigHash: this.configHash,
+      }
+      await safeAppendLodRecord(state.session, record)
+    } catch (error: unknown) {
+      this.logger.warn('dsh-ctx-lod: could not update session config marker: ' + errorMessage(error))
+    }
+    state.lastConfigHash = this.configHash
+  }
+
+  private async resolveContextWindow(
+    session: Session,
+    selection: Readonly<ModelSelection>,
+    signal: AbortSignal,
+  ): Promise<number | undefined> {
+    const latest = session.requestContext()
+    if (
+      latest !== undefined
+      && latest.provider === selection.provider
+      && latest.model === selection.model
+      && positiveFinite(latest.contextWindow)
+    ) {
+      return latest.contextWindow
+    }
+    const key = selection.provider + '/' + selection.model
+    if (this.contextWindows.has(key)) return this.contextWindows.get(key) ?? undefined
+    const llm = this.ctx.llm as LlmRuntime | undefined
+    if (llm === undefined || typeof llm.resolveModelInfo !== 'function') return undefined
+    // Do not share an in-flight lookup across sessions: each caller's abort
+    // signal must cancel only its own pre-step projection.
+    const info = await llm.resolveModelInfo(selection.provider, selection.model, signal)
+    const window = info.context?.contextWindow
+    if (!positiveFinite(window)) return undefined
+    this.contextWindows.set(key, window)
+    return window
+  }
+
+  private async project(
+    session: Session,
+    selection: Readonly<ModelSelection>,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const state = this.ensureState(session)
+    await this.syncConfigHash(state)
+    if (signal.aborted) return
+    const contextWindow = await this.resolveContextWindow(session, selection, signal)
+    if (contextWindow === undefined || signal.aborted) return
+
+    // Capture the surface before the async log read; if the surface moves
+    // while the snapshot is pending, skip this projection rather than pair
+    // newer surface nodes with an older event snapshot.
+    const surfaceNodes = [...session.surface.nodes].map(Number)
+    const events = await session.readEvents()
+    if (signal.aborted) return
+    const currentSurface = [...session.surface.nodes].map(Number)
+    if (currentSurface.length !== surfaceNodes.length
+      || currentSurface.some((seq, index) => seq !== surfaceNodes[index])) return
+    const calibrator = state.calibrator
+    const nodeTokens: number[] = []
+    for (const seq of surfaceNodes) {
+      const event = events[seq]
+      if (event === undefined) throw new Error('orchestrator: surface node seq ' + String(seq) + ' is missing')
+      const own = ownFoldSourceOf(event)
+      nodeTokens.push(own === undefined
+        ? calibrator.priceText(rawEventText(event))
+        : calibrator.priceMeasured(own.cardTokens))
+    }
+
+    const turnIndex = readTurnIndex(
+      events,
+      session.header?.isSeeded === true,
+      this.tailTurns,
+      Number(session.inheritedEventCount ?? 0),
+    )
+    const blocks = buildBlocks({
+      events,
+      surfaceNodes,
+      nodeTokens,
+      calibrator,
+      turnIndex,
+      heatHits: state.heatHits,
+    })
+    state.blocks = blocks
+    for (const block of blocks) {
+      if (block.kind === 'artifact' && block.foldSeq !== undefined) {
+        state.foldAliases.set(block.foldSeq, block.sourceSpans)
+      }
+    }
+
+    const lastCachedIdx = state.lastCachedNodeSeq === null
+      ? null
+      : (() => {
+          const found = surfaceNodes.indexOf(state.lastCachedNodeSeq as number)
+          return found >= 0 ? found : null
+        })()
+    if (lastCachedIdx === null) state.lastCachedNodeSeq = null
+
+    const measureLod1 = (startIndex: number, endIndex: number) => {
+      const plan = planFoldSpan({ events, surfaceNodes }, startIndex, endIndex)
+      if (plan.startIndex !== startIndex || plan.endIndex !== endIndex) {
+        throw new Error('orchestrator: LOD1 measurement range expanded beyond the raw run')
+      }
+      const card = renderLod1Card({ events, plan, configHash: this.configHash })
+      return {
+        cardTokens: calibrator.priceMeasured(card.source.cardTokens),
+        rawTokens: calibrator.priceMeasured(card.source.rawTokens),
+      }
+    }
+    // Artifact cardTokens use the same baseline heuristic unit as frozen LOD1
+    // source.cardTokens. Price the solver view through k, but persist the
+    // original baseline count when committing the chosen brick.
+    const originalsById = new Map<string, LodArtifact>()
+    const solverArtifacts: LodArtifact[] = []
+    for (const artifact of this.artifactSource.list(String(session.id))) {
+      if (typeof artifact.id !== 'string' || artifact.id.length === 0 || originalsById.has(artifact.id)) continue
+      if (!finiteNonNegative(artifact.cardTokens)) continue
+      originalsById.set(artifact.id, artifact)
+      solverArtifacts.push({ ...artifact, cardTokens: calibrator.priceMeasured(artifact.cardTokens) })
+    }
+    const decision = solve({
+      sessionId: String(session.id),
+      mode: 'default',
+      blocks,
+      nodeTokens,
+      baseTokens: state.baseTokens,
+      contextWindow,
+      lastCachedIdx,
+      availableArtifacts: solverArtifacts,
+      measureLod1,
+      ...(this.solverRules === undefined ? {} : { rules: this.solverRules }),
+    })
+
+    for (const request of decision.prebakeRequests) {
+      if (state.emittedPrebake.has(request.key)) continue
+      // A pressure-triggered partial request must not re-fire as a larger
+      // overlapping prefix every time one more small brick arrives. Wait for
+      // a fixed-target chunk (or new disjoint remainder) instead.
+      if (request.reason === 'pressure'
+        && request.parentFoldSeqs.some(seq => state.requestedPrebakeParents.has(seq))) continue
+      state.emittedPrebake.add(request.key)
+      for (const seq of request.parentFoldSeqs) state.requestedPrebakeParents.add(seq)
+      if (this.onPrebakeRequest !== undefined) {
+        try {
+          this.onPrebakeRequest(request)
+        } catch (error: unknown) {
+          this.logger.warn('dsh-ctx-lod: prebake sink failed: ' + errorMessage(error))
+        }
+      }
+    }
+
+    if (decision.actions.length === 0) return
+    const actions = [...decision.actions].sort((a, b) => b.startIndex - a.startIndex)
+    for (const action of actions) {
+      signal.throwIfAborted()
+      let committedSeq: number
+      let committedSpans: readonly (readonly [number, number])[]
+      if (action.kind === 'fold-raw-to-lod1') {
+        const committed = await commitLod1Fold({
+          session,
+          startIndex: action.startIndex,
+          endIndex: action.endIndex,
+          configHash: this.configHash,
+        })
+        committedSeq = Number(committed.seq)
+        committedSpans = committed.source.sourceSpans
+      } else {
+        if (action.artifact === undefined) throw new Error('orchestrator: promotion action has no artifact')
+        const original = originalsById.get(action.artifact.id)
+        if (original === undefined) throw new Error('orchestrator: promotion action references an unknown artifact')
+        const committed = await commitHigherLodFold({
+          session,
+          startIndex: action.startIndex,
+          endIndex: action.endIndex,
+          configHash: this.configHash,
+          artifact: original,
+        })
+        committedSeq = Number(committed.seq)
+        committedSpans = committed.source.sourceSpans
+      }
+      state.foldAliases.set(committedSeq, normalizeSourceSpans(committedSpans))
+      this.adjustCacheAfterCommit(state, action.startIndex)
+    }
+  }
+
+  private adjustCacheAfterCommit(state: SessionState, startIndex: number): void {
+    if (state.lastCachedNodeSeq === null) return
+    const nodes = [...state.session.surface.nodes].map(Number)
+    const cachedIndex = nodes.indexOf(state.lastCachedNodeSeq)
+    if (cachedIndex < 0 || cachedIndex >= startIndex) {
+      state.lastCachedNodeSeq = startIndex > 0 ? (nodes[startIndex - 1] ?? null) : null
+    }
+  }
+
+  private noteMainRequest(options: GenerateOptions): void {
+    if (options.sessionId === undefined) return
+    const state = this.states.get(String(options.sessionId))
+    if (state === undefined || !this.guard.isManaged(state.session)) return
+    const { weightedUnits, imageCount } = weighGenerateOptions(options)
+    const lastNode = state.session.surface.nodes[state.session.surface.nodes.length - 1]
+    state.pendingRequest = {
+      weightedUnits,
+      staticWeightedUnits: weighStaticOptions(options),
+      imageCount,
+      lastSurfaceNodeSeq: lastNode === undefined ? null : Number(lastNode),
+    }
+  }
+
+  private noteCommittedEvent(session: Session, event: SessionEvent): void {
+    const usage = usageFromEvent(event)
+    if (usage === undefined) return
+    const state = this.states.get(String(session.id))
+    if (state === undefined || !this.guard.isManaged(session)) return
+    const pending = state.pendingRequest
+    if (pending === undefined) return
+    state.pendingRequest = undefined
+    state.calibrator.observe({
+      weightedUnits: pending.weightedUnits,
+      imageCount: pending.imageCount,
+      usage,
+    })
+    state.baseTokens = state.calibrator.priceUnits(pending.staticWeightedUnits)
+    // A successful request always provides the next round's cache boundary.
+    // Some routes omit cacheWriteTokens; requiring an explicit nonzero counter
+    // would discard the anchor and misreport next-round hot recomputation.
+    const present = pending.lastSurfaceNodeSeq !== null
+      && session.surface.nodes.some(seq => Number(seq) === pending.lastSurfaceNodeSeq)
+    state.lastCachedNodeSeq = present ? pending.lastSurfaceNodeSeq : null
+  }
+
+  /**
+   * Record successful recall-tool calls. Heat is keyed to immutable source
+   * intervals, so a hit on a raw turn survives later LOD1/LOD2 consolidation.
+   */
+  recordRecall(session: Session, requestedSeqs: readonly number[]): void {
+    if (this.disposed || !this.guard.isManaged(session)) return
+    const state = this.ensureState(session)
+    state.calibrator.noteRecall()
+    const targets = [...new Set(requestedSeqs)]
+    const hitSpans: Span[][] = []
+    const covered = new Set<number>()
+    const aliased = new Set<number>()
+    for (const block of state.blocks) {
+      if (block.kind === 'opaque') continue
+      const hits = targets.filter(seq =>
+        block.foldSeq === seq || block.sourceSpans.some(([start, end]) => seq >= start && seq <= end))
+      if (hits.length === 0) continue
+      for (const seq of hits) covered.add(seq)
+      hitSpans.push(block.sourceSpans.map(([start, end]) => [start, end] as Span))
+    }
+    for (const seq of targets) {
+      if (covered.has(seq)) continue
+      const alias = state.foldAliases.get(seq)
+      if (alias === undefined) continue
+      if (!aliased.has(seq)) {
+        aliased.add(seq)
+        hitSpans.push(alias.map(([start, end]) => [start, end] as Span))
+      }
+      covered.add(seq)
+    }
+    const uncovered = targets.filter(seq => !covered.has(seq))
+    if (hitSpans.length > 0 || uncovered.length > 0) {
+      state.heatHits.push({ spans: hitSpans, seqs: uncovered })
+    }
+  }
+
+  /** Snapshot for tests and host diagnostics; no mutation implied. */
+  telemetry(session: Pick<Session, 'id' | 'surface'>): OrchestratorTelemetry | undefined {
+    const state = this.states.get(String(session.id))
+    if (state === undefined) return undefined
+    const nodes = [...session.surface.nodes].map(Number)
+    const idx = state.lastCachedNodeSeq === null ? -1 : nodes.indexOf(state.lastCachedNodeSeq)
+    return {
+      configHash: state.lastConfigHash,
+      lastCachedNodeSeq: state.lastCachedNodeSeq,
+      lastCachedIdx: idx >= 0 ? idx : null,
+      blockCount: state.blocks.length,
+      calibrator: state.calibrator.telemetry(),
+    }
+  }
+
+  /** Direct calibrator access for focused orchestration tests. */
+  calibratorOf(session: Pick<Session, 'id'>): TokenCalibrator | undefined {
+    return this.states.get(String(session.id))?.calibrator
+  }
+}

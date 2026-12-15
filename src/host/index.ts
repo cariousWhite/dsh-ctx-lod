@@ -3,6 +3,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-compaction'
+import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
@@ -14,29 +15,57 @@ import {
 } from './guard.js'
 import { registerRecallPrompt } from './prompt.js'
 import { createRecallTool } from './recall.js'
+import { Orchestrator } from './orchestrator.js'
 
 export const name = 'ctxlod'
-export const inject = ['tools', 'systemPrompt', 'sessions', 'agents'] as const
+export const inject = ['tools', 'systemPrompt', 'sessions', 'agents', 'llm'] as const
 
-/** Phase 1 takes no tunable config; config is hashed into the session marker. */
-export type Config = Record<string, never>
+/** Phase 3A exposes only the default recursive mode; future modes slot in here. */
+export interface Config {
+  readonly mode?: 'default'
+}
+
+function normalizedConfig(config: Config): Required<Config> {
+  if (typeof config !== 'object' || config === null || Array.isArray(config)) {
+    throw new RangeError('dsh-ctx-lod: config must be an object')
+  }
+  for (const key of Object.keys(config)) {
+    if (key !== 'mode') throw new RangeError('dsh-ctx-lod: unsupported config key "' + key + '"')
+  }
+  const mode = config.mode ?? 'default'
+  if (mode !== 'default') throw new RangeError('dsh-ctx-lod: Phase 3A supports only mode "default"')
+  return { mode }
+}
 
 export function apply(ctx: Context, config: Config = {}): void {
   // Fail closed before exposing any capability if an auto-enabled compactor is
   // already mounted. The bundle patch configures basic compaction with auto:false.
   assertCompactionAutoDisabled(ctx.get('compaction'))
 
+  const resolvedConfig = normalizedConfig(config)
+  const configHash = computeConfigHash(resolvedConfig)
   const guard = new SessionGuard({
-    configHash: computeConfigHash(config),
+    configHash,
     logger: ctx.logger,
     appendRecord: undefined,
+  })
+  const orchestrator = new Orchestrator(ctx, {
+    configHash,
+    guard,
+    logger: ctx.logger,
   })
   let tornDown = false
   const disposers: (() => void)[] = []
 
-  disposers.push(ctx.effect(() => ctx.tools.register(createRecallTool()), 'ctxlod.ctx_recall'))
+  disposers.push(ctx.effect(() => ctx.tools.register(createRecallTool({
+    onRecalled: ({ session, returnedSeqs }) => {
+      orchestrator.recordRecall(session, returnedSeqs)
+    },
+  })), 'ctxlod.ctx_recall'))
   disposers.push(registerRecallPrompt(ctx, session => guard.isManaged(session)))
   guard.attach(ctx)
+  orchestrator.attach(ctx)
+  disposers.push(() => orchestrator.dispose())
   disposers.push(() => guard.dispose())
 
   ctx.effect(() => () => {
@@ -72,6 +101,9 @@ export * from './guard.js'
 export * from './prompt.js'
 export * from './recall.js'
 export * from './commit.js'
+export * from './orchestrator.js'
+export * from '../core/solver.js'
+export * from '../core/token-calibrator.js'
 export * from '../core/lod1.js'
 export * from '../core/spans.js'
 export * from '../core/tokens.js'

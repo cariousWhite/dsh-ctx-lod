@@ -4,7 +4,7 @@
  */
 
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import type { LodFoldSource } from '../types.js'
+import { lodLevelOfKind, type LodFoldSource } from '../types.js'
 
 export type Span = [number, number]
 
@@ -56,7 +56,7 @@ export function ownFoldSourceOf(event: SessionEvent | undefined): LodFoldSource 
   const data = event.data as unknown
   if (!isRecord(data) || !isRecord(data.source)) return undefined
   const kind = data.source.kind
-  if (kind !== 'ctxlod-lod1' && kind !== 'ctxlod-lod2') return undefined
+  if (lodLevelOfKind(kind) === undefined) return undefined
   if (!Array.isArray(data.source.sourceSpans)) return undefined
   return data.source as unknown as LodFoldSource
 }

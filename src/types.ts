@@ -24,8 +24,37 @@ export const RECALL_INCLUDE_VALUES: readonly RecallInclude[] = [
   'image',
 ]
 
-export type LodLevel = 'lod1' | 'lod2'
-export type LodSourceKind = 'ctxlod-lod1' | 'ctxlod-lod2'
+/** Recursive LOD level name (`lod1`, `lod2`, `lod3`, ...). */
+export type LodLevel = `lod${number}`
+/** Recursive frozen fold source kind (`ctxlod-lod1`, `ctxlod-lod2`, ...). */
+export type LodSourceKind = `ctxlod-lod${number}`
+
+const LOD_KIND_PATTERN = /^ctxlod-lod([1-9]\d*)$/
+const LOD_LEVEL_PATTERN = /^lod([1-9]\d*)$/
+
+export function lodLevelOfKind(kind: unknown): number | undefined {
+  if (typeof kind !== 'string') return undefined
+  const match = LOD_KIND_PATTERN.exec(kind)
+  if (match === null) return undefined
+  const level = Number(match[1])
+  return Number.isSafeInteger(level) && level >= 1 ? level : undefined
+}
+
+export function lodLevelOfName(name: unknown): number | undefined {
+  if (typeof name !== 'string') return undefined
+  const match = LOD_LEVEL_PATTERN.exec(name)
+  if (match === null) return undefined
+  const level = Number(match[1])
+  return Number.isSafeInteger(level) && level >= 1 ? level : undefined
+}
+
+export function lodKindForLevel(level: number): LodSourceKind {
+  return ('ctxlod-lod' + String(level)) as LodSourceKind
+}
+
+export function lodNameForLevel(level: number): LodLevel {
+  return ('lod' + String(level)) as LodLevel
+}
 
 /** Metadata frozen into `event.data.source` on a ctxlod replacement user/message. */
 export interface LodFoldSource {
@@ -42,6 +71,22 @@ export interface LodFoldSource {
   readonly rawTokens: number
   readonly cardTokens: number
   readonly nodeCount: number
+}
+
+/**
+ * Immutable higher-LOD brick supplied by the pre-baker. Its text is committed
+ * verbatim once; the solver only selects exact contiguous coverage and never
+ * renders or rewrites artifact text.
+ */
+export interface LodArtifact {
+  readonly id: string
+  readonly level: number
+  readonly text: string
+  /** Baseline three-class token estimate; the host prices it through route k. */
+  readonly cardTokens: number
+  readonly rawTokens?: number
+  readonly sourceSpans: readonly (readonly [number, number])[]
+  readonly parentFoldSeqs?: readonly number[]
 }
 
 /** Sidecar marker proving a session was admitted while this plugin was active. */
@@ -98,8 +143,7 @@ export interface RecallArgs {
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
-    'ctxlod-lod1': LodFoldSource
-    'ctxlod-lod2': LodFoldSource
+    [kind: `ctxlod-lod${number}`]: LodFoldSource
   }
 }
 

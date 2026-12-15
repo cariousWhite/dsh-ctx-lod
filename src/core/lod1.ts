@@ -96,7 +96,7 @@ export function rawTokensForEvents(events: readonly SessionEvent[]): number {
 
 /** Escape boundary-looking tags inside user content so only the wrapper closes the card. */
 export function escapeLodMarkers(text: string): string {
-  return text.replace(/<(\/?)(lod1|lod2)([^>]*)>/gi, '&lt;$1$2$3&gt;')
+  return text.replace(/<(\/?)(lod[1-9]\d*)([^>]*)>/gi, '&lt;$1$2$3&gt;')
 }
 
 function statsLine(transcript: TranscriptBuild): string {

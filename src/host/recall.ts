@@ -17,6 +17,7 @@ import {
   PAIR_LOOKAHEAD_EVENTS,
   RECALL_INCLUDE_VALUES,
 } from '../types.js'
+import { lodLevelOfKind, lodNameForLevel } from '../types.js'
 import type {
   FoldedInfo,
   LodLevel,
@@ -198,10 +199,11 @@ export async function readFoldCoverage(
           const data = nodeEvent.data as unknown
           if (isRecord(data) && isRecord(data.source)) {
             const kind = data.source.kind
-            if (kind === 'ctxlod-lod1' || kind === 'ctxlod-lod2') {
+            const levelNumber = lodLevelOfKind(kind)
+            if (levelNumber !== undefined) {
               const spans = normalizeSpans(data.source.sourceSpans)
               if (spans.length > 0) {
-                entry = { seq, level: kind === 'ctxlod-lod1' ? 'lod1' : 'lod2', spans }
+                entry = { seq, level: lodNameForLevel(levelNumber), spans }
               }
             }
           }
@@ -930,7 +932,7 @@ export const RECALL_OUTPUT_SCHEMA = {
       additionalProperties: false,
       properties: {
         seq: { type: 'integer', required: true },
-        level: { type: 'string', enum: ['lod1', 'lod2'], required: true },
+        level: { type: 'string', required: true },
       },
     },
     truncated: { type: 'boolean', required: true },
@@ -952,7 +954,7 @@ export const RECALL_OUTPUT_SCHEMA = {
             additionalProperties: false,
             properties: {
               seq: { type: 'integer', required: true },
-              level: { type: 'string', enum: ['lod1', 'lod2'], required: true },
+              level: { type: 'string', required: true },
             },
           },
         },
@@ -996,7 +998,17 @@ export function renderRecallResult(value: RecallResult): ContentBlock[] {
   return blocks
 }
 
-export function createRecallTool() {
+export interface RecallToolOptions {
+  readonly onRecalled?: (input: {
+    readonly session: Session
+    readonly requestedSeqs: readonly number[]
+    /** Seqs actually represented in the returned page (respects limit/caps). */
+    readonly returnedSeqs: readonly number[]
+    readonly result: RecallResult
+  }) => void | Promise<void>
+}
+
+export function createRecallTool(options: RecallToolOptions = {}) {
   return defineTool({
     name: 'ctx_recall',
     description: 'Losslessly recall original DSH session events by seq. Returns bounded text pages and real image blocks, pairs tool calls with tool results, and reports whether each seq is live or folded. Continue a truncated page with its nextOffset/nextOffsetSeq (same seq) or nextSeq. Use this whenever exact identifiers, commands, historical wording, images, or omissions from frozen <lod1>/<lod2> history need verification.',
@@ -1028,13 +1040,27 @@ export function createRecallTool() {
     },
     output: {
       schema: RECALL_OUTPUT_SCHEMA,
-      render: (_args, value) => renderRecallResult(value),
+      render: (_args, value) => renderRecallResult(value as RecallResult),
     },
     async execute(args, exec) {
       if (exec.agent === undefined) {
         throw new ToolContextUnavailableError('ctx_recall requires a calling agent and its live Session')
       }
-      return executeRecall(exec.agent.session, args as RecallArgs)
+      const session = exec.agent.session
+      const result = await executeRecall(session, args as RecallArgs)
+      if (options.onRecalled !== undefined) {
+        try {
+          await options.onRecalled({
+            session,
+            requestedSeqs: parseSeqSpec((args as RecallArgs).seq),
+            returnedSeqs: result.events.map(event => event.seq),
+            result,
+          })
+        } catch {
+          // Recall heat is best-effort telemetry and must never fail the parachute.
+        }
+      }
+      return result
     },
   })
 }
