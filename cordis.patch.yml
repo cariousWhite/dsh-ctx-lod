@@ -1,0 +1,14 @@
+# dsh-ctx-lod bundle patch
+# 1. Mount this plugin's host entry.
+# 2. Make the native automatic compactor manual-only (auto: false).
+#
+# Cordis replaces a row's whole config on override; the native basic backend's
+# other fields keep their schema defaults. A later profile patch that re-enables
+# auto is rejected at runtime by the ctxlod guard (fail closed).
+- insert:
+    - id: ctxlod
+      name: 'dsh-ctx-lod'
+      config: {}
+- id: compaction-basic
+  config:
+    auto: false

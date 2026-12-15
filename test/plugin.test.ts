@@ -1,0 +1,123 @@
+import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { CompactionConflictError } from '../src/host/guard.js'
+import { apply, inject, name } from '../src/host/index.js'
+import { RECALL_PROMPT_SECTION } from '../src/host/prompt.js'
+import { FakeSession } from './fixtures.js'
+
+function createPluginContext(compaction?: unknown): any {
+  const tools: any[] = []
+  const sections: any[] = []
+  const listeners = new Map<string, Function[]>()
+  const compListeners = new Map<string, Function[]>()
+  const cleanups: (() => void)[] = []
+  let active = true
+
+  const effect = (callback: () => any) => {
+    const cleanup = callback()
+    let done = false
+    const dispose = () => {
+      if (done) return
+      done = true
+      if (typeof cleanup === 'function') cleanup()
+    }
+    if (typeof cleanup === 'function') cleanups.push(dispose)
+    return () => {
+      if (!done && cleanup === undefined) done = true
+      dispose()
+    }
+  }
+
+  const ctx: any = {
+    logger: { warn() {} },
+    tools: {
+      register(tool: any) {
+        tools.push(tool)
+        return () => { const index = tools.indexOf(tool); if (index >= 0) tools.splice(index, 1) }
+      },
+    },
+    systemPrompt: {
+      section(section: any) {
+        sections.push(section)
+        return () => { const index = sections.indexOf(section); if (index >= 0) sections.splice(index, 1) }
+      },
+    },
+    agents: { list: () => [] },
+    get(service: string) { return service === 'compaction' ? compaction : undefined },
+    effect,
+    on(event: string, listener: Function) {
+      const list = listeners.get(event) ?? []
+      list.push(listener)
+      listeners.set(event, list)
+      return () => { const i = list.indexOf(listener); if (i >= 0) list.splice(i, 1) }
+    },
+    inject(deps: string[], callback: (child: any) => void) {
+      if (compaction !== undefined && deps.includes('compaction')) {
+        callback({
+          compaction,
+          on(event: string, listener: Function) {
+            const list = compListeners.get(event) ?? []
+            list.push(listener)
+            compListeners.set(event, list)
+            return () => {}
+          },
+        })
+      }
+    },
+    async emit(event: string, ...args: any[]) {
+      for (const listener of [...(listeners.get(event) ?? [])]) await listener(...args)
+    },
+    dispose() {
+      active = false
+      for (const cleanup of cleanups.splice(0)) cleanup()
+    },
+    get active() { return active },
+  }
+  return { ctx, tools, sections, listeners, compListeners }
+}
+
+describe('Cordis host entry', () => {
+  it('declares the DSH engine range and a bundle patch that disables native auto compaction', () => {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+    expect(pkg.engines.dsh).toBe('^0.3.0-rc.2')
+    expect(pkg.dsh.bundle.patch).toBe('./cordis.patch.yml')
+    const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+    expect(patch).toContain('- id: ctxlod')
+    expect(patch).toContain("name: 'dsh-ctx-lod'")
+    expect(patch).toContain('- id: compaction-basic')
+    expect(patch).toContain('auto: false')
+  })
+
+  it('declares the expected plugin name and required services', () => {
+    expect(name).toBe('ctxlod')
+    expect(inject).toEqual(['tools', 'systemPrompt', 'sessions', 'agents'])
+  })
+
+  it('registers the single ctx_recall tool and static prompt section', () => {
+    const { ctx, tools, sections } = createPluginContext()
+    apply(ctx, {})
+    expect(tools.map(tool => tool.name)).toEqual(['ctx_recall'])
+    expect(tools[0].description).toContain('Losslessly recall')
+    expect(sections).toHaveLength(1)
+    expect(sections[0].name).toBe(RECALL_PROMPT_SECTION)
+    expect(sections[0].text({ session: new FakeSession('unknown') })).toBe('')
+    ctx.dispose()
+    expect(tools).toEqual([])
+    expect(sections).toEqual([])
+  })
+
+  it('fails closed WITHOUT registering capabilities when compaction auto is true', () => {
+    const { ctx, tools, sections } = createPluginContext({ config: { auto: true } })
+    expect(() => apply(ctx, {})).toThrow(CompactionConflictError)
+    expect(tools).toEqual([])
+    expect(sections).toEqual([])
+  })
+
+  it('accepts auto:false and installs the single overflow listener', () => {
+    const { ctx, tools, compListeners } = createPluginContext({ config: { auto: false } })
+    apply(ctx, {})
+    expect(tools.map(tool => tool.name)).toEqual(['ctx_recall'])
+    expect(compListeners.get('agent/request-error')).toHaveLength(1)
+    ctx.dispose()
+  })
+})

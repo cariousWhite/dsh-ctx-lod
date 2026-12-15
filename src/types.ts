@@ -1,0 +1,110 @@
+/** Shared public types and constants for dsh-ctx-lod. */
+
+/** Maximum number of events returned by one `ctx_recall` call. */
+export const MAX_SEQ_EVENTS = 20
+/** Default number of events returned by one `ctx_recall` call. */
+export const DEFAULT_SEQ_EVENTS = 10
+/** Hard cap on text characters in one `ctx_recall` page (JS string length, UTF-16 code units). */
+export const MAX_PAGE_CHARS = 16_384
+/** Hard cap on real image blocks attached to one `ctx_recall` page. */
+export const MAX_IMAGES = 4
+/** Cap on how many unique seqs a single seq expression may expand to. */
+export const MAX_REQUESTED_SEQS = 1000
+/** How far past the selected call window the first pairing read looks. */
+export const PAIR_LOOKAHEAD_EVENTS = 200
+/** Chunk size used only when an unresolved callId must be searched past the first pairing window. */
+export const PAIR_EXTENSION_CHUNK_EVENTS = 256
+
+export type RecallInclude = 'text' | 'reasoning' | 'tool_call' | 'tool_result' | 'image'
+export const RECALL_INCLUDE_VALUES: readonly RecallInclude[] = [
+  'text',
+  'reasoning',
+  'tool_call',
+  'tool_result',
+  'image',
+]
+
+export type LodLevel = 'lod1' | 'lod2'
+export type LodSourceKind = 'ctxlod-lod1' | 'ctxlod-lod2'
+
+/** Metadata frozen into `event.data.source` on a ctxlod replacement user/message. */
+export interface LodFoldSource {
+  readonly kind: LodSourceKind
+  readonly form: 'notice'
+  /** Required by the host's `ContextFormed` notice form. */
+  readonly summary: string
+  readonly schemaVersion: 1
+  readonly configHash: string
+  readonly coveredMinSeq: number
+  readonly coveredMaxSeq: number
+  readonly sourceSpans: readonly (readonly [number, number])[]
+  readonly parentFoldSeqs?: readonly number[]
+  readonly rawTokens: number
+  readonly cardTokens: number
+  readonly nodeCount: number
+}
+
+/** Sidecar marker proving a session was admitted while this plugin was active. */
+export interface CtxlodStateRecord {
+  readonly schemaVersion: 1
+  readonly managed: true
+  readonly activeConfigHash: string
+}
+
+export type FoldedInfo = {
+  readonly seq: number
+  readonly level: LodLevel
+}
+
+export type RecallImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+
+/** Plain JSON image metadata declared by the recall output schema and replayed as an image block. */
+export interface RecallImage {
+  readonly seq: number
+  readonly attachmentId: string
+  readonly mediaType: RecallImageMediaType
+  readonly bytes: number
+  readonly width: number
+  readonly height: number
+  readonly name?: string
+}
+
+export interface RecallEventMeta {
+  readonly seq: number
+  readonly type: string
+  readonly status: 'live' | 'folded'
+  readonly folded?: FoldedInfo
+}
+
+export interface RecallResult {
+  status: 'live' | 'folded'
+  folded?: FoldedInfo
+  truncated: boolean
+  nextSeq?: number
+  nextOffset?: number
+  nextOffsetSeq?: number
+  events: RecallEventMeta[]
+  images: RecallImage[]
+  text: string
+}
+
+export interface RecallArgs {
+  seq: string
+  offset?: number
+  limit?: number
+  grep?: string
+  include?: RecallInclude[]
+}
+
+declare module '@deepseek-ai/dsh-llm' {
+  interface MessageSourceMap {
+    'ctxlod-lod1': LodFoldSource
+    'ctxlod-lod2': LodFoldSource
+  }
+}
+
+declare module '@deepseek-ai/dsh-session/types' {
+  interface PluginRecordMap {
+    'plugin:ctxlod/state': CtxlodStateRecord
+  }
+}
