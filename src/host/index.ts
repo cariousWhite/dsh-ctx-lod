@@ -118,8 +118,10 @@ export function apply(ctx: Context, config: Config = {}): void {
   const disposers: (() => void)[] = []
 
   disposers.push(ctx.effect(() => ctx.tools.register(createRecallTool({
-    onRecalled: ({ session, returnedSeqs }) => {
-      orchestrator.recordRecall(session, returnedSeqs)
+    onRecalled: ({ session, returnedSeqs, result }) => {
+      const cardSpans = result.events.flatMap(event =>
+        event.card === undefined ? [] : [event.card.sourceSpans])
+      orchestrator.recordRecall(session, returnedSeqs, cardSpans)
     },
   })), 'ctxlod.ctx_recall'))
   if (resolvedConfig.enableExpTools === true) {

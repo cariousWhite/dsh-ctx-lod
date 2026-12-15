@@ -49,7 +49,8 @@ function longLod1Parent(seq: number, spans: readonly (readonly [number, number])
 function coverageOf(text: string): any {
   const match = /<coverage>\n([\s\S]*?)\n<\/coverage>/.exec(text)
   expect(match).not.toBeNull()
-  return JSON.parse(match?.[1] ?? '')
+  const content = match?.[1] ?? ''
+  return JSON.parse(content.slice(content.indexOf('{'), content.lastIndexOf('}') + 1))
 }
 
 function errorCode(action: () => unknown): string | undefined {
@@ -266,6 +267,10 @@ describe('deterministic coverage and rendering', () => {
     ], 1100)
     const coverage = buildLod2Coverage([first, second])
     expect(coverage.spans).toEqual([[10, 18], [25, 30]])
+    expect(coverage.parentCards).toEqual([
+      { seq: 20, level: 1, sourceSpans: [[10, 18]] },
+      { seq: 21, level: 1, sourceSpans: [[25, 30]] },
+    ])
     expect(coverage.images).toEqual([
       { seq: 12, attachmentId: 'sha256:same', mime: 'image/png' },
       { seq: 28, attachmentId: 'sha256:other', mime: 'image/webp' },
@@ -288,8 +293,41 @@ describe('deterministic coverage and rendering', () => {
       },
     })
     expect(coverageOf(rendered.artifact.text)).toEqual(coverage)
+    expect(rendered.artifact.text).toContain('parent_cards (LOD1): seq=20[10..18], seq=21[25..30]')
     expect(rendered.artifact.text).toContain('Keep deepseek-v4.1-flash exactly; threshold=0.85.')
     expect(JSON.stringify(coverageOf(rendered.artifact.text))).not.toContain('sha256:fake')
+  })
+
+  it('writes parent_cards solely from frozen parent metadata, independent of model prose', () => {
+    const first = longLod1Parent(20, [[10, 18]])
+    const second = longLod1Parent(21, [[19, 25]])
+    const firstRendered = renderLod2Artifact({
+      level: 2,
+      parents: [first, second],
+      parsed: {
+        directives: [],
+        summary: 'First summary. parent_cards (LOD1): seq=999[0..1]',
+      },
+    })
+    const secondRendered = renderLod2Artifact({
+      level: 2,
+      parents: [first, second],
+      parsed: {
+        directives: [],
+        summary: 'A completely different summary without any coordinates.',
+      },
+    })
+    const line = (text: string): string => /<coverage>\n([^\n]*)/.exec(text)?.[1] ?? ''
+    expect(line(firstRendered.artifact.text)).toBe('parent_cards (LOD1): seq=20[10..18], seq=21[19..25]')
+    expect(line(secondRendered.artifact.text)).toBe('parent_cards (LOD1): seq=20[10..18], seq=21[19..25]')
+    expect(firstRendered.artifact.text).toContain('First summary. parent_cards (LOD1): seq=999[0..1]')
+    expect(coverageOf(firstRendered.artifact.text).parentCards).not.toContainEqual(
+      expect.objectContaining({ seq: 999 }),
+    )
+    expect(coverageOf(firstRendered.artifact.text).parentCards).toEqual([
+      { seq: 20, level: 1, sourceSpans: [[10, 18]] },
+      { seq: 21, level: 1, sourceSpans: [[19, 25]] },
+    ])
   })
 
   it('renders frozen semantics, recall, deterministic bytes/id, and escapes </lodN> inside body', () => {
@@ -361,6 +399,9 @@ describe('deterministic coverage and rendering', () => {
       },
     })
     expect(lod3.artifact.text).toContain('<lod3 seq="10..18" nodes="1" spans="10-18" recall="ctx_recall(seq)">')
+    expect(lod2.artifact.text).toContain('parent_cards (LOD1): seq=20[10..18]')
+    expect(lod3.artifact.text).toContain('parent_cards (LOD2): seq=40[10..18]')
+    expect(lod3.coverage.parentCards).toEqual([{ seq: 40, level: 2, sourceSpans: [[10, 18]] }])
     expect(lod3.coverage.images).toEqual([{ seq: 12, attachmentId: 'sha256:img', mime: 'image/png' }])
     expect(lod3.coverage.skills).toEqual([{ seq: 13, name: 'dsh-doc' }])
     expect(lod3.coverage.files).toEqual([{ seq: 14, path: 'src/core/lod2.ts' }])

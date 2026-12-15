@@ -794,8 +794,14 @@ export class Orchestrator {
   /**
    * Record successful recall-tool calls. Heat is keyed to immutable source
    * intervals, so a hit on a raw turn survives later LOD1/LOD2 consolidation.
+   * Historical card hits additionally contribute their frozen sourceSpans,
+   * because a card's own seq is not inside the raw spans of its current owner.
    */
-  recordRecall(session: Session, requestedSeqs: readonly number[]): void {
+  recordRecall(
+    session: Session,
+    requestedSeqs: readonly number[],
+    recalledCardSpans: readonly (readonly (readonly [number, number])[])[] = [],
+  ): void {
     if (this.disposed || !this.guard.isManaged(session)) return
     const state = this.ensureState(session)
     state.calibrator.noteRecall()
@@ -820,6 +826,10 @@ export class Orchestrator {
         hitSpans.push(alias.map(([start, end]) => [start, end] as Span))
       }
       covered.add(seq)
+    }
+    for (const spans of recalledCardSpans) {
+      const normalized = normalizeSourceSpans(spans)
+      if (normalized.length > 0) hitSpans.push(normalized)
     }
     const uncovered = targets.filter(seq => !covered.has(seq))
     if (hitSpans.length > 0 || uncovered.length > 0) {

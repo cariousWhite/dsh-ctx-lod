@@ -127,11 +127,22 @@ export interface RecallImage {
   readonly name?: string
 }
 
+/** Frozen provenance of a visible historical ctxlod card returned by ctx_recall. */
+export interface RecallCardInfo {
+  /** `lod1`, `lod2`, ... derived from the card event's ctxlod source kind. */
+  readonly level: LodLevel
+  /** Original source intervals covered by this card, sorted and merged. */
+  readonly sourceSpans: [number, number][]
+  /** Direct lower-level card seqs absorbed by this card; empty for LOD1. */
+  readonly parentFoldSeqs: number[]
+}
+
 export interface RecallEventMeta {
   readonly seq: number
   readonly type: string
   readonly status: 'live' | 'folded'
   readonly folded?: FoldedInfo
+  readonly card?: RecallCardInfo
 }
 
 export interface RecallResult {

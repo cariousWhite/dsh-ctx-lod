@@ -252,7 +252,7 @@ describe('Lod2Baker official silent call path', () => {
       parents,
       parsed: {
         directives: [{ rule: 'Keep deepseek-v4.1-flash and threshold 0.85 exactly.' }],
-        summary: 'Stage detail with verified conclusion. '.repeat(70),
+        summary: 'Stage detail with verified conclusion. '.repeat(64),
       },
     })
     const committed = await commitHigherLodFold({

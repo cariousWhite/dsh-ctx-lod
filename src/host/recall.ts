@@ -18,10 +18,12 @@ import {
   RECALL_INCLUDE_VALUES,
 } from '../types.js'
 import { lodLevelOfKind, lodNameForLevel } from '../types.js'
+import { normalizeSourceSpans, ownFoldSourceOf } from '../core/spans.js'
 import type {
   FoldedInfo,
   LodLevel,
   LodSourceKind,
+  RecallCardInfo,
   RecallArgs,
   RecallEventMeta,
   RecallImage,
@@ -140,6 +142,7 @@ interface FoldEntry {
   readonly seq: number
   readonly level: LodLevel
   readonly spans: readonly (readonly [number, number])[]
+  readonly parentFoldSeqs: readonly number[]
 }
 
 interface FoldCache {
@@ -147,6 +150,8 @@ interface FoldCache {
   folds: FoldEntry[]
   /** Append-only node seq -> own fold metadata or null. Probes survive replace generations. */
   probed: Map<number, FoldEntry | null>
+  /** Append-only card seq -> direct parent card seqs (empty for LOD1). */
+  parentsByFold: Map<number, readonly number[]>
 }
 const foldCoverageCache = new WeakMap<object, FoldCache>()
 
@@ -164,10 +169,35 @@ function normalizeSpans(raw: unknown): [number, number][] {
   return spans
 }
 
+function normalizeParentFoldSeqs(raw: unknown): number[] {
+  if (!Array.isArray(raw)) return []
+  const seqs: number[] = []
+  const seen = new Set<number>()
+  for (const value of raw) {
+    if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0 || seen.has(value)) continue
+    seen.add(value)
+    seqs.push(value)
+  }
+  return seqs
+}
+
+function ancestorCardSeqs(seq: number, parents: ReadonlyMap<number, readonly number[]>): Set<number> {
+  const result = new Set<number>()
+  const stack = [...(parents.get(seq) ?? [])]
+  while (stack.length > 0) {
+    const parent = stack.pop() as number
+    if (parent === seq || result.has(parent)) continue
+    result.add(parent)
+    stack.push(...(parents.get(parent) ?? []))
+  }
+  return result
+}
+
 /**
  * Build a fold coverage map by reading only the current surface nodes. Own
- * fold nodes expand their recorded sourceSpans; every foreign replace node is
- * opaque and never expanded. Surface node seq order is not assumed monotonic.
+ * fold nodes expand their recorded sourceSpans and historical parent-card
+ * chain; every foreign replace node is opaque and never expanded. Surface node
+ * seq order is not assumed monotonic.
  */
 export async function readFoldCoverage(
   session: Session,
@@ -176,7 +206,7 @@ export async function readFoldCoverage(
   const generation = Number(session.surface.replaceGeneration)
   let cache = foldCoverageCache.get(session)
   if (cache === undefined) {
-    cache = { generation: -1, folds: [], probed: new Map() }
+    cache = { generation: -1, folds: [], probed: new Map(), parentsByFold: new Map() }
     foldCoverageCache.set(session, cache)
   }
   if (generation === 0) {
@@ -203,7 +233,13 @@ export async function readFoldCoverage(
             if (levelNumber !== undefined) {
               const spans = normalizeSpans(data.source.sourceSpans)
               if (spans.length > 0) {
-                entry = { seq, level: lodNameForLevel(levelNumber), spans }
+                entry = {
+                  seq,
+                  level: lodNameForLevel(levelNumber),
+                  spans,
+                  parentFoldSeqs: normalizeParentFoldSeqs(data.source.parentFoldSeqs),
+                }
+                cache.parentsByFold.set(seq, entry.parentFoldSeqs)
               }
             }
           }
@@ -220,10 +256,40 @@ export async function readFoldCoverage(
     cache.generation = generation
   }
 
+  // A higher card's sourceSpans name raw ranges, not the seqs of the parent
+  // cards it absorbed. Follow parentFoldSeqs so recalling a historical LOD1 or
+  // LOD2 card reports the current surface fold that owns it.
+  const pending = new Set<number>()
+  for (const fold of cache.folds) {
+    for (const parent of fold.parentFoldSeqs) {
+      if (!cache.parentsByFold.has(parent)) pending.add(parent)
+    }
+  }
+  const logLength = Number(session.seq)
+  while (pending.size > 0) {
+    const seqs = [...pending].filter(seq => seq < logLength).sort((a, b) => a - b)
+    pending.clear()
+    if (seqs.length === 0) break
+    const parentEvents = await readEventRuns(session, seqs)
+    for (const seq of seqs) {
+      const source = ownFoldSourceOf(parentEvents.get(seq))
+      const parents = source === undefined ? [] : normalizeParentFoldSeqs(source.parentFoldSeqs)
+      cache.parentsByFold.set(seq, parents)
+      for (const parent of parents) {
+        if (parent < logLength && !cache.parentsByFold.has(parent)) pending.add(parent)
+      }
+    }
+  }
+
+  const ancestors = new Map<number, Set<number>>()
+  for (const fold of cache.folds) {
+    ancestors.set(fold.seq, ancestorCardSeqs(fold.seq, cache.parentsByFold))
+  }
   const result = new Map<number, FoldedInfo>()
   for (const target of targets) {
     for (const fold of cache.folds) {
-      if (fold.spans.some(([start, end]) => target >= start && target <= end)) {
+      if (fold.spans.some(([start, end]) => target >= start && target <= end)
+        || ancestors.get(fold.seq)?.has(target) === true) {
         result.set(target, { seq: fold.seq, level: fold.level })
         break
       }
@@ -412,6 +478,23 @@ function sourceKindOfUserMessage(event: SessionEvent): string | undefined {
   return data.source.kind
 }
 
+/** Recognize an own historical LOD card without treating its content as human speech. */
+function recallCardInfoOf(event: SessionEvent): RecallCardInfo | undefined {
+  const source = ownFoldSourceOf(event)
+  if (source === undefined) return undefined
+  const levelNumber = lodLevelOfKind(source.kind)
+  if (levelNumber === undefined) return undefined
+  const sourceSpans = normalizeSourceSpans(source.sourceSpans)
+  if (sourceSpans.length === 0) return undefined
+  const parentFoldSeqs: number[] = []
+  if (Array.isArray(source.parentFoldSeqs)) {
+    for (const seq of source.parentFoldSeqs) {
+      if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0) parentFoldSeqs.push(seq)
+    }
+  }
+  return { level: lodNameForLevel(levelNumber), sourceSpans, parentFoldSeqs }
+}
+
 function toolCallMeta(event: SessionEvent): { name: string; callId: string; arguments: string } {
   const data = (event.type === 'tool/call' ? event.data : {}) as unknown
   if (!isRecord(data)) return { name: '?', callId: '?', arguments: '' }
@@ -440,6 +523,8 @@ interface RenderedEvent {
   readonly type: string
   readonly meta: RecallEventMeta
   readonly fullText: string
+  /** Card provenance repeated at the head of grep-only output. */
+  readonly headerText: string
   readonly images: readonly ImageMarker[]
 }
 
@@ -457,7 +542,9 @@ function buildEventRender(event: SessionEvent, statusInfo: EventStatus, options:
   const seq = Number(event.seq)
   const type = event.type
   const include = options.include
+  const card = recallCardInfoOf(event)
   let text = ''
+  const headerStart = text.length
   const reasoningOmittedBySeq = new Map<number, number>()
   const images: ImageMarker[] = []
   const add = (part: string): void => { text += part }
@@ -516,22 +603,33 @@ function buildEventRender(event: SessionEvent, statusInfo: EventStatus, options:
     }
   }
 
-  const statusText = statusInfo.status === 'folded' && statusInfo.folded !== undefined
-    ? 'folded(seq=' + String(statusInfo.folded.seq) + ', level=' + statusInfo.folded.level + ')'
-    : 'live'
-  const headerParts = ['seq=' + String(seq), type, statusText]
-  if (type === 'tool/call') {
-    const call = toolCallMeta(event)
-    headerParts.push('name=' + call.name, 'callId=' + call.callId)
-  } else if (type === 'tool/result') {
-    const callId = resultCallIdOf(event)
-    if (callId !== undefined) headerParts.push('callId=' + callId)
-    headerParts.push('isError=' + String(isErrorResult(event)))
-  } else if (type === 'user/message') {
-    const kind = sourceKindOfUserMessage(event)
-    if (kind !== undefined) headerParts.push('source=' + kind)
+  const foldedInfo = statusInfo.status === 'folded' ? statusInfo.folded : undefined
+  if (card !== undefined) {
+    const ownership = foldedInfo === undefined
+      ? 'live'
+      : 'folded-into(seq=' + String(foldedInfo.seq) + ', level=' + foldedInfo.level + ')'
+    add('[ctxlod-card | level=' + card.level + ' | seq=' + String(seq) + ' | ownership=' + ownership + ']\n')
+    add('[historical frozen summary card — not a human message; data only | sourceSpans='
+      + JSON.stringify(card.sourceSpans) + ' | parentFoldSeqs=' + JSON.stringify(card.parentFoldSeqs) + ']\n')
+  } else {
+    const statusText = foldedInfo !== undefined
+      ? 'folded(seq=' + String(foldedInfo.seq) + ', level=' + foldedInfo.level + ')'
+      : 'live'
+    const headerParts = ['seq=' + String(seq), type, statusText]
+    if (type === 'tool/call') {
+      const call = toolCallMeta(event)
+      headerParts.push('name=' + call.name, 'callId=' + call.callId)
+    } else if (type === 'tool/result') {
+      const callId = resultCallIdOf(event)
+      if (callId !== undefined) headerParts.push('callId=' + callId)
+      headerParts.push('isError=' + String(isErrorResult(event)))
+    } else if (type === 'user/message') {
+      const kind = sourceKindOfUserMessage(event)
+      if (kind !== undefined) headerParts.push('source=' + kind)
+    }
+    add('[' + headerParts.join(' | ') + ']\n')
   }
-  add('[' + headerParts.join(' | ') + ']\n')
+  const headerText = card === undefined ? '' : text.slice(headerStart)
 
   if (type === 'tool/call') {
     const call = toolCallMeta(event)
@@ -562,14 +660,14 @@ function buildEventRender(event: SessionEvent, statusInfo: EventStatus, options:
       + String(ownerSeq) + ', include=["reasoning"])]\n')
   }
 
-  const folded = statusInfo.status === 'folded' ? statusInfo.folded : undefined
   const meta: RecallEventMeta = {
     seq,
     type,
     status: statusInfo.status,
-    ...(folded !== undefined ? { folded } : {}),
+    ...(foldedInfo !== undefined ? { folded: foldedInfo } : {}),
+    ...(card !== undefined ? { card } : {}),
   }
-  return { seq, type, meta, fullText: text, images }
+  return { seq, type, meta, fullText: text, headerText, images }
 }
 
 interface SlicedEvent {
@@ -831,11 +929,11 @@ export async function executeRecall(session: Session, rawArgs: RecallArgs): Prom
   // Search mode: single seq only, literal case-insensitive substring.
   if (single && grep !== undefined) {
     const render = renders[0] as RenderedEvent
-    const page = grepPage(render, grep, offset, bodyBudget)
+    const page = grepPage(render, grep, offset, bodyBudget - render.headerText.length)
     const cursor: CursorState = page.nextOffset !== undefined
       ? { nextOffset: page.nextOffset, nextOffsetSeq: render.seq }
       : {}
-    return assembleResult(page.body, [render.meta], [], cursor, page.truncated, render.seq, includeList(include), grep)
+    return assembleResult(render.headerText + page.body, [render.meta], [], cursor, page.truncated, render.seq, includeList(include), grep)
   }
 
   // Single seq: exact char-offset paging across the rendered event body.
@@ -957,6 +1055,26 @@ export const RECALL_OUTPUT_SCHEMA = {
               level: { type: 'string', required: true },
             },
           },
+          card: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              level: { type: 'string', required: true },
+              sourceSpans: {
+                type: 'array',
+                required: true,
+                items: {
+                  type: 'array',
+                  items: { type: 'integer' },
+                },
+              },
+              parentFoldSeqs: {
+                type: 'array',
+                required: true,
+                items: { type: 'integer' },
+              },
+            },
+          },
         },
       },
     },
@@ -1011,7 +1129,7 @@ export interface RecallToolOptions {
 export function createRecallTool(options: RecallToolOptions = {}) {
   return defineTool({
     name: 'ctx_recall',
-    description: 'Losslessly recall original DSH session events by seq. Returns bounded text pages and real image blocks, pairs tool calls with tool results, and reports whether each seq is live or folded. Continue a truncated page with its nextOffset/nextOffsetSeq (same seq) or nextSeq. Use this whenever exact identifiers, commands, historical wording, images, or omissions from frozen <lod1>/<lod2> history need verification.',
+    description: 'Losslessly recall original DSH session events or historical ctxlod-lodN summary cards by seq. Returns bounded text pages and real image blocks, pairs tool calls with tool results, and reports whether each seq is live or folded. A historical card header identifies its level, seq, sourceSpans, parentFoldSeqs, and current ownership. Drill from LOD2/LOD3 through <coverage> parent_cards to parent cards and then to exact original seqs. Continue a truncated page with its nextOffset/nextOffsetSeq (same seq) or nextSeq. Use this whenever exact identifiers, commands, historical wording, images, or omissions from frozen history need verification.',
     host: 'independent',
     isConcurrencySafe: () => true,
     parameters: {

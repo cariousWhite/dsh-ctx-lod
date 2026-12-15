@@ -1,9 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { CompactionConflictError } from '../src/host/guard.js'
-import { apply, inject, name } from '../src/host/index.js'
+import { Orchestrator, apply, inject, name } from '../src/host/index.js'
 import { RECALL_PROMPT_SECTION } from '../src/host/prompt.js'
-import { FakeSession } from './fixtures.js'
+import { FakeSession, userEvent } from './fixtures.js'
 
 function createPluginContext(compaction?: unknown): any {
   const tools: any[] = []
@@ -154,6 +154,46 @@ describe('Cordis host entry', () => {
     ctx.dispose()
     expect(tools).toEqual([])
     expect(sections).toEqual([])
+  })
+
+  it('forwards historical card sourceSpans from ctx_recall to the orchestrator heat callback', async () => {
+    const { ctx, tools } = createPluginContext()
+    const recordRecall = vi.spyOn(Orchestrator.prototype, 'recordRecall').mockImplementation(() => {})
+    apply(ctx, {})
+    try {
+      const session = new FakeSession('plugin-card-heat', [
+        userEvent(0, 'raw'),
+        userEvent(1, '<lod2>card</lod2>', {
+          source: {
+            kind: 'ctxlod-lod2',
+            form: 'notice',
+            summary: 'ctxlod frozen history',
+            schemaVersion: 1,
+            configHash: 'test-config',
+            coveredMinSeq: 0,
+            coveredMaxSeq: 0,
+            sourceSpans: [[0, 0]],
+            parentFoldSeqs: [],
+            rawTokens: 100,
+            cardTokens: 20,
+            nodeCount: 1,
+          },
+        }),
+      ])
+      session.setSurface([1], 1)
+      const tool = tools.find(item => item.name === 'ctx_recall')
+      await tool.execute(
+        { seq: '1' },
+        { agent: { session }, signal: new AbortController().signal },
+      )
+      expect(recordRecall).toHaveBeenCalledTimes(1)
+      expect(recordRecall.mock.calls[0]?.[0]).toBe(session)
+      expect(recordRecall.mock.calls[0]?.[1]).toEqual([1])
+      expect(recordRecall.mock.calls[0]?.[2]).toEqual([[[0, 0]]])
+    } finally {
+      recordRecall.mockRestore()
+      ctx.dispose()
+    }
   })
 
   it('fails closed WITHOUT registering capabilities when compaction auto is true', () => {

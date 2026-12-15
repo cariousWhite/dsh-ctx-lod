@@ -118,8 +118,16 @@ export interface Lod2CoverageFile {
   readonly path: string
 }
 
+/** One frozen parent card absorbed by this higher-LOD card. */
+export interface Lod2CoverageParent {
+  readonly seq: number
+  readonly level: number
+  readonly sourceSpans: readonly (readonly [number, number])[]
+}
+
 export interface Lod2Coverage {
   readonly spans: readonly (readonly [number, number])[]
+  readonly parentCards: readonly Lod2CoverageParent[]
   readonly images: readonly Lod2CoverageImage[]
   readonly skills: readonly Lod2CoverageSkill[]
   readonly files: readonly Lod2CoverageFile[]
@@ -642,8 +650,12 @@ function readParentCoverage(text: string): Record<string, unknown> | undefined {
   const normalized = text.replace(/\r\n/g, '\n')
   const block = /<coverage>\n([\s\S]*?)\n<\/coverage>/.exec(normalized)
   if (block === null) return undefined
+  const content = block[1] ?? ''
+  const first = content.indexOf('{')
+  const last = content.lastIndexOf('}')
+  if (first < 0 || last < first) return undefined
   try {
-    const parsed: unknown = JSON.parse(block[1] ?? '')
+    const parsed: unknown = JSON.parse(content.slice(first, last + 1))
     return isRecord(parsed) ? parsed : undefined
   } catch {
     return undefined
@@ -779,6 +791,11 @@ export function buildLod2Coverage(parents: readonly Lod2Parent[]): Lod2Coverage 
   const covered = (seq: number): boolean => spans.some(([start, end]) => seq >= start && seq <= end)
   return {
     spans: spans.map(span => [span[0], span[1]] as const),
+    parentCards: parents.map(parent => ({
+      seq: parent.seq,
+      level: parent.level,
+      sourceSpans: parent.sourceSpans.map(span => [span[0], span[1]] as const),
+    })),
     images: [...images.values()]
       .filter(image => covered(image.seq))
       .sort((a, b) => a.seq - b.seq || compareText(a.attachmentId, b.attachmentId)),
@@ -796,6 +813,18 @@ function deterministicCoverageJson(coverage: Lod2Coverage): string {
     .replace(/</g, '\\u003c')
     .replace(/\u2028/g, '\\u2028')
     .replace(/\u2029/g, '\\u2029')
+}
+
+/**
+ * Human-readable deterministic drill-down coordinates for the model. This line
+ * is built only from validated parent metadata, never from model JSON.
+ */
+function renderParentCardsLine(coverage: Lod2Coverage): string {
+  return 'parent_cards (LOD' + String(coverage.parentCards[0]?.level ?? 0) + '): '
+    + coverage.parentCards.map(parent =>
+      'seq=' + String(parent.seq) + '[' + parent.sourceSpans
+        .map(([start, end]) => String(start) + '..' + String(end))
+        .join(';') + ']').join(', ')
 }
 
 function compareText(left: string, right: string): number {
@@ -848,6 +877,7 @@ export function renderLod2Artifact(input: RenderLod2Input): RenderedLod2Artifact
     escapeLod2Text(parsed.summary),
     '</summary>',
     '<coverage>',
+    renderParentCardsLine(coverage),
     deterministicCoverageJson(coverage),
     '</coverage>',
     '</' + levelName + '>',

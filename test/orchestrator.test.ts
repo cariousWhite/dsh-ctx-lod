@@ -300,6 +300,37 @@ describe('Orchestrator', () => {
     oneOrchestrator.dispose()
   })
 
+  it('maps historical card recall heat through its frozen sourceSpans', async () => {
+    const { session, guard } = await managedSession('orchestrator-card-heat')
+    session.append('turn/start', { turn: 1 })
+    appendUserMessage(session, 'task recalled through a historical card')
+    appendAssistantMessage(session, [
+      reasoningBlock('R'.repeat(4000)),
+      textBlock('working'),
+    ])
+    appendAssistantMessage(session, 'done')
+    const harness = createHarness()
+    const orchestrator = makeOrchestrator(harness.ctx, guard, { tailTurns: 0 })
+    orchestrator.attach(harness.ctx)
+    await harness.preStep(session)
+    const state = (orchestrator as any).states.get(String(session.id))
+    const rawBlock = state.blocks.find((block: any) => block.kind === 'raw-turn')
+    expect(rawBlock).toBeDefined()
+
+    // The card seq itself is not in the block's raw spans. Only the frozen
+    // sourceSpans passed by ctx_recall make this a hit on the owning block.
+    orchestrator.recordRecall(session, [9999], [rawBlock.sourceSpans])
+    orchestrator.recordRecall(session, [9999], [rawBlock.sourceSpans])
+    expect(state.heatHits[0].spans).toEqual([rawBlock.sourceSpans])
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    session.append('turn/start', { turn: 2 })
+    await harness.preStep(session)
+    expect((await session.readEvents()).some((event: any) => event.data?.source?.kind === 'ctxlod-lod1')).toBe(false)
+    expect((orchestrator as any).states.get(String(session.id)).blocks
+      .find((block: any) => block.kind === 'raw-turn')?.zoomHeat).toBeGreaterThanOrEqual(2)
+    orchestrator.dispose()
+  })
+
   it('does not let a malformed unclosed turn/start protect all later turns', async () => {
     const { session, guard } = await managedSession('orchestrator-orphan-turn')
     session.append('turn/start', { turn: 1 })
