@@ -51,6 +51,7 @@ import {
   type GuardLogger,
   type SessionGuard,
 } from './guard.js'
+import { restoredLodArtifacts, type BakerTrigger } from './baker.js'
 
 export const DEFAULT_TAIL_TURNS = 2
 const RAW_SURFACE_TYPES: ReadonlySet<string> = new Set([
@@ -162,6 +163,36 @@ function hitSpanContained(hit: readonly Span[], parent: readonly Span[]): boolea
     parent.some(([parentStart, parentEnd]) => start >= parentStart && end <= parentEnd))
 }
 
+function availableArtifact(artifact: unknown, surfaceNodes: ReadonlySet<number>): artifact is LodArtifact {
+  if (!isRecord(artifact)) return false
+  if (typeof artifact.id !== 'string' || artifact.id.length === 0) return false
+  if (typeof artifact.level !== 'number' || !Number.isSafeInteger(artifact.level) || artifact.level < 2) return false
+  if (typeof artifact.text !== 'string' || artifact.text.length === 0) return false
+  if (typeof artifact.cardTokens !== 'number' || !finiteNonNegative(artifact.cardTokens)) return false
+  if (!Array.isArray(artifact.parentFoldSeqs) || artifact.parentFoldSeqs.length === 0) return false
+  for (const seq of artifact.parentFoldSeqs) {
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) return false
+  }
+  // Sidecars outlive the folds they summarize. Membership in the current
+  // surface is the exact liveness proof: consumed parents never resurrect.
+  return artifact.parentFoldSeqs.every(seq => surfaceNodes.has(seq as number))
+}
+
+/** Drop stale artifacts and resolve duplicate ids before handing bricks to the solver. */
+export function selectAvailableLodArtifacts(
+  restored: readonly LodArtifact[],
+  supplied: readonly LodArtifact[],
+  surfaceNodeSeqs: readonly number[],
+): LodArtifact[] {
+  const surfaceNodes = new Set(surfaceNodeSeqs.map(Number))
+  const byId = new Map<string, LodArtifact>()
+  for (const artifact of [...restored, ...supplied]) {
+    if (!availableArtifact(artifact, surfaceNodes) || byId.has(artifact.id)) continue
+    byId.set(artifact.id, artifact)
+  }
+  return [...byId.values()]
+}
+
 export interface ArtifactSource {
   /** Return immutable ready higher-LOD bricks for one session. */
   list(sessionId: string): readonly LodArtifact[]
@@ -173,7 +204,8 @@ export interface OrchestratorOptions {
   readonly logger?: GuardLogger
   readonly calibrator?: TokenCalibratorOptions
   readonly artifactSource?: ArtifactSource
-  readonly onPrebakeRequest?: (request: PrebakeRequest) => void
+  /** Second argument carries the managed session and current step selection for the baker. */
+  readonly onPrebakeRequest?: (request: PrebakeRequest, trigger: BakerTrigger) => void
   readonly tailTurns?: number
   readonly solverRules?: Partial<SolverRules>
 }
@@ -425,7 +457,7 @@ export class Orchestrator {
   private readonly logger: GuardLogger
   private readonly calibratorOptions: TokenCalibratorOptions
   private readonly artifactSource: ArtifactSource
-  private readonly onPrebakeRequest: ((request: PrebakeRequest) => void) | undefined
+  private readonly onPrebakeRequest: ((request: PrebakeRequest, trigger: BakerTrigger) => void) | undefined
   private readonly tailTurns: number
   private readonly solverRules: Partial<SolverRules> | undefined
   private readonly states = new Map<string, SessionState>()
@@ -637,7 +669,13 @@ export class Orchestrator {
     // original baseline count when committing the chosen brick.
     const originalsById = new Map<string, LodArtifact>()
     const solverArtifacts: LodArtifact[] = []
-    for (const artifact of this.artifactSource.list(String(session.id))) {
+    const restored = restoredLodArtifacts(events)
+    const mergedArtifacts = selectAvailableLodArtifacts(
+      restored,
+      this.artifactSource.list(String(session.id)),
+      surfaceNodes,
+    )
+    for (const artifact of mergedArtifacts) {
       if (typeof artifact.id !== 'string' || artifact.id.length === 0 || originalsById.has(artifact.id)) continue
       if (!finiteNonNegative(artifact.cardTokens)) continue
       originalsById.set(artifact.id, artifact)
@@ -667,7 +705,7 @@ export class Orchestrator {
       for (const seq of request.parentFoldSeqs) state.requestedPrebakeParents.add(seq)
       if (this.onPrebakeRequest !== undefined) {
         try {
-          this.onPrebakeRequest(request)
+          this.onPrebakeRequest(request, { session, modelSelection: selection })
         } catch (error: unknown) {
           this.logger.warn('dsh-ctx-lod: prebake sink failed: ' + errorMessage(error))
         }

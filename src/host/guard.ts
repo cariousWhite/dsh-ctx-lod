@@ -10,9 +10,10 @@ import type {} from '@deepseek-ai/dsh-agent'
 import type { CompactionEngine } from '@deepseek-ai/dsh-compaction'
 import type { Session, SessionEvent, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store'
-import type { CtxlodStateRecord } from '../types.js'
+import type { CtxlodStateRecord, LodArtifactRecord } from '../types.js'
 
 export const STATE_RECORD_TYPE = 'plugin:ctxlod/state' as const
+export const ARTIFACT_RECORD_TYPE = 'plugin:ctxlod/artifact' as const
 export const RECALL_TOOL_NAME = 'ctx_recall'
 
 export interface GuardLogger {
@@ -20,11 +21,21 @@ export interface GuardLogger {
   info?(message: string): void
 }
 
+export type AppendLodRecordType = typeof STATE_RECORD_TYPE | typeof ARTIFACT_RECORD_TYPE
+export type AppendLodRecordData = CtxlodStateRecord | LodArtifactRecord
 export type AppendRecord = (
   session: Session,
-  type: typeof STATE_RECORD_TYPE,
-  data: CtxlodStateRecord,
+  type: AppendLodRecordType,
+  data: AppendLodRecordData,
 ) => SessionSeq
+
+/** Route to the host's generic append helper without widening its public data map. */
+const hostAppendRecord: AppendRecord = (session, type, data) => {
+  if (type === ARTIFACT_RECORD_TYPE) {
+    return appendPluginRecord(session, ARTIFACT_RECORD_TYPE, data as LodArtifactRecord)
+  }
+  return appendPluginRecord(session, STATE_RECORD_TYPE, data as CtxlodStateRecord)
+}
 
 export type SessionClassification = 'managed' | 'legacy' | 'unknown'
 
@@ -80,20 +91,43 @@ export function findStateRecord(events: readonly SessionEvent[]): CtxlodStateRec
 export async function safeAppendLodRecord(
   session: Session,
   data: CtxlodStateRecord,
-  appendRecord: AppendRecord = appendPluginRecord as AppendRecord,
+  appendRecord?: AppendRecord,
+): Promise<number>
+export async function safeAppendLodRecord(
+  session: Session,
+  type: typeof STATE_RECORD_TYPE,
+  data: CtxlodStateRecord,
+  appendRecord?: AppendRecord,
+): Promise<number>
+export async function safeAppendLodRecord(
+  session: Session,
+  type: typeof ARTIFACT_RECORD_TYPE,
+  data: LodArtifactRecord,
+  appendRecord?: AppendRecord,
+): Promise<number>
+export async function safeAppendLodRecord(
+  session: Session,
+  typeOrData: AppendLodRecordType | CtxlodStateRecord,
+  dataOrAppend?: CtxlodStateRecord | LodArtifactRecord | AppendRecord,
+  maybeAppend?: AppendRecord,
 ): Promise<number> {
-  const seq = appendRecord(session, STATE_RECORD_TYPE, data)
+  const explicitType = typeof typeOrData === 'string'
+  const type = (explicitType ? typeOrData : STATE_RECORD_TYPE) as AppendLodRecordType
+  const data = (explicitType ? dataOrAppend : typeOrData) as AppendLodRecordData
+  const appendRecord = (explicitType ? maybeAppend : dataOrAppend) as AppendRecord | undefined
+  const append = appendRecord ?? hostAppendRecord
+  const seq = append(session, type, data)
   const from = seq as unknown as SessionLogOffset
   const to = (Number(seq) + 1) as unknown as SessionLogOffset
   const stored = (await session.readEvents(from, to))[0]
   const storedType: string | undefined = stored?.type
   if (
     stored === undefined
-    || storedType !== STATE_RECORD_TYPE
+    || storedType !== type
     || stored.ignorable !== true
-    || pluginRecordOf(stored)?.type !== STATE_RECORD_TYPE
+    || pluginRecordOf(stored)?.type !== type
   ) {
-    throw new Error(`dsh-ctx-lod: state record at seq ${String(seq)} is missing ignorable:true or is unreadable`)
+    throw new Error(`dsh-ctx-lod: ${type} record at seq ${String(seq)} is missing ignorable:true or is unreadable`)
   }
   return Number(seq)
 }
@@ -204,7 +238,7 @@ export class SessionGuard {
   constructor(options: SessionGuardOptions) {
     this.configHash = options.configHash
     this.logger = options.logger ?? console
-    this.appendRecord = options.appendRecord ?? (appendPluginRecord as AppendRecord)
+    this.appendRecord = options.appendRecord ?? hostAppendRecord
     this.recallToolName = options.recallToolName ?? RECALL_TOOL_NAME
   }
 

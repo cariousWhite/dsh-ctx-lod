@@ -102,6 +102,28 @@ describe('Cordis host entry', () => {
     expect(rejected.tools).toEqual([])
   })
 
+  it('accepts only a complete non-empty paired summary route', () => {
+    const accepted = createPluginContext()
+    expect(() => apply(accepted.ctx, {
+      summaryProvider: 'summary-provider',
+      summaryModel: 'summary-model',
+    })).not.toThrow()
+    accepted.ctx.dispose()
+
+    for (const config of [
+      { summaryProvider: 'summary-provider' },
+      { summaryModel: 'summary-model' },
+      { summaryProvider: '', summaryModel: 'summary-model' },
+      { summaryProvider: 'summary-provider', summaryModel: '' },
+      { unknown: true },
+    ]) {
+      const rejected = createPluginContext()
+      expect(() => apply(rejected.ctx, config as never)).toThrow(RangeError)
+      expect(rejected.tools).toEqual([])
+      expect(rejected.sections).toEqual([])
+    }
+  })
+
   it('registers the single ctx_recall tool and static prompt section', () => {
     const { ctx, tools, sections } = createPluginContext()
     apply(ctx, {})

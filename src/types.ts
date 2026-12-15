@@ -89,6 +89,19 @@ export interface LodArtifact {
   readonly parentFoldSeqs?: readonly number[]
 }
 
+/** Sidecar payload for one validated, immutable higher-LOD artifact. */
+export interface LodArtifactRecord {
+  readonly schemaVersion: 1
+  readonly id: string
+  readonly level: number
+  readonly text: string
+  readonly cardTokens: number
+  readonly rawTokens: number
+  readonly sourceSpans: readonly (readonly [number, number])[]
+  readonly parentFoldSeqs: readonly number[]
+  readonly contentHash: string
+}
+
 /** Sidecar marker proving a session was admitted while this plugin was active. */
 export interface CtxlodStateRecord {
   readonly schemaVersion: 1
@@ -150,5 +163,12 @@ declare module '@deepseek-ai/dsh-llm' {
 declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
     'plugin:ctxlod/state': CtxlodStateRecord
+    'plugin:ctxlod/artifact': LodArtifactRecord
+  }
+}
+
+declare module '@deepseek-ai/dsh-llm/types' {
+  interface LlmRequestPurposeMap {
+    'ctxlod-lod2': true
   }
 }

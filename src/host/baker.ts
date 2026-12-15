@@ -1,0 +1,648 @@
+/**
+ * Silent background higher-LOD baker.
+ *
+ * Solver pre-bake requests are queued per session (single-flight key, max one
+ * in-flight call per session), dispatched through the public `prepareCall` /
+ * `prepared.stream` / `BlockAssembler` path, and converted into validated
+ * immutable artifacts. Successful artifacts are stored in memory immediately
+ * and persisted as `ignorable: true` plugin sidecar records for restart/fork
+ * recovery. This module never edits the session surface, never creates a
+ * subagent, and never fills in `sessionId` or `tools` on the auxiliary request.
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import type { ModelSelection } from '@deepseek-ai/dsh-agent'
+import { BlockAssembler } from '@deepseek-ai/dsh-llm'
+import type {
+  GenerateOptions,
+  LlmFailure,
+  LlmResolvedModelInfo,
+  LlmRuntime,
+  ReasoningEffortId,
+} from '@deepseek-ai/dsh-llm'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
+import type { PrebakeRequest } from '../core/solver.js'
+import {
+  collectLod2Parents,
+  buildLod2Prompt,
+  Lod2Error,
+  Lod2InputError,
+  Lod2OutputError,
+  parseLod2Output,
+  parseLodArtifactRecord,
+  renderLod2Artifact,
+  lodArtifactFromRecord,
+} from '../core/lod2.js'
+import type { LodArtifact } from '../types.js'
+import { withActiveFoldLock } from './commit.js'
+import {
+  ARTIFACT_RECORD_TYPE,
+  safeAppendLodRecord,
+  type AppendRecord,
+  type GuardLogger,
+  type SessionGuard,
+} from './guard.js'
+
+export interface BakerRoute {
+  readonly provider: string
+  readonly model: string
+}
+
+/** Fresh route/model context captured by the orchestrator at pre-bake emission. */
+export interface BakerTrigger {
+  readonly session: Session
+  readonly modelSelection?: Readonly<ModelSelection>
+}
+
+export interface Lod2BakerOptions {
+  readonly guard?: Pick<SessionGuard, 'isManaged'>
+  /** Explicit paired summary route. Omit both fields to follow the session route. */
+  readonly route?: BakerRoute
+  readonly logger?: GuardLogger
+  readonly resolveSession?: (sessionId: string) => Session | undefined
+  /** Retries after the initial call. The default allows two retries (three calls total). */
+  readonly maxRetries?: number
+  readonly retryBaseDelayMs?: number
+  readonly retryMaxDelayMs?: number
+  /** Optional explicit output cap; omit to use the selected adapter's default. */
+  readonly maxOutputTokens?: number
+  /** Injectable timer for focused tests; production uses an abort-aware sleep. */
+  readonly wait?: (delayMs: number, signal: AbortSignal) => Promise<void>
+  /** Injectable sidecar appender for focused failure-degradation tests. */
+  readonly appendRecord?: AppendRecord
+}
+
+interface SessionWarehouse {
+  readonly artifacts: LodArtifact[]
+  readonly byKey: Map<string, LodArtifact>
+  readonly cooled: Set<string>
+}
+
+interface BakerJob {
+  readonly key: string
+  readonly request: PrebakeRequest
+  readonly session: Session
+  readonly selection?: Readonly<ModelSelection>
+  readonly headerAtEnqueue?: BakerRoute
+  readonly controller: AbortController
+  readonly promise: Promise<LodArtifact | undefined>
+  readonly resolve: (artifact: LodArtifact | undefined) => void
+  attempts: number
+  settled: boolean
+}
+
+interface SessionLane {
+  readonly sessionId: string
+  readonly queue: BakerJob[]
+  running: boolean
+  cancelled: boolean
+  active?: BakerJob
+}
+
+interface ErrorFacts {
+  readonly code?: string
+  readonly status?: number
+  readonly retryAfterMs?: number
+}
+
+interface ErrorWithFacts extends Error {
+  code?: string
+  status?: number
+  providerRetryAfterMs?: number
+}
+
+const DEFAULT_MAX_RETRIES = 2
+const DEFAULT_RETRY_BASE_DELAY_MS = 2_000
+const DEFAULT_RETRY_MAX_DELAY_MS = 30_000
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function finiteNonNegative(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function positiveInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+function validRoute(route: { readonly provider?: unknown; readonly model?: unknown } | undefined): route is BakerRoute {
+  return route !== undefined
+    && typeof route.provider === 'string' && route.provider.trim().length > 0
+    && typeof route.model === 'string' && route.model.trim().length > 0
+}
+
+function headerRouteOf(session: Session): BakerRoute | undefined {
+  try {
+    const header = session.requestHeader?.()
+    return validRoute(header?.config)
+      ? { provider: header.config.provider, model: header.config.model }
+      : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function canonicalParents(seqs: readonly number[]): string {
+  return [...new Set(seqs)].sort((a, b) => a - b).join(',')
+}
+
+/** Stable single-flight identity: session, target level, canonical parent seqs. */
+export function bakerJobKey(sessionId: string, targetLevel: number, parentFoldSeqs: readonly number[]): string {
+  return sessionId + ':' + String(targetLevel) + ':' + canonicalParents(parentFoldSeqs)
+}
+
+/** Capture the adapter-provided lowest supported reasoning effort without hardcoding a tier. */
+export function selectLowestReasoningEffort(
+  model: Readonly<LlmResolvedModelInfo>,
+): ReasoningEffortId | undefined {
+  // The host contract orders `reasoning.efforts` from least to greatest.
+  return model.reasoning?.efforts[0]?.id
+}
+
+/** Exponential delay after a failed attempt, optionally respecting provider retry-after. */
+export function backoffDelayMs(
+  failedAttempt: number,
+  baseDelayMs: number,
+  maxDelayMs: number,
+  providerRetryAfterMs?: number,
+): number {
+  const exponent = Math.max(0, Math.floor(failedAttempt) - 1)
+  const exponential = Math.min(maxDelayMs, baseDelayMs * 2 ** exponent)
+  if (providerRetryAfterMs !== undefined && Number.isFinite(providerRetryAfterMs) && providerRetryAfterMs > 0) {
+    return Math.min(maxDelayMs, Math.max(exponential, providerRetryAfterMs))
+  }
+  return exponential
+}
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new Error('dsh-ctx-lod: background bake aborted')
+}
+
+/** Abort-aware timer used for retry backoff. */
+export function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(abortReason(signal))
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, Math.max(0, delayMs))
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort)
+      reject(abortReason(signal))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function factsOf(error: unknown): ErrorFacts {
+  if (!isRecord(error)) return {}
+  const failure = isRecord(error.failure) ? error.failure : undefined
+  const code = typeof error.code === 'string'
+    ? error.code
+    : typeof failure?.code === 'string' ? failure.code : undefined
+  const status = typeof error.status === 'number'
+    ? error.status
+    : typeof failure?.status === 'number' ? failure.status : undefined
+  const retryAfterMs = typeof error.providerRetryAfterMs === 'number'
+    ? error.providerRetryAfterMs
+    : typeof failure?.providerRetryAfterMs === 'number' ? failure.providerRetryAfterMs : undefined
+  return {
+    ...(code === undefined ? {} : { code }),
+    ...(status === undefined ? {} : { status }),
+    ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+  }
+}
+
+function isAbortError(error: unknown, signal: AbortSignal): boolean {
+  if (signal.aborted) return true
+  if (!isRecord(error)) return false
+  const facts = factsOf(error)
+  return error.name === 'AbortError'
+    || facts.code === 'ABORTED'
+    || facts.code === 'LOD2_ABORTED'
+}
+
+const NON_RETRYABLE_LLM_CODES: ReadonlySet<string> = new Set([
+  'AUTH',
+  'ACCOUNT_QUOTA',
+  'ACCOUNT_SIGN_IN_REQUIRED',
+  'ACCOUNT_TOKEN_INVALID',
+  'INVALID_CREDENTIAL',
+  'MISSING_CREDENTIAL',
+  'NO_ADAPTER',
+  'NO_CREDENTIAL_STORE',
+  'INVALID_CONFIG',
+  'INVALID_REQUEST',
+  'UNSUPPORTED_REASONING_EFFORT',
+  'INVALID_PREPARED_CALL',
+  'MODEL_UNSUPPORTED',
+  'UNKNOWN_MODEL',
+  'CONTEXT_WINDOW_EXCEEDED',
+  'REGISTRATION_DISPOSED',
+  'INVALID_CATALOG',
+  'INVALID_MODEL_INFO',
+  'CONTENT_REFUSED',
+  'UNSUPPORTED_CONTENT',
+  'UNSUPPORTED_OPTION',
+  'CLIENT_UPGRADE_REQUIRED',
+  'INVALID_MODEL_CONTEXT',
+  'INVALID_MODEL_MAX_TOKENS',
+  'INVALID_MODEL_REASONING',
+  'IMAGE_OFFLOAD_REQUIRED',
+  'LOD2_INPUT_INVALID',
+  'LOD2_NO_ROUTE',
+  'LOD2_STALE_REQUEST',
+])
+
+function isRetryable(error: unknown, signal: AbortSignal): boolean {
+  if (isAbortError(error, signal)) return false
+  if (error instanceof Lod2Error) return error.retryable
+  const facts = factsOf(error)
+  if (facts.code !== undefined && NON_RETRYABLE_LLM_CODES.has(facts.code)) return false
+  if (facts.status !== undefined && facts.status >= 400 && facts.status < 500) {
+    return facts.status === 408 || facts.status === 429
+  }
+  return true
+}
+
+function failureToError(failure: LlmFailure): ErrorWithFacts {
+  const error = new Error(failure.message) as ErrorWithFacts
+  error.name = 'Lod2LlmFailure'
+  if (typeof failure.code === 'string') error.code = failure.code
+  if (typeof failure.status === 'number') error.status = failure.status
+  if (typeof failure.providerRetryAfterMs === 'number') error.providerRetryAfterMs = failure.providerRetryAfterMs
+  return error
+}
+
+/**
+ * Restore validated immutable artifacts from this plugin's sidecar records.
+ * Unknown/tampered records are ignored and never block projection.
+ */
+export function restoredLodArtifacts(events: readonly SessionEvent[]): LodArtifact[] {
+  const byId = new Map<string, LodArtifact>()
+  for (const event of events) {
+    const record = pluginRecordOf(event)
+    if (record?.type !== ARTIFACT_RECORD_TYPE) continue
+    const parsed = parseLodArtifactRecord(record.data)
+    if (parsed === undefined || byId.has(parsed.id)) continue
+    byId.set(parsed.id, lodArtifactFromRecord(parsed))
+  }
+  return [...byId.values()]
+}
+
+function surfaceContainsParents(session: Session, request: PrebakeRequest): boolean {
+  const nodes = new Set([...session.surface.nodes].map(Number))
+  return request.parentFoldSeqs.length > 0
+    && request.parentFoldSeqs.every(seq => nodes.has(seq))
+}
+
+export class Lod2Baker {
+  private readonly llm: LlmRuntime
+  private readonly guard: Pick<SessionGuard, 'isManaged'> | undefined
+  private readonly route: BakerRoute | undefined
+  private readonly logger: GuardLogger
+  private readonly resolveSession: ((sessionId: string) => Session | undefined) | undefined
+  private readonly maxRetries: number
+  private readonly retryBaseDelayMs: number
+  private readonly retryMaxDelayMs: number
+  private readonly maxOutputTokens: number | undefined
+  private readonly wait: (delayMs: number, signal: AbortSignal) => Promise<void>
+  private readonly appendRecord: AppendRecord | undefined
+  private readonly lanes = new Map<string, SessionLane>()
+  private readonly stores = new Map<string, SessionWarehouse>()
+  private readonly inFlight = new Map<string, BakerJob>()
+  private detachSessionDisposed: (() => void) | undefined
+  private disposed = false
+
+  constructor(ctx: Pick<Context, 'llm'>, options: Lod2BakerOptions = {}) {
+    this.llm = ctx.llm
+    this.guard = options.guard
+    if (options.route !== undefined && !validRoute(options.route)) {
+      throw new RangeError('dsh-ctx-lod: summary provider and model must be configured together as non-empty strings')
+    }
+    this.route = options.route
+    this.logger = options.logger ?? console
+    this.resolveSession = options.resolveSession
+    this.maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES
+    this.retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS
+    this.retryMaxDelayMs = options.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS
+    this.maxOutputTokens = options.maxOutputTokens
+    this.wait = options.wait ?? waitForRetry
+    this.appendRecord = options.appendRecord
+    if (!Number.isSafeInteger(this.maxRetries) || this.maxRetries < 0) {
+      throw new RangeError('dsh-ctx-lod: maxRetries must be a non-negative integer')
+    }
+    if (!finiteNonNegative(this.retryBaseDelayMs) || this.retryBaseDelayMs <= 0) {
+      throw new RangeError('dsh-ctx-lod: retryBaseDelayMs must be positive')
+    }
+    if (!finiteNonNegative(this.retryMaxDelayMs) || this.retryMaxDelayMs < this.retryBaseDelayMs) {
+      throw new RangeError('dsh-ctx-lod: retryMaxDelayMs must be >= retryBaseDelayMs')
+    }
+    if (this.maxOutputTokens !== undefined && !positiveInteger(this.maxOutputTokens)) {
+      throw new RangeError('dsh-ctx-lod: maxOutputTokens must be a positive integer')
+    }
+  }
+
+  /** Subscribe to host session disposal so in-flight requests abort immediately. */
+  attach(ctx: Pick<Context, 'on'>): void {
+    if (this.disposed || this.detachSessionDisposed !== undefined) return
+    this.detachSessionDisposed = ctx.on('session/disposed', (session) => {
+      this.cancelSession(String(session.id))
+    })
+  }
+
+  /** Immutable artifacts currently available for a session (including unpersisted memory fallback). */
+  list(sessionId: string): readonly LodArtifact[] {
+    const store = this.stores.get(sessionId)
+    return store === undefined ? [] : [...store.artifacts]
+  }
+
+  /**
+   * Enqueue one pre-bake request. The returned promise never rejects: permanent
+   * failures cool the key and resolve undefined so callers cannot leak an
+   * unhandled rejection into the main conversation.
+   */
+  enqueue(request: PrebakeRequest, trigger?: BakerTrigger): Promise<LodArtifact | undefined> {
+    if (this.disposed) return Promise.resolve(undefined)
+    const sessionId = typeof request?.sessionId === 'string' ? request.sessionId : ''
+    const session = trigger?.session ?? (sessionId.length > 0 ? this.resolveSession?.(sessionId) : undefined)
+    if (session === undefined || String(session.id) !== sessionId
+      || !Number.isSafeInteger(request.targetLevel) || request.targetLevel < 2
+      || !Array.isArray(request.parentFoldSeqs) || request.parentFoldSeqs.length === 0) {
+      this.logger.warn('dsh-ctx-lod: ignored malformed or unresolvable pre-bake request')
+      return Promise.resolve(undefined)
+    }
+    if (this.guard !== undefined && !this.guard.isManaged(session)) return Promise.resolve(undefined)
+
+    const key = bakerJobKey(sessionId, request.targetLevel, request.parentFoldSeqs)
+    const existingJob = this.inFlight.get(key)
+    if (existingJob !== undefined) return existingJob.promise
+    const store = this.storeOf(sessionId)
+    const existingArtifact = store.byKey.get(key)
+    if (existingArtifact !== undefined) return Promise.resolve(existingArtifact)
+    if (store.cooled.has(key)) return Promise.resolve(undefined)
+
+    let resolveJob: (artifact: LodArtifact | undefined) => void = () => undefined
+    const promise = new Promise<LodArtifact | undefined>((resolve) => { resolveJob = resolve })
+    const headerAtEnqueue = headerRouteOf(session)
+    const job: BakerJob = {
+      key,
+      request,
+      session,
+      ...(trigger?.modelSelection === undefined ? {} : { selection: trigger.modelSelection }),
+      ...(headerAtEnqueue === undefined ? {} : { headerAtEnqueue }),
+      controller: new AbortController(),
+      promise,
+      resolve: resolveJob,
+      attempts: 0,
+      settled: false,
+    }
+    this.inFlight.set(key, job)
+    let lane = this.lanes.get(sessionId)
+    if (lane === undefined || lane.cancelled) {
+      lane = { sessionId, queue: [], running: false, cancelled: false }
+      this.lanes.set(sessionId, lane)
+    }
+    lane.queue.push(job)
+    this.pump(lane)
+    return promise
+  }
+
+  /** Abort and forget every queued/in-flight bake for one disposed session. */
+  cancelSession(sessionId: string): void {
+    const lane = this.lanes.get(sessionId)
+    if (lane !== undefined) {
+      lane.cancelled = true
+      if (this.lanes.get(sessionId) === lane) this.lanes.delete(sessionId)
+      for (const job of lane.queue.splice(0)) {
+        job.controller.abort(new Error('dsh-ctx-lod: session disposed'))
+        this.finishJob(job, undefined)
+      }
+      if (lane.active !== undefined) {
+        lane.active.controller.abort(new Error('dsh-ctx-lod: session disposed'))
+        // Settle immediately even if an adapter ignores AbortSignal; late
+        // worker unwinding is ignored by finishJob's idempotent guard.
+        this.finishJob(lane.active, undefined)
+      }
+    }
+    this.stores.delete(sessionId)
+  }
+
+  /** Plugin unload: abort every lane and prevent any further model call. */
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    if (this.detachSessionDisposed !== undefined) {
+      try { this.detachSessionDisposed() } catch { /* host event scope may already be unwound */ }
+      this.detachSessionDisposed = undefined
+    }
+    for (const sessionId of [...this.lanes.keys()]) this.cancelSession(sessionId)
+    this.lanes.clear()
+    this.inFlight.clear()
+    this.stores.clear()
+  }
+
+  private storeOf(sessionId: string): SessionWarehouse {
+    let store = this.stores.get(sessionId)
+    if (store === undefined) {
+      store = { artifacts: [], byKey: new Map(), cooled: new Set() }
+      this.stores.set(sessionId, store)
+    }
+    return store
+  }
+
+  private finishJob(job: BakerJob, artifact: LodArtifact | undefined): void {
+    if (job.settled) return
+    job.settled = true
+    if (this.inFlight.get(job.key) === job) this.inFlight.delete(job.key)
+    job.resolve(artifact)
+  }
+
+  private pump(lane: SessionLane): void {
+    if (this.disposed || lane.cancelled || lane.running || lane.queue.length === 0) return
+    const laneStillCurrent = this.lanes.get(lane.sessionId) === lane
+    if (!laneStillCurrent) return
+    const job = lane.queue.shift() as BakerJob
+    lane.running = true
+    lane.active = job
+    void this.runJob(lane, job).then(
+      (artifact) => { this.finishJob(job, artifact) },
+      (error: unknown) => {
+        try { this.logger.warn('dsh-ctx-lod: background bake worker failed: ' + errorMessage(error)) } catch { /* logging is best-effort */ }
+        this.finishJob(job, undefined)
+      },
+    ).finally(() => {
+      lane.running = false
+      lane.active = undefined
+      if (this.lanes.get(lane.sessionId) === lane && !lane.cancelled) this.pump(lane)
+    }).catch(() => { /* no worker failure may become an unhandled rejection */ })
+  }
+
+  private async runJob(lane: SessionLane, job: BakerJob): Promise<LodArtifact | undefined> {
+    const signal = job.controller.signal
+    const maxAttempts = 1 + this.maxRetries
+    while (job.attempts < maxAttempts) {
+      if (this.disposed || lane.cancelled || signal.aborted) return undefined
+      job.attempts += 1
+      try {
+        return await this.bakeOnce(job, signal)
+      } catch (error: unknown) {
+        if (this.disposed || lane.cancelled || isAbortError(error, signal)) return undefined
+        const retryable = isRetryable(error, signal)
+        const facts = factsOf(error)
+        const store = this.stores.get(lane.sessionId)
+        if (!retryable || job.attempts >= maxAttempts) {
+          store?.cooled.add(job.key)
+          this.logger.warn('dsh-ctx-lod: background bake cooled ' + job.key + ' after '
+            + String(job.attempts) + ' attempt(s): ' + errorMessage(error))
+          return undefined
+        }
+        const delay = backoffDelayMs(job.attempts, this.retryBaseDelayMs, this.retryMaxDelayMs, facts.retryAfterMs)
+        this.logger.warn('dsh-ctx-lod: background bake attempt ' + String(job.attempts) + ' failed for '
+          + job.key + ': ' + errorMessage(error) + '; retrying in ' + String(delay) + 'ms')
+        try {
+          await this.wait(delay, signal)
+        } catch {
+          return undefined
+        }
+      }
+    }
+    return undefined
+  }
+
+  private async bakeOnce(job: BakerJob, signal: AbortSignal): Promise<LodArtifact> {
+    signal.throwIfAborted()
+    if (!surfaceContainsParents(job.session, job.request)) {
+      throw new Lod2InputError('pre-bake parents are no longer present on the current surface (stale request)')
+    }
+    const events = await job.session.readEvents()
+    signal.throwIfAborted()
+    if (!surfaceContainsParents(job.session, job.request)) {
+      throw new Lod2InputError('pre-bake parents were consumed while reading the event snapshot')
+    }
+    const parents = collectLod2Parents(events, job.request)
+    const prompt = buildLod2Prompt({ targetLevel: job.request.targetLevel, parents })
+    const route = this.resolveRoute(job)
+    if (route === undefined) {
+      const error = new Lod2Error('no explicit summary route and no current session route are available', 'LOD2_NO_ROUTE', false)
+      throw error
+    }
+
+    const call = await this.llm.prepareCall({
+      provider: route.provider,
+      model: route.model,
+      ...(this.maxOutputTokens === undefined ? {} : { maxTokens: this.maxOutputTokens }),
+    }, signal, (controls, model) => {
+      const effort = selectLowestReasoningEffort(model)
+      return effort === undefined ? controls : { ...controls, reasoningEffort: effort }
+    })
+    signal.throwIfAborted()
+
+    // Deliberately no sessionId and no tools: this is a silent auxiliary call
+    // that cannot write the main conversation or inherit its tool surface.
+    const options: GenerateOptions = {
+      ...call.config,
+      messages: [{ role: 'user', content: [{ type: 'text', text: prompt.user }] }],
+      system: prompt.system,
+      purpose: 'ctxlod-lod2',
+      signal,
+    }
+    const assembler = new BlockAssembler()
+    for await (const chunk of call.stream(options)) {
+      signal.throwIfAborted()
+      assembler.push(chunk)
+    }
+    signal.throwIfAborted()
+
+    const finish = assembler.finish
+    if (finish.kind === 'aborted') {
+      const error = new Error(finish.failure.message) as ErrorWithFacts
+      error.name = 'AbortError'
+      error.code = finish.failure.code
+      throw error
+    }
+    if (finish.kind === 'error') throw failureToError(finish.failure)
+    if (finish.kind === 'max-tokens') {
+      throw new Lod2OutputError('LOD2_OUTPUT_TRUNCATED', 'background bake reached maxOutputTokens before completing JSON')
+    }
+    if (finish.kind === 'tool-calls') {
+      throw new Lod2OutputError('LOD2_OUTPUT_INVALID_SCHEMA', 'background bake returned a tool call instead of summary JSON')
+    }
+
+    const blocks = assembler.blocks()
+    const textParts: string[] = []
+    for (const block of blocks) {
+      if (block.type === 'text') {
+        textParts.push(block.text)
+        continue
+      }
+      if (block.type === 'reasoning') continue
+      throw new Lod2OutputError('LOD2_OUTPUT_INVALID_SCHEMA', 'background bake returned non-text block "' + block.type + '"')
+    }
+    const parsed = parseLod2Output(textParts.join(''))
+    const rendered = renderLod2Artifact({
+      level: job.request.targetLevel,
+      parents,
+      parsed,
+    })
+    signal.throwIfAborted()
+
+    // Acceptance, memory publication, and sidecar append share the fold lock:
+    // a fold cannot consume these parents between the liveness check and the
+    // append of a now-dead artifact.
+    await withActiveFoldLock(job.session, async () => {
+      signal.throwIfAborted()
+      if (this.disposed || !surfaceContainsParents(job.session, job.request)) {
+        throw new Lod2InputError('pre-bake parents became stale before artifact acceptance')
+      }
+      // Memory availability comes first: a sidecar failure must not discard a
+      // fully validated artifact from the current process.
+      const store = this.storeOf(String(job.session.id))
+      store.byKey.set(job.key, rendered.artifact)
+      store.artifacts.push(rendered.artifact)
+      try {
+        await safeAppendLodRecord(
+          job.session,
+          ARTIFACT_RECORD_TYPE,
+          rendered.record,
+          this.appendRecord,
+        )
+      } catch (error: unknown) {
+        if (signal.aborted || this.disposed) throw abortReason(signal)
+        // Sidecar durability is best-effort. The live artifact remains available;
+        // a restart simply re-bakes from the frozen parents if needed.
+        this.logger.warn('dsh-ctx-lod: could not persist artifact ' + rendered.artifact.id
+          + '; keeping in-memory fallback: ' + errorMessage(error))
+      }
+    })
+    signal.throwIfAborted()
+    if (this.disposed) throw abortReason(signal)
+    return rendered.artifact
+  }
+
+  private resolveRoute(job: BakerJob): BakerRoute | undefined {
+    if (validRoute(this.route)) return { provider: this.route.provider, model: this.route.model }
+    const header = headerRouteOf(job.session)
+    const headerChanged = header !== undefined && job.headerAtEnqueue !== undefined
+      && (header.provider !== job.headerAtEnqueue.provider || header.model !== job.headerAtEnqueue.model)
+    // A long-queued bake must follow a newer committed route after the main
+    // conversation switches models. Otherwise the enqueue-time step selection
+    // is the freshest available route hint.
+    if (headerChanged) return header
+    if (validRoute(job.selection)) {
+      return { provider: job.selection.provider, model: job.selection.model }
+    }
+    if (header !== undefined) return header
+    const context = job.session.requestContext?.()
+    if (validRoute(context)) return { provider: context.provider, model: context.model }
+    return undefined
+  }
+}

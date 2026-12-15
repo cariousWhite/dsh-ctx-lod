@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  ARTIFACT_RECORD_TYPE,
   CompactionConflictError,
   SessionGuard,
   assertCompactionAutoDisabled,
@@ -57,6 +58,35 @@ describe('config hash and state records', () => {
     await expect(safeAppendLodRecord(bad as any, {
       schemaVersion: 1, managed: true, activeConfigHash: 'h',
     }, badAppend)).rejects.toThrow(/ignorable:true/)
+  })
+
+  it('asserts ignorable:true for artifact sidecar records too', async () => {
+    const payload = {
+      schemaVersion: 1,
+      id: 'artifact-1',
+      level: 2,
+      text: '<lod2>frozen</lod2>',
+      cardTokens: 4,
+      rawTokens: 10,
+      sourceSpans: [[0, 1]],
+      parentFoldSeqs: [2],
+      contentHash: 'hash',
+    }
+    const good = new FakeSession('artifact-record-good')
+    const seq = await safeAppendLodRecord(good as any, ARTIFACT_RECORD_TYPE, payload as any, markerAppend())
+    expect(seq).toBe(0)
+    expect(good.events[0]).toMatchObject({
+      type: ARTIFACT_RECORD_TYPE,
+      ignorable: true,
+      data: payload,
+    })
+
+    const bad = new FakeSession('artifact-record-bad')
+    const badAppend: any = (session: FakeSession, type: string, data: unknown) => {
+      return session.appendFake({ type, data })
+    }
+    await expect(safeAppendLodRecord(bad as any, ARTIFACT_RECORD_TYPE, payload as any, badAppend))
+      .rejects.toThrow(/ignorable:true/)
   })
 })
 

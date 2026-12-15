@@ -16,25 +16,55 @@ import {
 import { registerRecallPrompt } from './prompt.js'
 import { createRecallTool } from './recall.js'
 import { Orchestrator } from './orchestrator.js'
+import { Lod2Baker } from './baker.js'
 
 export const name = 'ctxlod'
 export const inject = ['tools', 'systemPrompt', 'sessions', 'agents', 'llm'] as const
 
-/** Phase 3A exposes only the default recursive mode; future modes slot in here. */
+/** Phase 3B keeps the single default recursive mode and adds an optional paired summary route. */
 export interface Config {
   readonly mode?: 'default'
+  /** Optional explicit summary provider; must be paired with summaryModel. */
+  readonly summaryProvider?: string
+  /** Optional explicit summary model; must be paired with summaryProvider. */
+  readonly summaryModel?: string
 }
 
-function normalizedConfig(config: Config): Required<Config> {
+interface NormalizedConfig {
+  readonly mode: 'default'
+  readonly summaryProvider?: string
+  readonly summaryModel?: string
+}
+
+function normalizedConfig(config: Config): NormalizedConfig {
   if (typeof config !== 'object' || config === null || Array.isArray(config)) {
     throw new RangeError('dsh-ctx-lod: config must be an object')
   }
   for (const key of Object.keys(config)) {
-    if (key !== 'mode') throw new RangeError('dsh-ctx-lod: unsupported config key "' + key + '"')
+    if (key !== 'mode' && key !== 'summaryProvider' && key !== 'summaryModel') {
+      throw new RangeError('dsh-ctx-lod: unsupported config key "' + key + '"')
+    }
   }
   const mode = config.mode ?? 'default'
-  if (mode !== 'default') throw new RangeError('dsh-ctx-lod: Phase 3A supports only mode "default"')
-  return { mode }
+  if (mode !== 'default') throw new RangeError('dsh-ctx-lod: supports only mode "default"')
+  const hasProvider = config.summaryProvider !== undefined
+  const hasModel = config.summaryModel !== undefined
+  if (hasProvider !== hasModel) {
+    throw new RangeError('dsh-ctx-lod: summaryProvider and summaryModel must be configured together')
+  }
+  if (hasProvider && (typeof config.summaryProvider !== 'string' || config.summaryProvider.trim().length === 0
+    || typeof config.summaryModel !== 'string' || config.summaryModel.trim().length === 0)) {
+    throw new RangeError('dsh-ctx-lod: summaryProvider and summaryModel must be non-empty strings')
+  }
+  return {
+    mode,
+    ...(hasProvider
+      ? {
+          summaryProvider: (config.summaryProvider as string).trim(),
+          summaryModel: (config.summaryModel as string).trim(),
+        }
+      : {}),
+  }
 }
 
 export function apply(ctx: Context, config: Config = {}): void {
@@ -49,10 +79,22 @@ export function apply(ctx: Context, config: Config = {}): void {
     logger: ctx.logger,
     appendRecord: undefined,
   })
+  const baker = new Lod2Baker(ctx, {
+    guard,
+    logger: ctx.logger,
+    resolveSession: sessionId => ctx.sessions.get(sessionId as Parameters<typeof ctx.sessions.get>[0]),
+    ...(resolvedConfig.summaryProvider !== undefined && resolvedConfig.summaryModel !== undefined
+      ? { route: { provider: resolvedConfig.summaryProvider, model: resolvedConfig.summaryModel } }
+      : {}),
+  })
   const orchestrator = new Orchestrator(ctx, {
     configHash,
     guard,
     logger: ctx.logger,
+    artifactSource: baker,
+    onPrebakeRequest: (request, trigger) => {
+      void baker.enqueue(request, trigger)
+    },
   })
   let tornDown = false
   const disposers: (() => void)[] = []
@@ -65,6 +107,8 @@ export function apply(ctx: Context, config: Config = {}): void {
   disposers.push(registerRecallPrompt(ctx, session => guard.isManaged(session)))
   guard.attach(ctx)
   orchestrator.attach(ctx)
+  baker.attach(ctx)
+  disposers.push(() => baker.dispose())
   disposers.push(() => orchestrator.dispose())
   disposers.push(() => guard.dispose())
 
@@ -102,9 +146,11 @@ export * from './prompt.js'
 export * from './recall.js'
 export * from './commit.js'
 export * from './orchestrator.js'
+export * from './baker.js'
 export * from '../core/solver.js'
 export * from '../core/token-calibrator.js'
 export * from '../core/lod1.js'
+export * from '../core/lod2.js'
 export * from '../core/spans.js'
 export * from '../core/tokens.js'
 export * from '../core/tools-anchor.js'
