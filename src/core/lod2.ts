@@ -17,6 +17,13 @@ import {
 } from '../types.js'
 import { normalizeSourceSpans, ownFoldSourceOf, type Span } from './spans.js'
 import { estimateTokens } from './tokens.js'
+import { isReadOnlyToolName } from './tools-anchor.js'
+import {
+  attachTurnSummaryToLod1Text,
+  restoredTurnSummaryEntries,
+  selectTurnSummaryForRange,
+  validateTurnSummaryMarkdown,
+} from './turn-summary.js'
 
 /** A baked card must save at least 15% of its frozen parent cards' baseline tokens. */
 export const LOD2_COMPRESSION_MAX_RATIO = 0.85
@@ -366,7 +373,9 @@ function collectLod1Anchors(
           addSkill(skills, seq, typeof data.source.name === 'string' ? data.source.name : 'skill')
         }
       }
-      if (event.type === 'tool/call') {
+      const dispatchEvent = (event.type as string) === 'tool/call'
+        || (event.type as string) === 'tool/ptc-dispatch-start'
+      if (dispatchEvent) {
         const data = event.data as unknown
         if (!isRecord(data)) continue
         const name = typeof data.name === 'string' && data.name.length > 0 ? data.name : 'tool'
@@ -376,7 +385,11 @@ function collectLod1Anchors(
             ? args.name
             : typeof args.skill === 'string' ? args.skill : 'skill'
           addSkill(skills, seq, skillName)
+          continue
         }
+        // Coverage only keeps core produced files. Read-only exploration tools
+        // (read/grep/glob/search/list) must never flood higher-LOD coverage.
+        if (isReadOnlyToolName(name)) continue
         for (const path of toolPaths(name, args)) addFile(files, seq, path)
       }
     }
@@ -407,6 +420,7 @@ export function collectLod2Parents(
   }
   const seen = new Set<number>()
   const parents: Lod2Parent[] = []
+  const turnSummaries = restoredTurnSummaryEntries(events)
   for (const seq of request.parentFoldSeqs) {
     if (!seqNumber(seq)) throw new Lod2InputError('parent fold seq must be a non-negative safe integer')
     if (seen.has(seq)) throw new Lod2InputError('duplicate parent fold seq ' + String(seq))
@@ -429,7 +443,28 @@ export function collectLod2Parents(
     if (!finiteNonNegative(source.rawTokens)) {
       throw new Lod2InputError('parent fold seq ' + String(seq) + ' has invalid rawTokens')
     }
-    const text = eventUserText(event)
+    let text = eventUserText(event)
+    if (level === 1 && !text.includes('<turn-summary')) {
+      // Late summaries are matched by interval containment/intersection: their
+      // turn range may be wider or shifted relative to the frozen card range.
+      const match = selectTurnSummaryForRange(
+        turnSummaries,
+        source.coveredMinSeq,
+        source.coveredMaxSeq,
+        spans,
+      )
+      if (match !== undefined) {
+        const markdown = validateTurnSummaryMarkdown(match.record.summaryMarkdown)
+        if (markdown !== undefined) {
+          text = attachTurnSummaryToLod1Text(
+            text,
+            match.record.turnStartSeq,
+            match.record.turnEndSeq,
+            markdown,
+          )
+        }
+      }
+    }
     if (text.trim().length === 0) {
       throw new Lod2InputError('parent fold seq ' + String(seq) + ' has no readable frozen text')
     }
@@ -696,7 +731,6 @@ function mergeLod1Coverage(
   text: string,
   images: Map<string, Lod2CoverageImage>,
   skills: Map<string, Lod2CoverageSkill>,
-  files: Map<string, Lod2CoverageFile>,
 ): void {
   // Fallback for synthetic/test parents without authoritative anchors. Only
   // the trailing code-generated images/manifest blocks are parsed, and global
@@ -714,29 +748,12 @@ function mergeLod1Coverage(
       end = cursor - 1
     }
   }
+  // Legacy/synthetic LOD1 text only carries a read manifest; read-only
+  // exploration paths are intentionally NOT promoted into higher-LOD coverage.
   if (lines[end] === '</manifest>') {
     let cursor = end - 1
     while (cursor >= 0 && !(lines[cursor] ?? '').startsWith('<manifest ')) cursor -= 1
-    if (cursor >= 0) {
-      for (const line of lines.slice(cursor + 1, end)) {
-        const read = /^(read|read_image|grep|glob|ls|find)\s+(.*?)\s+\[seq=(\d+)\]$/.exec(line)
-        if (read === null) continue
-        const tool = read[1] ?? ''
-        const detail = read[2] ?? ''
-        const seq = Number(read[3])
-        let path = ''
-        if (tool === 'read' || tool === 'read_image') {
-          path = detail
-        } else if (detail.startsWith('in ')) {
-          path = detail.slice(3)
-        } else {
-          const separator = detail.lastIndexOf(' in ')
-          if (separator >= 0) path = detail.slice(separator + 4)
-        }
-        if (path.length > 0) addFile(files, seq, path)
-      }
-      end = cursor - 1
-    }
+    if (cursor >= 0) end = cursor - 1
   }
   for (const line of imageLines) {
     const image = /^\[image seq=(\d+) attachmentId="([^"]+)" mime="([^"]*)" \| omitted; ctx_recall\(seq=(\d+)\)\]$/.exec(line)
@@ -770,7 +787,7 @@ function mergeParentAnchors(
   if (parent.coverage !== undefined) {
     mergeCoverageAnchors(parent.coverage, images, skills, files)
   } else {
-    mergeLod1Coverage(parent.text, images, skills, files)
+    mergeLod1Coverage(parent.text, images, skills)
   }
 }
 
@@ -779,6 +796,9 @@ function mergeParentAnchors(
  * for deterministic transcript anchors; higher parents contribute their already
  * code-generated coverage JSON, never model-authored prose.
  */
+export const MAX_LOD2_COVERAGE_FILES = 12
+export const MAX_LOD2_COVERAGE_SKILLS = 12
+
 export function buildLod2Coverage(parents: readonly Lod2Parent[]): Lod2Coverage {
   const spans = normalizeSourceSpans(parents.flatMap(parent => parent.sourceSpans))
   const images = new Map<string, Lod2CoverageImage>()
@@ -801,10 +821,12 @@ export function buildLod2Coverage(parents: readonly Lod2Parent[]): Lod2Coverage 
       .sort((a, b) => a.seq - b.seq || compareText(a.attachmentId, b.attachmentId)),
     skills: [...skills.values()]
       .filter(skill => covered(skill.seq))
-      .sort((a, b) => a.seq - b.seq || compareText(a.name, b.name)),
+      .sort((a, b) => a.seq - b.seq || compareText(a.name, b.name))
+      .slice(0, MAX_LOD2_COVERAGE_SKILLS),
     files: [...files.values()]
       .filter(file => covered(file.seq))
-      .sort((a, b) => a.seq - b.seq || compareText(a.path, b.path)),
+      .sort((a, b) => a.seq - b.seq || compareText(a.path, b.path))
+      .slice(-MAX_LOD2_COVERAGE_FILES),
   }
 }
 

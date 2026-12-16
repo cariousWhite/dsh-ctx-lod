@@ -118,10 +118,15 @@ function appendAssistantWithUsage(session: Session, usage: TokenUsage, text = 'F
 }
 
 const RULES: Partial<SolverRules> = {
-  hwmRatio: 0.3,
-  breathingTargetRatio: 0.9,
-  prebakeRatio: 0.6,
-  brickTargetTokens: 100,
+  // Small fixture-scale v3 thresholds with independent per-layer quotas.
+  lod0PrebakeTokens: 20,
+  lod0ReplaceTokens: 50,
+  lod1PrebakeTokens: 1,
+  lod1ReplaceTokens: 1,
+  lod2PlusPrebakeTokens: 1,
+  lod2PlusReplaceTokens: 1,
+  emergencyCeilingRatio: 0.85,
+  tailMaxTokens: 50_000,
 }
 
 function makeOrchestrator(
@@ -158,7 +163,7 @@ describe('Orchestrator', () => {
     orchestrator.dispose()
   })
 
-  it('folds only the oldest unprotected raw turn at HWM and leaves an older LOD1 byte-frozen', async () => {
+  it('folds only the oldest unprotected raw turn at the LOD0 replace line and leaves an older LOD1 byte-frozen', async () => {
     const { session, guard } = await managedSession('orchestrator-fold')
     appendRichTurn(session, 1, 4000)
     const oldFold = await commitLod1Fold({ session, startIndex: 0, endIndex: 3, configHash: 'cfg' })
@@ -354,7 +359,7 @@ describe('Orchestrator', () => {
     orchestrator.dispose()
   })
 
-  it('commits every ready LOD2 brick in one pre-step while keeping frozen order', async () => {
+  it('commits the ready LOD2 batch covering the leftmost LOD1 prefix in one pre-step while keeping frozen order', async () => {
     const { session, guard } = await managedSession('orchestrator-ready-bricks')
     appendRichTurn(session, 1, 3000)
     appendRichTurn(session, 2, 3000)
@@ -366,20 +371,12 @@ describe('Orchestrator', () => {
     const spans = normalizeSourceSpans([...first.source.sourceSpans, ...second.source.sourceSpans])
     const bricks: LodArtifact[] = [
       {
-        id: 'brick-1',
+        id: 'batch-1',
         level: 2,
-        text: '<lod2>FIRST FROZEN BRICK</lod2>',
+        text: '<lod2>FIRST FROZEN BATCH</lod2>',
         cardTokens: 5,
-        sourceSpans: first.source.sourceSpans,
-        parentFoldSeqs: [Number(first.seq)],
-      },
-      {
-        id: 'brick-2',
-        level: 2,
-        text: '<lod2>SECOND FROZEN BRICK</lod2>',
-        cardTokens: 5,
-        sourceSpans: second.source.sourceSpans,
-        parentFoldSeqs: [Number(second.seq)],
+        sourceSpans: spans,
+        parentFoldSeqs: [Number(first.seq), Number(second.seq)],
       },
     ]
     expect(spans.length).toBeGreaterThan(0)
@@ -387,23 +384,19 @@ describe('Orchestrator', () => {
     const orchestrator = makeOrchestrator(ctx, guard, {
       tailTurns: 0,
       artifactSource: { list: id => id === String(session.id) ? bricks : [] },
-      solverRules: { ...RULES, hwmRatio: 0.01, brickTargetTokens: 5 },
+      solverRules: { ...RULES },
     })
     orchestrator.attach(ctx)
     await preStep(session)
 
     const events: any[] = await session.readEvents()
     const lod2 = events.filter(event => event.data?.source?.kind === 'ctxlod-lod2')
-    expect(lod2).toHaveLength(2)
-    expect(lod2.map(event => event.data.source.parentFoldSeqs)).toEqual([
-      [Number(second.seq)],
-      [Number(first.seq)],
-    ])
-    const surface = session.surface.nodes.map(Number)
-    expect(surface).toHaveLength(2)
+    expect(lod2).toHaveLength(1)
+    expect(lod2[0].data.source.parentFoldSeqs).toEqual([Number(first.seq), Number(second.seq)])
+    expect(session.surface.nodes.map(Number)).toEqual([Number(lod2[0].seq)])
     const messages = session.deriveMessages()
-    expect((messages[0] as any).content).toEqual([{ type: 'text', text: '<lod2>FIRST FROZEN BRICK</lod2>' }])
-    expect((messages[1] as any).content).toEqual([{ type: 'text', text: '<lod2>SECOND FROZEN BRICK</lod2>' }])
+    expect((messages[0] as any).content).toEqual([{ type: 'text', text: '<lod2>FIRST FROZEN BATCH</lod2>' }])
+    // Append-only history: both original LOD1 cards remain in the log.
     expect(events.some(event => event.seq === Number(first.seq) || event.seq === Number(second.seq))).toBe(true)
     orchestrator.dispose()
   })
@@ -416,7 +409,7 @@ describe('Orchestrator', () => {
     const { ctx, preStep } = createHarness()
     const orchestrator = makeOrchestrator(ctx, guard, {
       tailTurns: 0,
-      solverRules: { ...RULES, brickTargetTokens: 5 },
+      solverRules: { ...RULES },
       onPrebakeRequest: request => { emitted.push(request) },
     })
     orchestrator.attach(ctx)
@@ -551,7 +544,7 @@ describe('Orchestrator', () => {
     const orchestrator = makeOrchestrator(harness.ctx, guard, {
       tailTurns: 0,
       artifactSource: { list: () => bricks },
-      solverRules: { ...RULES, hwmRatio: 0.01, brickTargetTokens: 5 },
+      solverRules: { ...RULES },
     })
     orchestrator.attach(harness.ctx)
     orchestrator.recordRecall(session, [])

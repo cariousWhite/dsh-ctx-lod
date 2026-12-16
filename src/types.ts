@@ -71,6 +71,8 @@ export interface LodFoldSource {
   readonly rawTokens: number
   readonly cardTokens: number
   readonly nodeCount: number
+  /** True when this frozen LOD1 card embeds a ready turn self-summary. */
+  readonly hasTurnSummary?: boolean
 }
 
 /**
@@ -107,6 +109,98 @@ export interface CtxlodStateRecord {
   readonly schemaVersion: 1
   readonly managed: true
   readonly activeConfigHash: string
+}
+
+export type TurnSummaryStatus = 'not-needed' | 'pending' | 'ready' | 'failed'
+
+/** Sidecar payload for one mechanical per-turn LOD1 brick. */
+export interface Lod1BrickRecord {
+  readonly schemaVersion: 1
+  readonly turnStartSeq: number
+  readonly turnEndSeq: number
+  readonly lastAssistantSeq: number | null
+  readonly nonBodyTokens: number
+  readonly cardTokens: number
+  readonly rawTokens: number
+  readonly needsTurnSummary: boolean
+  readonly turnSummaryStatus: TurnSummaryStatus
+  readonly contentHash: string
+  /** Mechanical LOD1 card bytes, persisted before any optional turn summary is attached. */
+  readonly text: string
+  readonly sourceSpans: readonly (readonly [number, number])[]
+  readonly configHash: string
+}
+
+export interface TurnSummaryUsageRecord {
+  readonly inputTokens: number
+  readonly cacheReadTokens: number
+  readonly cacheWriteTokens: number
+  readonly outputTokens: number
+  readonly reasoningTokens?: number
+  readonly totalTokens?: number
+}
+
+/** Sidecar payload for one asynchronously completed hot-prefix turn summary. */
+export interface TurnSummaryRecord {
+  readonly schemaVersion: 1
+  readonly turnStartSeq: number
+  readonly turnEndSeq: number
+  readonly summaryMarkdown: string
+  readonly contentHash: string
+  readonly selfSummaryTokens: number
+  readonly nonBodyTokens: number
+  readonly usage?: TurnSummaryUsageRecord
+  readonly durationMs?: number
+  readonly route?: {
+    readonly provider: string
+    readonly model: string
+  }
+}
+
+/** Effective live view of a per-turn brick after merging ready sidecar summaries. */
+export interface Lod1BrickView {
+  readonly record: Lod1BrickRecord
+  readonly status: TurnSummaryStatus
+  readonly summaryMarkdown?: string
+  readonly effectiveText: string
+  readonly effectiveCardTokens: number
+  readonly hasTurnSummary: boolean
+}
+
+export const LOD1_BRICK_RECORD_TYPE = 'plugin:ctxlod/lod1-brick' as const
+export const TURN_SUMMARY_RECORD_TYPE = 'plugin:ctxlod/turn-summary' as const
+export const TURN_SEGMENT_RECORD_TYPE = 'plugin:ctxlod/turn-segment' as const
+
+/** Sidecar payload for one intra-turn hot-prefix segment brick (Segment_A/B...). */
+export interface TurnSegmentRecord {
+  readonly schemaVersion: 1
+  readonly turnStartSeq: number
+  /** Closed step/end log seq whose surface replay produced this segment prefix. */
+  readonly boundarySeq: number
+  /** First surface node after the active turn's [User#seq] input is skipped. */
+  readonly segmentStartSeq: number
+  readonly segmentEndSeq: number
+  readonly coveredMinSeq: number
+  readonly coveredMaxSeq: number
+  /** Effective frozen card text (mechanical while pending, with summary when ready). */
+  readonly text: string
+  readonly contentHash: string
+  readonly mechanicalCardTokens: number
+  readonly cardTokens: number
+  readonly rawTokens: number
+  readonly nonBodyTokens: number
+  readonly status: TurnSummaryStatus
+  readonly summaryMarkdown?: string
+  readonly summaryHash?: string
+  readonly selfSummaryTokens?: number
+  readonly sourceSpans: readonly (readonly [number, number])[]
+  readonly configHash: string
+  readonly usage?: TurnSummaryUsageRecord
+  readonly durationMs?: number
+  readonly route?: {
+    readonly provider: string
+    readonly model: string
+  }
 }
 
 export type FoldedInfo = {
@@ -175,12 +269,16 @@ declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
     'plugin:ctxlod/state': CtxlodStateRecord
     'plugin:ctxlod/artifact': LodArtifactRecord
+    'plugin:ctxlod/lod1-brick': Lod1BrickRecord
+    'plugin:ctxlod/turn-summary': TurnSummaryRecord
+    'plugin:ctxlod/turn-segment': TurnSegmentRecord
   }
 }
 
 declare module '@deepseek-ai/dsh-llm/types' {
   interface LlmRequestPurposeMap {
     'ctxlod-lod2': true
+    'ctxlod-turn-summary': true
     'ctxlod-exp-turn-summary': true
   }
 }

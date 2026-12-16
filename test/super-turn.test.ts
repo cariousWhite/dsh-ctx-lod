@@ -1,0 +1,402 @@
+import { describe, expect, it, vi } from 'vitest'
+import type { GenerateOptions, StreamChunk, ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { Session } from '@deepseek-ai/dsh-session'
+import { SessionGuard } from '../src/host/guard.js'
+import { Orchestrator } from '../src/host/orchestrator.js'
+import { TurnSummarizer } from '../src/host/turn-summarizer.js'
+import {
+  buildLod1BrickView,
+  restoredLod1Bricks,
+  restoredTurnSegments,
+  restoredTurnSummaries,
+} from '../src/core/turn-summary.js'
+import { estimateTokens } from '../src/core/tokens.js'
+import { rawEventText } from '../src/core/lod1.js'
+import {
+  appendAssistantMessage,
+  appendUserMessage,
+  createRealSession,
+  reasoningBlock,
+  restoreRealSession,
+  textBlock,
+} from './fixtures.js'
+import { createFakeLlm, deferred, successChunks, waitFor } from './baker-helpers.js'
+import { sha256Json } from './baker-helpers.js'
+
+const TOOL: ToolSchema = {
+  name: 'probe',
+  description: 'probe tool',
+  parameters: { type: 'object', properties: {} },
+}
+
+const SEGMENT_MD = '## 一、本轮工作总览与阶段划分\nSEGMENT_A_MARKDOWN\n## 三、其他必须保留的极重要信息\nSEG_KEEP'
+const TAIL_MD = '## 二、分步骤详细经过\nTAIL_INCREMENTAL_MARKDOWN'
+
+function appendHeader(session: Session): void {
+  session.append('request/header', {
+    header: { config: { provider: 'test-provider', model: 'test-model' }, tools: [TOOL] },
+    reason: 'initial',
+  } as any)
+}
+
+function appendStep(session: Session, turn: number, step: number, reasoning: string, text: string): {
+  startSeq: number
+  endSeq: number
+  assistantSeq: number
+} {
+  const start = session.append('step/start', { turn, step } as any)
+  const assistant = appendAssistantMessage(session, [reasoningBlock(reasoning), textBlock(text)])
+  const end = session.append('step/end', { turn, step } as any)
+  return { startSeq: Number(start.seq), endSeq: Number(end.seq), assistantSeq: Number(assistant.seq) }
+}
+
+async function managed(id: string): Promise<{ session: Session; guard: SessionGuard; warnings: string[] }> {
+  const { session } = createRealSession(id)
+  const warnings: string[] = []
+  const guard = new SessionGuard({ configHash: 'cfg', logger: { warn: (message: string) => warnings.push(message) } })
+  guard.noteSessionCreated(session)
+  expect(await guard.classify(session)).toBe('managed')
+  return { session, guard, warnings }
+}
+
+function createHarness(llm: any, contextWindow = 10_000): { ctx: any; warnings: string[]; preStep: (session: Session) => Promise<void> } {
+  const listeners = new Map<string, Function[]>()
+  const warnings: string[] = []
+  const completeLlm = {
+    ...llm,
+    resolveModelInfo: vi.fn(async () => ({ context: { contextWindow } })),
+  }
+  const ctx: any = {
+    logger: { warn(message: string) { warnings.push(message) } },
+    llm: completeLlm,
+    on(event: string, listener: Function) {
+      const list = listeners.get(event) ?? []
+      list.push(listener)
+      listeners.set(event, list)
+      return () => {
+        const current = listeners.get(event) ?? []
+        const index = current.indexOf(listener)
+        if (index >= 0) current.splice(index, 1)
+      }
+    },
+  }
+  const preStep = async (session: Session): Promise<void> => {
+    const signal = new AbortController().signal
+    for (const listener of [...(listeners.get('agent/pre-step') ?? [])]) {
+      let nextCalled = false
+      await listener(
+        { agent: { session }, messages: [], turn: 1, step: 1, signal, modelSelection: { provider: 'test-provider', model: 'test-model' } },
+        async () => { nextCalled = true; return { kind: 'enter', messages: [] } },
+      )
+      expect(nextCalled).toBe(true)
+    }
+  }
+  return { ctx, warnings, preStep }
+}
+
+const RULES_BRANCH_A = {
+  lod0PrebakeTokens: 400,
+  lod0ReplaceTokens: 700,
+  lod1PrebakeTokens: 1_000_000,
+  lod1ReplaceTokens: 1_000_000,
+  lod2PlusPrebakeTokens: 1_000_000,
+  lod2PlusReplaceTokens: 1_000_000,
+  emergencyCeilingRatio: 0.85,
+  tailTurns: 0,
+  tailMaxTokens: 50_000,
+  turnSummaryThresholdTokens: 100,
+}
+
+const RULES_BRANCH_B = { ...RULES_BRANCH_A, lod0ReplaceTokens: 7_000 }
+
+async function prepareSegment(
+  session: Session,
+  guard: SessionGuard,
+  llm: any,
+): Promise<{ summarizer: TurnSummarizer; segmentEndSeq: number; turnEndSeq: number }> {
+  const summarizer = new TurnSummarizer({ llm }, {
+    guard,
+    configHash: 'cfg',
+    logger: { warn() {} },
+    thresholdTokens: 100,
+    lod0PrebakeTokens: 400,
+    maxRetries: 0,
+  })
+  const turnStart = session.append('turn/start', { turn: 1 } as any)
+  expect(turnStart.seq).toBeGreaterThanOrEqual(0)
+  appendUserMessage(session, 'SUPER_USER_INPUT_MARKER')
+  appendHeader(session)
+  const step1 = appendStep(session, 1, 1, 'R'.repeat(1000), 'STEP_ONE_WORK')
+  const step2 = appendStep(session, 1, 2, 'R'.repeat(1000), 'STEP_TWO_WORK')
+  const beforeEvent = await session.readEvents()
+  const lod0Before = beforeEvent.reduce((sum, event) => {
+    if (event === undefined) return sum
+    if (event.type === 'user/message' || event.type === 'assistant/message') {
+      const seq = Number(event.seq)
+      if (seq <= step2.endSeq && seq > Number(turnStart.seq)) return sum
+    }
+    return sum
+  }, 0)
+  expect(lod0Before).toBeGreaterThanOrEqual(0)
+  await summarizer.handleStepEnd(session, beforeEvent[step2.endSeq] as any)
+  await waitFor(async () => restoredTurnSegments(await session.readEvents()).some(seg => seg.status === 'ready'))
+  let segmentEndSeq = 0
+  for (const seg of restoredTurnSegments(await session.readEvents())) {
+    if (seg.status === 'ready') segmentEndSeq = seg.segmentEndSeq
+  }
+  // finalize the turn with an explicit end event only when requested by caller.
+  return { summarizer, segmentEndSeq, turnEndSeq: step2.endSeq }
+}
+
+describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
+  it('defers a pending Segment_A at M0, then replaces steps strictly after [User] atomically at pre-step', async () => {
+    const { session, guard } = await managed('super-branch-a')
+    const gate = deferred<void>()
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* () {
+        await gate.promise
+        for (const chunk of successChunks(SEGMENT_MD)) yield chunk
+      },
+    })
+    const harness = createHarness(fake, 10_000)
+    const summarizer = new TurnSummarizer({ llm: fake }, {
+      guard,
+      configHash: 'cfg',
+      logger: harness.ctx.logger,
+      thresholdTokens: 100,
+      lod0PrebakeTokens: 400,
+      maxRetries: 0,
+    })
+    const orchestrator = new Orchestrator(harness.ctx, {
+      configHash: 'cfg',
+      guard,
+      logger: harness.ctx.logger,
+      brickSource: summarizer,
+      tailTurns: 0,
+      solverRules: RULES_BRANCH_A,
+    })
+    orchestrator.attach(harness.ctx)
+    try {
+      const turnStart = session.append('turn/start', { turn: 1 } as any)
+      const user = appendUserMessage(session, 'SUPER_USER_INPUT_MARKER')
+      appendHeader(session)
+      appendStep(session, 1, 1, 'R'.repeat(1000), 'STEP_ONE_WORK')
+      const step2 = appendStep(session, 1, 2, 'R'.repeat(1000), 'STEP_TWO_WORK')
+      const eventsAfter2 = await session.readEvents()
+      await summarizer.handleStepEnd(session, eventsAfter2[step2.endSeq] as any)
+      await waitFor(() => fake.calls.length === 1)
+      expect((fake.calls[0]?.options?.messages as any[]).some(message =>
+        JSON.stringify(message).includes('SUPER_USER_INPUT_MARKER'))).toBe(true)
+      expect(fake.calls[0]?.options?.purpose).toBe('ctxlod-turn-summary')
+
+      // Push the still-open turn past M0 while Segment_A is still baking.
+      const step3 = appendStep(session, 1, 3, 'R'.repeat(1000), 'STEP_THREE_WORK')
+      const beforePending = [...session.surface.nodes].map(Number)
+      await harness.preStep(session)
+      expect(session.surface.nodes.map(Number)).toEqual(beforePending)
+      expect((await session.readEvents()).some(event => (event.data as any)?.source?.kind === 'ctxlod-lod1')).toBe(false)
+
+      gate.resolve()
+      await waitFor(async () => restoredTurnSegments(await session.readEvents()).some(seg => seg.status === 'ready'))
+      // The deferred Segment_A is now ready and the next pre-step consumes it.
+      await harness.preStep(session)
+      const events: any[] = await session.readEvents()
+      const card = events.find(event => event.data?.source?.kind === 'ctxlod-lod1')
+      expect(card).toBeDefined()
+      expect(card.data.content[0].text).toContain('SEGMENT_A_MARKDOWN')
+      expect(card.data.content[0].text).toContain('STEP_ONE_WORK')
+      expect(card.data.content[0].text).toContain('STEP_TWO_WORK')
+      expect(card.data.content[0].text).not.toContain('SUPER_USER_INPUT_MARKER')
+      expect(card.data.source.coveredMinSeq).toBeGreaterThan(Number(user.seq))
+      const nodes = session.surface.nodes.map(Number)
+      expect(nodes).toEqual([Number(user.seq), Number(card.seq), step3.assistantSeq])
+      expect(events[Number(user.seq)]).toEqual(events[Number(user.seq)])
+      expect(JSON.stringify(events[Number(user.seq)]?.data)).toContain('SUPER_USER_INPUT_MARKER')
+      // Frozen replacement bytes survive restart/fork deriveMessages byte-for-byte.
+      const hash = sha256Json(session.deriveMessages())
+      const restored = restoreRealSession('super-branch-a', events)
+      expect(sha256Json(restored.session.deriveMessages())).toBe(hash)
+      expect(fake.calls).toHaveLength(1)
+      expect(card.data.source.hasTurnSummary).toBe(true)
+    } finally {
+      orchestrator.dispose()
+      summarizer.dispose()
+    }
+  })
+
+  it('closes a light tail (<=50k) with zero extra model calls and stores one complete turn brick without front replacement', async () => {
+    const { session, guard } = await managed('super-branch-b-light')
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* () {
+        for (const chunk of successChunks(SEGMENT_MD)) yield chunk
+      },
+    })
+    const { summarizer, segmentEndSeq } = await prepareSegment(session, guard, fake)
+    expect(fake.calls).toHaveLength(1)
+    const turnStartSeq = 1
+    const finalAssistant = appendAssistantMessage(session, 'FINAL_REPLY_LIGHT')
+    const turnEnd = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } } as any)
+    await summarizer.handleTurnEnd(session, turnEnd)
+    expect(fake.calls).toHaveLength(1)
+    const events = await session.readEvents()
+    const bricks = restoredLod1Bricks(events)
+    expect(bricks).toHaveLength(1)
+    expect(bricks[0]).toMatchObject({
+      turnStartSeq,
+      turnEndSeq: Number(turnEnd.seq),
+      lastAssistantSeq: Number(finalAssistant.seq),
+      needsTurnSummary: true,
+      turnSummaryStatus: 'pending',
+    })
+    expect(bricks[0]!.text).toContain('SUPER_USER_INPUT_MARKER')
+    expect(bricks[0]!.text).toContain('FINAL_REPLY_LIGHT')
+    const summaries = restoredTurnSummaries(events)
+    expect(summaries.size).toBe(1)
+    const summary = [...summaries.values()][0]!
+    expect(summary.turnStartSeq).toBe(turnStartSeq)
+    expect(summary.turnEndSeq).toBe(Number(turnEnd.seq))
+    expect(summary.summaryMarkdown).toBe(SEGMENT_MD)
+    expect(segmentEndSeq).toBeGreaterThan(0)
+    const view = buildLod1BrickView(bricks[0]!, summary)
+    expect(view.status).toBe('ready')
+    expect(view.effectiveText).toContain('<turn-summary')
+    expect(view.effectiveText).toContain('SEGMENT_A_MARKDOWN')
+    // Front never replaced the just-ended turn before LOD0 reaches its M0.
+    expect(events.some(event => (event.data as any)?.source?.kind === 'ctxlod-lod1')).toBe(false)
+
+    // Once LOD0 crosses M0, the complete sealed turn brick replaces the whole
+    // closed turn, including its [User] input and combined Segment_A summary.
+    const harness = createHarness(fake, 10_000)
+    const orchestrator = new Orchestrator(harness.ctx, {
+      configHash: 'cfg',
+      guard,
+      logger: harness.ctx.logger,
+      brickSource: summarizer,
+      tailTurns: 0,
+      solverRules: { ...RULES_BRANCH_B, lod0ReplaceTokens: 500 },
+    })
+    orchestrator.attach(harness.ctx)
+    try {
+      await harness.preStep(session)
+      const after: any[] = await session.readEvents()
+      const card = after.find(event => event.data?.source?.kind === 'ctxlod-lod1')
+      expect(card).toBeDefined()
+      expect(card.data.content[0].text).toContain('SUPER_USER_INPUT_MARKER')
+      expect(card.data.content[0].text).toContain('FINAL_REPLY_LIGHT')
+      expect(card.data.content[0].text).toContain('SEGMENT_A_MARKDOWN')
+      expect(card.data.content[0].text).toContain('<turn-summary seq="' + String(turnStartSeq) + '..' + String(turnEnd.seq) + '">')
+      expect(session.surface.nodes.length).toBe(1)
+      expect(Number(session.surface.nodes[0])).toBe(Number(card.seq))
+      expect(fake.calls).toHaveLength(1)
+      const hash = sha256Json(session.deriveMessages())
+      const restoredAfter = restoreRealSession('super-branch-b-light', after)
+      expect(sha256Json(restoredAfter.session.deriveMessages())).toBe(hash)
+    } finally {
+      orchestrator.dispose()
+      summarizer.dispose()
+    }
+  })
+
+  it('closes a heavy tail (>50k) with one incremental hot-prefix call for seq > segmentEnd only and combines summaries in order', async () => {
+    const { session, guard } = await managed('super-branch-b-heavy')
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* (index: number) {
+        const markdown = index === 0 ? SEGMENT_MD : TAIL_MD
+        for (const chunk of successChunks(markdown)) yield chunk
+      },
+    })
+    const { summarizer, segmentEndSeq } = await prepareSegment(session, guard, fake)
+    expect(fake.calls).toHaveLength(1)
+    const tail = appendStep(session, 1, 3, 'T'.repeat(1000), 'TAIL_WORK_AFTER_SEGMENT')
+    const finalAssistant = appendAssistantMessage(session, 'FINAL_REPLY_HEAVY')
+    const turnEnd = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } } as any)
+    await summarizer.handleTurnEnd(session, turnEnd)
+    expect(fake.calls).toHaveLength(2)
+    const incrementalOptions = fake.calls[1]?.options
+    const prompt = (incrementalOptions?.messages as any[])[(incrementalOptions?.messages as any[]).length - 1]
+      .content[0].text as string
+    expect(prompt).toContain('seq > ' + String(segmentEndSeq))
+    expect(prompt).not.toBe('')
+    expect(incrementalOptions?.purpose).toBe('ctxlod-turn-summary')
+    expect((incrementalOptions?.messages as any[]).some(message =>
+      JSON.stringify(message).includes('FINAL_REPLY_HEAVY') || JSON.stringify(message).includes('TAIL_WORK_AFTER_SEGMENT')))
+      .toBe(true)
+    expect(Number(tail.assistantSeq)).toBeGreaterThan(segmentEndSeq)
+    const events = await session.readEvents()
+    const bricks = restoredLod1Bricks(events)
+    expect(bricks).toHaveLength(1)
+    expect(bricks[0]!.lastAssistantSeq).toBe(Number(finalAssistant.seq))
+    const summary = [...restoredTurnSummaries(events).values()][0]!
+    expect(summary.summaryMarkdown).toBe(SEGMENT_MD + '\n\n' + TAIL_MD)
+    expect(summary.selfSummaryTokens).toBe(estimateTokens(summary.summaryMarkdown))
+    const view = buildLod1BrickView(bricks[0]!, summary)
+    expect(view.effectiveText).toContain('SEGMENT_A_MARKDOWN')
+    expect(view.effectiveText).toContain('TAIL_INCREMENTAL_MARKDOWN')
+    expect(view.effectiveText.indexOf('SEGMENT_A_MARKDOWN')).toBeLessThan(
+      view.effectiveText.indexOf('TAIL_INCREMENTAL_MARKDOWN'))
+    expect(events.some(event => (event.data as any)?.source?.kind === 'ctxlod-lod1')).toBe(false)
+    summarizer.dispose()
+  })
+
+  it('restores a ready Segment sidecar on restart/fork and commits identical frozen bytes with no extra model call', async () => {
+    const { session, guard } = await managed('super-restore')
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* () {
+        for (const chunk of successChunks(SEGMENT_MD)) yield chunk
+      },
+    })
+    const { summarizer } = await prepareSegment(session, guard, fake)
+    expect(fake.calls).toHaveLength(1)
+    summarizer.dispose()
+    const events = await session.readEvents()
+    const ready = restoredTurnSegments(events).find(segment => segment.status === 'ready')
+    expect(ready).toBeDefined()
+
+    for (const seeded of [false, true]) {
+      const forbidden = createFakeLlm({
+        efforts: [],
+        plan: async function* () { throw new Error('restored segment must not call the model') },
+      })
+      const restored = restoreRealSession('super-restore', events, seeded)
+      const restoredGuard = new SessionGuard({ configHash: 'cfg', logger: { warn() {} } })
+      expect(await restoredGuard.classify(restored.session)).toBe('managed')
+      const harness = createHarness(forbidden, 10_000)
+      const restoredSummarizer = new TurnSummarizer({ llm: forbidden }, {
+        guard: restoredGuard,
+        configHash: 'cfg',
+        logger: harness.ctx.logger,
+        thresholdTokens: 100,
+        lod0PrebakeTokens: 400,
+        maxRetries: 0,
+      })
+      const restoredOrchestrator = new Orchestrator(harness.ctx, {
+        configHash: 'cfg',
+        guard: restoredGuard,
+        logger: harness.ctx.logger,
+        brickSource: restoredSummarizer,
+        tailTurns: 0,
+        solverRules: { ...RULES_BRANCH_A, lod0ReplaceTokens: 500 },
+      })
+      restoredOrchestrator.attach(harness.ctx)
+      try {
+        await harness.preStep(restored.session)
+        const after: any[] = await restored.session.readEvents()
+        const card = after.find(event => event.data?.source?.kind === 'ctxlod-lod1')
+        expect(card).toBeDefined()
+        expect(card.data.content[0].text).toBe(ready!.text)
+        expect(card.data.source.hasTurnSummary).toBe(true)
+        expect(forbidden.prepareCall).not.toHaveBeenCalled()
+        const hash = sha256Json(restored.session.deriveMessages())
+        const again = restoreRealSession('super-restore', after, seeded)
+        expect(sha256Json(again.session.deriveMessages())).toBe(hash)
+      } finally {
+        restoredOrchestrator.dispose()
+        restoredSummarizer.dispose()
+      }
+    }
+  })
+})

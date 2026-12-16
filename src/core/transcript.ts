@@ -210,6 +210,16 @@ function argText(args: Record<string, unknown>, key: string): string | undefined
   return typeof value === 'string' ? value : undefined
 }
 
+function declaredReadOnly(data: unknown): boolean | undefined {
+  if (!isRecord(data)) return undefined
+  for (const key of ['readOnly', 'read_only', 'isReadOnly', 'is_read_only', 'readOnlyHint'] as const) {
+    if (typeof data[key] === 'boolean') return data[key] as boolean
+  }
+  const annotations = data.annotations
+  if (isRecord(annotations) && typeof annotations.readOnlyHint === 'boolean') return annotations.readOnlyHint
+  return undefined
+}
+
 function imagePlaceholder(image: TranscriptImage): string {
   return '[image seq=' + String(image.seq) + ' attachmentId="' + image.attachmentId + '" mime="'
     + image.mediaType + '" | omitted; ctx_recall(seq=' + String(image.seq) + ')]'
@@ -260,6 +270,83 @@ export function buildTranscript(events: readonly SessionEvent[]): TranscriptBuil
   const pushLabeled = (label: string, text: string): void => {
     flushOpsBeforeMessage()
     lines.push(text.length > 0 ? label + '\n' + text : label)
+  }
+
+  const handleToolCall = (
+    seq: number,
+    rawName: unknown,
+    rawCallId: unknown,
+    rawArguments: unknown,
+    explicitReadOnly?: boolean,
+  ): void => {
+    const name = typeof rawName === 'string' && rawName.length > 0 ? rawName : 'tool'
+    const callId = typeof rawCallId === 'string' && rawCallId.length > 0 ? rawCallId : undefined
+    const argumentsText = typeof rawArguments === 'string'
+      ? rawArguments
+      : JSON.stringify(rawArguments ?? '')
+    const args = parseArgs(argumentsText)
+    if (MESSAGE_TOOLS.has(name)) {
+      if (name === 'subagent' || name === 'subagent_fork') {
+        const agentName = argText(args, 'name') ?? argText(args, 'description') ?? 'subagent'
+        const prompt = argText(args, 'prompt') ?? argumentsText
+        pushLabeled('[To-Subagent#' + String(seq) + ' ' + oneLine(agentName, 80) + ']', prompt)
+        if (callId !== undefined) failureWatchedCalls.set(callId, { name, seq })
+        return
+      }
+      if (name === 'send_message') {
+        const target = argText(args, 'agent') ?? argText(args, 'recipient') ?? argText(args, 'to') ?? 'agent'
+        const message = argText(args, 'message') ?? argumentsText
+        pushLabeled('[To-Agent#' + String(seq) + ' ' + oneLine(target, 80) + ']', message)
+        if (callId !== undefined) failureWatchedCalls.set(callId, { name, seq })
+        return
+      }
+      if (name === 'schedule_create') {
+        const title = argText(args, 'title') ?? 'schedule'
+        const prompt = argText(args, 'prompt') ?? argumentsText
+        pushLabeled('[To-Schedule#' + String(seq) + ' ' + oneLine(title, 100) + ']', prompt)
+        if (callId !== undefined) failureWatchedCalls.set(callId, { name, seq })
+        return
+      }
+    }
+    metrics.toolArgsTokens += estimateTokens(argumentsText)
+    if (name === 'skill') {
+      flushOpsBeforeMessage()
+      const skillName = argText(args, 'name') ?? argText(args, 'skill') ?? 'skill'
+      lines.push('[Skill-Call#' + String(seq) + ' name=' + oneLine(skillName, 80) + ' | anchor; ctx_recall(seq=' + String(seq) + ')]')
+      if (callId !== undefined) failureWatchedCalls.set(callId, { name, seq })
+      return
+    }
+    anchors.observeCall({
+      seq,
+      ...(callId === undefined ? {} : { callId }),
+      name,
+      arguments: argumentsText,
+      ...(explicitReadOnly === undefined ? {} : { readOnly: explicitReadOnly }),
+    })
+  }
+
+  const handleToolResult = (
+    seq: number,
+    callId: string | undefined,
+    isError: boolean,
+    blocks: readonly unknown[],
+  ): void => {
+    collectImages(blocks, seq)
+    metrics.reasoningTokens += reasoningTokensOf(blocks)
+    metrics.toolOutTokens += estimateTokens(joinTextBlocks(textStrings(blocks)))
+    if (isError && callId !== undefined) {
+      const watched = failureWatchedCalls.get(callId)
+      if (watched !== undefined) {
+        flushOpsBeforeMessage()
+        lines.push('[Tool-Failure#' + String(seq) + '] callSeq=' + String(watched.seq)
+          + ' name=' + watched.name + ' isError=true | ctx_recall(seq=' + String(seq) + ')')
+      }
+    }
+    anchors.observeResult({
+      seq,
+      ...(callId === undefined ? {} : { callId }),
+      isError,
+    })
   }
 
   for (let index = 0; index < events.length; index += 1) {
@@ -332,67 +419,35 @@ export function buildTranscript(events: readonly SessionEvent[]): TranscriptBuil
     }
 
     if (type === 'tool/call') {
+      const data = event.data as unknown
       const call = toolCallData(event)
-      const args = parseArgs(call.arguments)
-      if (MESSAGE_TOOLS.has(call.name)) {
-        if (call.name === 'subagent' || call.name === 'subagent_fork') {
-          const name = argText(args, 'name') ?? argText(args, 'description') ?? 'subagent'
-          const prompt = argText(args, 'prompt') ?? call.arguments
-          pushLabeled('[To-Subagent#' + String(seq) + ' ' + oneLine(name, 80) + ']', prompt)
-          if (call.callId !== undefined) failureWatchedCalls.set(call.callId, { name: call.name, seq })
-          continue
-        }
-        if (call.name === 'send_message') {
-          const name = argText(args, 'agent') ?? argText(args, 'recipient') ?? argText(args, 'to') ?? 'agent'
-          const message = argText(args, 'message') ?? call.arguments
-          pushLabeled('[To-Agent#' + String(seq) + ' ' + oneLine(name, 80) + ']', message)
-          if (call.callId !== undefined) failureWatchedCalls.set(call.callId, { name: call.name, seq })
-          continue
-        }
-        if (call.name === 'schedule_create') {
-          const title = argText(args, 'title') ?? 'schedule'
-          const prompt = argText(args, 'prompt') ?? call.arguments
-          pushLabeled('[To-Schedule#' + String(seq) + ' ' + oneLine(title, 100) + ']', prompt)
-          if (call.callId !== undefined) failureWatchedCalls.set(call.callId, { name: call.name, seq })
-          continue
-        }
-      }
-      metrics.toolArgsTokens += estimateTokens(call.arguments)
-      if (call.name === 'skill') {
-        flushOpsBeforeMessage()
-        const name = argText(args, 'name') ?? argText(args, 'skill') ?? 'skill'
-        lines.push('[Skill-Call#' + String(seq) + ' name=' + oneLine(name, 80) + ' | anchor; ctx_recall(seq=' + String(seq) + ')]')
-        if (call.callId !== undefined) failureWatchedCalls.set(call.callId, { name: call.name, seq })
-        continue
-      }
-      anchors.observeCall({
+      handleToolCall(seq, call.name, call.callId, data && isRecord(data) ? data.arguments : call.arguments, declaredReadOnly(data))
+      continue
+    }
+
+    if ((type as string) === 'tool/ptc-dispatch-start') {
+      const data = event.data as unknown
+      if (!isRecord(data)) continue
+      handleToolCall(seq, data.name, data.subCallId, data.arguments, declaredReadOnly(data))
+      continue
+    }
+
+    if ((type as string) === 'tool/ptc-dispatch') {
+      const data = event.data as unknown
+      if (!isRecord(data)) continue
+      const blocks = Array.isArray(data.content) ? data.content : []
+      handleToolResult(
         seq,
-        ...(call.callId === undefined ? {} : { callId: call.callId }),
-        name: call.name,
-        arguments: call.arguments,
-      })
+        typeof data.subCallId === 'string' ? data.subCallId : undefined,
+        data.isError === true,
+        blocks,
+      )
       continue
     }
 
     if (type === 'tool/result') {
       const blocks = contentOfMessage(event.data as unknown)
-      collectImages(blocks, seq)
-      metrics.reasoningTokens += reasoningTokensOf(blocks)
-      metrics.toolOutTokens += estimateTokens(joinTextBlocks(textStrings(blocks)))
-      const resultCallId = resultCallIdOf(event)
-      if (isErrorResultOf(event) && resultCallId !== undefined) {
-        const watched = failureWatchedCalls.get(resultCallId)
-        if (watched !== undefined) {
-          flushOpsBeforeMessage()
-          lines.push('[Tool-Failure#' + String(seq) + '] callSeq=' + String(watched.seq)
-            + ' name=' + watched.name + ' isError=true | ctx_recall(seq=' + String(seq) + ')')
-        }
-      }
-      anchors.observeResult({
-        seq,
-        ...(resultCallId === undefined ? {} : { callId: resultCallId }),
-        isError: isErrorResultOf(event),
-      })
+      handleToolResult(seq, resultCallIdOf(event), isErrorResultOf(event), blocks)
       continue
     }
   }

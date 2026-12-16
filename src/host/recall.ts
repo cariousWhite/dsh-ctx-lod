@@ -7,6 +7,7 @@
 import { defineTool, ToolArgsError, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionLogOffset } from '@deepseek-ai/dsh-session'
+import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import {
   DEFAULT_SEQ_EVENTS,
   MAX_IMAGES,
@@ -19,10 +20,11 @@ import {
 } from '../types.js'
 import { lodLevelOfKind, lodNameForLevel } from '../types.js'
 import { normalizeSourceSpans, ownFoldSourceOf } from '../core/spans.js'
+import { parseTurnSummaryRecord, selectTurnSummaryForRange, type TurnSummaryEntry } from '../core/turn-summary.js'
+import { TURN_SUMMARY_RECORD_TYPE } from '../types.js'
 import type {
   FoldedInfo,
   LodLevel,
-  LodSourceKind,
   RecallCardInfo,
   RecallArgs,
   RecallEventMeta,
@@ -531,6 +533,12 @@ interface RenderedEvent {
 interface RenderEventOptions {
   readonly include: ReadonlySet<RecallInclude>
   readonly pair?: PairInfo | undefined
+  readonly lateTurnSummary?: {
+    readonly seq: number
+    readonly startSeq: number
+    readonly endSeq: number
+    readonly markdown: string
+  } | undefined
 }
 
 function placeholderFor(image: RecallImage): string {
@@ -631,6 +639,20 @@ function buildEventRender(event: SessionEvent, statusInfo: EventStatus, options:
   }
   const headerText = card === undefined ? '' : text.slice(headerStart)
 
+  if (type === (TURN_SUMMARY_RECORD_TYPE as string)) {
+    const summary = parseTurnSummaryRecord(event.data as unknown)
+    if (summary === undefined) {
+      add('[invalid ctxlod turn-summary sidecar record]\n')
+    } else {
+      add('[ctxlod-turn-summary | turn=' + String(summary.turnStartSeq) + '..' + String(summary.turnEndSeq)
+        + ' | status=ready | tokens=' + String(summary.selfSummaryTokens) + ']\n')
+      if (include.has('text')) add(summary.summaryMarkdown + '\n')
+      else add('[summary Markdown omitted by include]\n')
+    }
+    const meta: RecallEventMeta = { seq, type, status: statusInfo.status }
+    return { seq, type, meta, fullText: text, headerText: '', images }
+  }
+
   if (type === 'tool/call') {
     const call = toolCallMeta(event)
     if (include.has('tool_call')) add(call.arguments + '\n')
@@ -658,6 +680,13 @@ function buildEventRender(event: SessionEvent, statusInfo: EventStatus, options:
     if (omittedChars <= 0) continue
     add('[reasoning omitted: ' + String(omittedChars) + ' chars; fetch with ctx_recall(seq='
       + String(ownerSeq) + ', include=["reasoning"])]\n')
+  }
+
+  if (options.lateTurnSummary !== undefined && card !== undefined && !text.includes('<turn-summary')) {
+    add('\n[ctxlod-turn-summary sidecar | seq=' + String(options.lateTurnSummary.seq)
+      + ' | attached after card freeze | turn=' + String(options.lateTurnSummary.startSeq)
+      + '..' + String(options.lateTurnSummary.endSeq) + ']\n')
+    add(options.lateTurnSummary.markdown + '\n')
   }
 
   const meta: RecallEventMeta = {
@@ -887,6 +916,71 @@ function grepPage(render: RenderedEvent, needle: string, offset: number, budget:
   }
 }
 
+interface LateTurnSummaryInfo {
+  readonly seq: number
+  readonly startSeq: number
+  readonly endSeq: number
+  readonly markdown: string
+}
+
+async function readLateTurnSummaries(
+  session: Session,
+  candidateEvents: readonly SessionEvent[],
+): Promise<Map<number, LateTurnSummaryInfo>> {
+  const result = new Map<number, LateTurnSummaryInfo>()
+  const candidates: Array<{
+    seq: number
+    coveredMin: number
+    coveredMax: number
+    sourceSpans: readonly (readonly [number, number])[]
+  }> = []
+  let minSeq = Number.POSITIVE_INFINITY
+  for (const event of candidateEvents) {
+    if (event === undefined) continue
+    const source = ownFoldSourceOf(event)
+    if (source === undefined || lodLevelOfKind(source.kind) !== 1) continue
+    candidates.push({
+      seq: Number(event.seq),
+      coveredMin: source.coveredMinSeq,
+      coveredMax: source.coveredMaxSeq,
+      sourceSpans: source.sourceSpans,
+    })
+    minSeq = Math.min(minSeq, Number(event.seq))
+  }
+  if (candidates.length === 0) return result
+  const logLength = Number(session.seq)
+  if (minSeq >= logLength) return result
+  const tail = await session.readEvents(asOffset(minSeq), asOffset(logLength))
+  const entries: TurnSummaryEntry[] = []
+  for (const event of tail) {
+    if (event === undefined) continue
+    const record = pluginRecordOf(event)
+    if (record?.type !== TURN_SUMMARY_RECORD_TYPE) continue
+    const parsed = parseTurnSummaryRecord(record.data)
+    if (parsed === undefined) continue
+    entries.push({ eventSeq: Number(event.seq), record: parsed })
+  }
+  if (entries.length === 0) return result
+  for (const candidate of candidates) {
+    // Interval containment/intersection: a late summary may cover a wider or
+    // shifted range than the card's frozen coveredMin..coveredMax.
+    const match = selectTurnSummaryForRange(
+      entries,
+      candidate.coveredMin,
+      candidate.coveredMax,
+      candidate.sourceSpans,
+    )
+    if (match === undefined) continue
+    result.set(candidate.seq, {
+      seq: match.eventSeq,
+      startSeq: match.record.turnStartSeq,
+      endSeq: match.record.turnEndSeq,
+      markdown: match.record.summaryMarkdown,
+    })
+  }
+  return result
+}
+
 /** Execute the recall logic against a live Session (separated for unit tests). */
 export async function executeRecall(session: Session, rawArgs: RecallArgs): Promise<RecallResult> {
   const logLength = Number(session.seq)
@@ -904,6 +998,7 @@ export async function executeRecall(session: Session, rawArgs: RecallArgs): Prom
   const eventMap = await readEventRuns(session, candidateSeqs)
   const candidateEvents = candidateSeqs.map(seq => eventMap.get(seq) as SessionEvent)
   const coverage = await readFoldCoverage(session, candidateSeqs)
+  const lateSummaries = await readLateTurnSummaries(session, candidateEvents)
 
   const callEvents = candidateEvents
     .map(event => ({ seq: Number(event.seq), callId: callIdOfToolCall(event) }))
@@ -918,9 +1013,11 @@ export async function executeRecall(session: Session, rawArgs: RecallArgs): Prom
       : { status: 'folded', folded }
     const callId = callIdOfToolCall(event)
     const pair = callId === undefined ? undefined : pairs.get(callId)
+    const lateTurnSummary = lateSummaries.get(seq)
     return buildEventRender(event, status, {
       include,
       pair,
+      ...(lateTurnSummary === undefined ? {} : { lateTurnSummary }),
     })
   })
 

@@ -33,10 +33,12 @@ import {
 } from './baker-helpers.js'
 
 const RULES: Partial<SolverRules> = {
-  hwmRatio: 0.01,
-  breathingTargetRatio: 0.9,
-  prebakeRatio: 0.6,
-  brickTargetTokens: 4_096,
+  // The fixtures are tiny; use small explicit per-layer thresholds so the
+  // independent LOD1->LOD2 and LOD2->LOD3 quota edges are exercised quickly.
+  lod1PrebakeTokens: 1,
+  lod1ReplaceTokens: 1,
+  lod2PlusPrebakeTokens: 1,
+  lod2PlusReplaceTokens: 1,
 }
 
 const STAGE_JSON = jsonAnswer('Stage complete; verification and the next checkpoint remain unresolved.', [

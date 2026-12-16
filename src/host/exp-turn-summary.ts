@@ -14,23 +14,20 @@ import type {
   GenerateOptions,
   LlmCallConfig,
   LlmRuntime,
-  Message,
   PreparedLlmCall,
   RequestMessage,
-  StreamChunk,
   TokenUsage,
-  ToolHistory,
-  ToolSchema,
 } from '@deepseek-ai/dsh-llm'
-import { deriveEventMessage } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent, SessionMessageProjection } from '@deepseek-ai/dsh-session'
-import { foldSurface } from '@deepseek-ai/dsh-session-store'
 import { defineTool, ToolArgsError, ToolContextUnavailableError } from '@deepseek-ai/dsh-tools'
 import { renderLod1Card } from '../core/lod1.js'
 import type { FoldSpanPlan } from '../core/spans.js'
 import { estimateTokens } from '../core/tokens.js'
 import { stripSubagentSettlement } from '../core/transcript.js'
 import { parseToolArgs } from '../core/tools-anchor.js'
+
+import { prefixFingerprint, replayBoundary, type BoundaryReplay } from './hot-prefix.js'
+export { reconstructToolHistoryAt } from './hot-prefix.js'
 
 export const EXP_TURN_SUMMARY_TOOL_NAME = 'ctx_exp_turn_summary'
 export const EXP_TURN_SUMMARY_PURPOSE = 'ctxlod-exp-turn-summary'
@@ -143,6 +140,8 @@ export interface ExpTurnCounts {
   readonly subagentOutboundCalls: number
   readonly toolCallEvents: number
   readonly toolResultEvents: number
+  readonly ptcDispatchStarts: number
+  readonly ptcDispatches: number
   readonly reasoningBlocks: number
   readonly imageBlocks: number
   readonly otherUserMessages: number
@@ -516,6 +515,8 @@ interface TokenAccumulator {
   subagentOutboundCalls: number
   toolCallEvents: number
   toolResultEvents: number
+  ptcDispatchStarts: number
+  ptcDispatches: number
   reasoningBlocks: number
   imageBlocks: number
   otherUserMessages: number
@@ -536,6 +537,8 @@ function emptyAccumulator(): TokenAccumulator {
     subagentOutboundCalls: 0,
     toolCallEvents: 0,
     toolResultEvents: 0,
+    ptcDispatchStarts: 0,
+    ptcDispatches: 0,
     reasoningBlocks: 0,
     imageBlocks: 0,
     otherUserMessages: 0,
@@ -593,6 +596,19 @@ function measureTurnTokens(events: readonly SessionEvent[], startSeq: number, en
       acc.toolResultEvents += 1
       continue
     }
+    if ((event.type as string) === 'tool/ptc-dispatch') {
+      const data = event.data as unknown
+      if (!isRecord(data)) continue
+      const blocks = Array.isArray(data.content) ? data.content : []
+      const metrics = blockMetrics(blocks)
+      acc.toolResultTokens += metrics.textTokens
+      acc.reasoningTokens += metrics.reasoningTokens
+      acc.reasoningBlocks += metrics.reasoningBlocks
+      acc.imageBlocks += metrics.imageBlocks
+      acc.toolResultEvents += 1
+      acc.ptcDispatches += 1
+      continue
+    }
     if (event.type === 'system/message' || event.type === 'developer/message') {
       const metrics = blockMetrics(nestedMessageBlocks(event))
       acc.otherTokens += metrics.textTokens
@@ -601,10 +617,12 @@ function measureTurnTokens(events: readonly SessionEvent[], startSeq: number, en
       acc.imageBlocks += metrics.imageBlocks
       continue
     }
-    if (event.type === 'tool/call') {
+    const tokenType = event.type as string
+    if (tokenType === 'tool/call' || tokenType === 'tool/ptc-dispatch-start') {
       const data = event.data as unknown
       if (!isRecord(data)) continue
       acc.toolCallEvents += 1
+      if (tokenType === 'tool/ptc-dispatch-start') acc.ptcDispatchStarts += 1
       const name = typeof data.name === 'string' && data.name.length > 0 ? data.name : 'tool'
       const rawArgs = typeof data.arguments === 'string'
         ? data.arguments
@@ -644,6 +662,8 @@ function measureTurnTokens(events: readonly SessionEvent[], startSeq: number, en
       subagentOutboundCalls: acc.subagentOutboundCalls,
       toolCallEvents: acc.toolCallEvents,
       toolResultEvents: acc.toolResultEvents,
+      ptcDispatchStarts: acc.ptcDispatchStarts,
+      ptcDispatches: acc.ptcDispatches,
       reasoningBlocks: acc.reasoningBlocks,
       imageBlocks: acc.imageBlocks,
       otherUserMessages: acc.otherUserMessages,
@@ -676,7 +696,8 @@ function measureFields(events: readonly SessionEvent[], startSeq: number, endSeq
 
   for (let seq = startSeq; seq <= endSeq; seq += 1) {
     const event = events[seq]
-    if (event === undefined || event.type !== 'tool/call') continue
+    const eventType = event?.type as string | undefined
+    if (event === undefined || (eventType !== 'tool/call' && eventType !== 'tool/ptc-dispatch-start')) continue
     const data = event.data as unknown
     if (!isRecord(data)) continue
     totalToolCalls += 1
@@ -700,19 +721,26 @@ function measureFields(events: readonly SessionEvent[], startSeq: number, endSeq
       unparsableArgumentCalls += 1
       continue
     }
+    const actualByLower = new Map<string, string>()
+    for (const key of Object.keys(parsed)) {
+      const lower = key.toLowerCase()
+      if (!actualByLower.has(lower)) actualByLower.set(lower, key)
+    }
 
     const intents: Array<{ field: string; value: string }> = []
     for (const field of EXP_INTENT_FIELDS) {
-      if (!Object.hasOwn(parsed, field)) continue
-      const value = usableFieldValue(parsed[field])
+      const actual = actualByLower.get(field.toLowerCase())
+      if (actual === undefined || !Object.hasOwn(parsed, actual)) continue
+      const value = usableFieldValue(parsed[actual])
       if (value === undefined) continue
       perFieldCounts[field] = (perFieldCounts[field] ?? 0) + 1
       intents.push({ field, value })
     }
     const targets: Array<{ field: string; value: string }> = []
     for (const field of EXP_TARGET_FIELDS) {
-      if (!Object.hasOwn(parsed, field)) continue
-      const value = usableFieldValue(parsed[field])
+      const actual = actualByLower.get(field.toLowerCase())
+      if (actual === undefined || !Object.hasOwn(parsed, actual)) continue
+      const value = usableFieldValue(parsed[actual])
       if (value === undefined) continue
       perFieldCounts[field] = (perFieldCounts[field] ?? 0) + 1
       targets.push({ field, value })
@@ -791,167 +819,6 @@ function measureTurnLod1(
     coveredMinSeq: startSeq,
     coveredMaxSeq: endSeq,
   }
-}
-
-/**
- * Reconstruct the capability-independent ToolHistory snapshot at a log boundary.
- * This mirrors the public session behavior without needing a live session state.
- */
-export function reconstructToolHistoryAt(
-  events: readonly SessionEvent[],
-  endSeq: number,
-): ToolHistory | undefined {
-  const limit = Math.min(endSeq, events.length - 1)
-  const pool: ToolSchema[] = []
-  const poolText = new Map<string, number>()
-  const headerTools = new Map<number, number[]>()
-  let declared: Record<string, number> = Object.create(null) as Record<string, number>
-  let active: number[] = []
-  let available: string[] = []
-  let baselineSeq: number | undefined
-  let series: {
-    tools: number[]
-    updates: Array<{ messageId: any; additions: number[] }>
-  } | undefined
-
-  const intern = (tools: readonly ToolSchema[]): { ids: number[]; texts: string[] } => {
-    const ids: number[] = []
-    const texts: string[] = []
-    for (const tool of tools) {
-      const text = JSON.stringify(tool)
-      texts.push(text)
-      let id = poolText.get(text)
-      if (id === undefined) {
-        id = pool.length
-        pool.push(tool)
-        poolText.set(text, id)
-      }
-      ids.push(id)
-    }
-    return { ids, texts }
-  }
-
-  for (let seq = 0; seq <= limit; seq += 1) {
-    const event = events[seq]
-    if (event === undefined) continue
-    if (event.type === 'request/header') {
-      const data = event.data as any
-      const tools: ToolSchema[] = Array.isArray(data?.header?.tools) ? data.header.tools : []
-      const { ids, texts } = intern(tools)
-      headerTools.set(Number(event.seq), ids)
-      let redeclared = false
-      tools.forEach((tool, position) => {
-        const before = declared[tool.name]
-        if (before === undefined) return
-        if (JSON.stringify(pool[before]) !== texts[position]) redeclared = true
-      })
-      if (baselineSeq === undefined || data.reason === 'series' || data.startsSeries === true || redeclared) {
-        baselineSeq = Number(event.seq)
-        declared = Object.create(null) as Record<string, number>
-        tools.forEach((tool, position) => { declared[tool.name] = ids[position] as number })
-        series = { tools: [...ids], updates: [] }
-        available = [...new Set(tools.map(tool => tool.name))]
-      }
-      active = ids
-      continue
-    }
-    if (event.type !== 'developer/message') continue
-    const data = event.data as any
-    const message = data?.message
-    if (!isRecord(message) || !Array.isArray(message.content)) continue
-    const declaredBy = data.headerSeq === undefined ? undefined : headerTools.get(Number(data.headerSeq))
-    const additions: number[] = []
-    for (const block of message.content) {
-      if (!isRecord(block)) continue
-      if (block.type === 'tool-addition' && typeof block.toolName === 'string') {
-        const id = declaredBy?.find(index => pool[index]?.name === block.toolName)
-        if (id === undefined) return undefined
-        additions.push(id)
-        declared[block.toolName] = id
-        if (!available.includes(block.toolName)) available = [...available, block.toolName]
-      } else if (block.type === 'tool-removal' && typeof block.toolName === 'string') {
-        available = available.filter(name => name !== block.toolName)
-      }
-    }
-    if (series !== undefined) {
-      series = {
-        ...series,
-        updates: [...series.updates, { messageId: message.id, additions }],
-      }
-    }
-  }
-
-  if (baselineSeq === undefined || series === undefined) return undefined
-  if (active.some(id => pool[id] === undefined)) return undefined
-  const activeNames = active.map(id => pool[id]!.name)
-  if (activeNames.length !== available.length || activeNames.some(name => !available.includes(name))) {
-    return { tools: active.map(id => pool[id]!), updates: [] }
-  }
-  return {
-    tools: series.tools.map(id => pool[id]!),
-    updates: series.updates.map(update => ({
-      messageId: update.messageId,
-      additions: update.additions.map(id => pool[id]!),
-    })),
-  }
-}
-
-interface BoundaryReplay {
-  readonly nodes: readonly number[]
-  readonly messages: readonly Message[]
-  readonly header: {
-    readonly seq: number
-    readonly config: LlmCallConfig
-    readonly tools?: readonly ToolSchema[]
-  } | undefined
-  readonly toolHistory: ToolHistory | undefined
-}
-
-function replayBoundary(
-  events: readonly SessionEvent[],
-  endSeq: number,
-  projections: readonly SessionMessageProjection[],
-): BoundaryReplay {
-  const prefix = events.slice(0, endSeq + 1)
-  const surface = foldSurface(prefix, projections)
-  const nodes = surface.nodes.map(Number)
-  const messages: Message[] = []
-  for (const seq of nodes) {
-    const event = events[seq]
-    if (event === undefined) continue
-    const message = deriveEventMessage(event, surface.projectedMessages)
-    if (message !== null) messages.push(message)
-  }
-  let headerEvent: any
-  for (let seq = endSeq; seq >= 0; seq -= 1) {
-    const event = events[seq]
-    if (event?.type === 'request/header') {
-      headerEvent = event
-      break
-    }
-  }
-  const rawHeader = headerEvent?.data?.header
-  const header = isRecord(rawHeader) && isRecord(rawHeader.config)
-    ? {
-        seq: Number(headerEvent.seq),
-        config: rawHeader.config as unknown as LlmCallConfig,
-        ...(Array.isArray(rawHeader.tools) ? { tools: rawHeader.tools as ToolSchema[] } : {}),
-      }
-    : undefined
-  return {
-    nodes,
-    messages,
-    header,
-    toolHistory: reconstructToolHistoryAt(events, endSeq),
-  }
-}
-
-function prefixFingerprint(
-  config: LlmCallConfig,
-  tools: readonly ToolSchema[] | undefined,
-  messages: readonly Message[],
-): string {
-  return sha256(JSON.stringify({ config, tools: tools ?? null, messages }))
 }
 
 function usageStats(usage: TokenUsage | undefined): ExpUsageStats {

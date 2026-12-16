@@ -11,6 +11,8 @@ export interface ToolCallObservation {
   readonly callId?: string
   readonly name: string
   readonly arguments: string
+  /** Explicit tool metadata wins over the universal read-only verb inference. */
+  readonly readOnly?: boolean
 }
 
 export interface ToolResultObservation {
@@ -29,8 +31,19 @@ const MAX_OPS_LINE_CHARS = 240
 
 /** Tools whose prompts are represented as first-class To-* transcript entries. */
 export const MESSAGE_TOOLS: ReadonlySet<string> = new Set(['subagent', 'subagent_fork', 'send_message', 'schedule_create'])
-/** Pure exploration tools that belong in the deduped read manifest. */
-export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set(['read', 'grep', 'glob', 'ls', 'find', 'read_image'])
+
+/** Universal top-level intent field names, matched case-insensitively. */
+export const INTENT_FIELD_NAMES = [
+  'description', 'desc', 'purpose', 'intent', 'summary', 'reason', 'title', 'label',
+] as const
+
+/** Universal top-level target field names, matched case-insensitively. */
+export const TARGET_FIELD_NAMES = [
+  'path', 'file_path', 'filePath', 'file', 'target', 'url', 'query', 'pattern', 'command', 'cmd',
+] as const
+
+/** Generic read-only verbs; tools are not classified by a hardcoded allowlist. */
+export const READ_ONLY_VERB_PREFIXES = ['read', 'get', 'list', 'search', 'find', 'grep', 'glob'] as const
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -72,9 +85,39 @@ export function parseToolArgs(raw: unknown): Record<string, unknown> {
   }
 }
 
-const DESCRIPTION_KEYS = ['description', 'purpose', 'intent', 'summary'] as const
-const PATH_KEYS = ['file_path', 'path', 'target_file', 'file', 'url'] as const
-const CORE_STRING_KEYS = ['query', 'pattern', 'glob', 'subject', 'title', 'agent', 'name', 'target', 'schema', 'prompt', 'message'] as const
+const PATH_FIELD_NAMES = ['file_path', 'filePath', 'target_file', 'path', 'file'] as const
+
+interface FoundArg {
+  readonly key: string
+  readonly lower: string
+  readonly value: string
+}
+
+function findArg(args: Record<string, unknown>, names: readonly string[]): FoundArg | undefined {
+  const byLower = new Map<string, string>()
+  for (const key of Object.keys(args)) {
+    const lower = key.toLowerCase()
+    if (!byLower.has(lower)) byLower.set(lower, key)
+  }
+  for (const name of names) {
+    const key = byLower.get(name.toLowerCase())
+    if (key === undefined) continue
+    const value = nonEmptyString(args[key])
+    if (value !== undefined) return { key, lower: name.toLowerCase(), value }
+  }
+  return undefined
+}
+
+/** Universal read-only classifier: explicit metadata first, then generic verb prefix. */
+export function isReadOnlyToolName(name: string): boolean {
+  const normalized = name
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/[^A-Za-z0-9]+/g, ' ')
+    .trim()
+    .toLowerCase()
+  const head = normalized.split(' ')[0] ?? ''
+  return (READ_ONLY_VERB_PREFIXES as readonly string[]).includes(head)
+}
 
 function firstCommandToken(command: string): string | undefined {
   const tokens = command.trim().split(/\s+/)
@@ -102,17 +145,22 @@ function heredocLead(command: string): string | undefined {
 }
 
 function targetHint(args: Record<string, unknown>): string | undefined {
-  for (const key of PATH_KEYS) {
-    const value = nonEmptyString(args[key])
-    if (value !== undefined) return basenameOf(value)
+  const target = findArg(args, TARGET_FIELD_NAMES)
+  if (target === undefined) return undefined
+  if (target.lower === 'command' || target.lower === 'cmd') {
+    return heredocLead(target.value) ?? firstCommandToken(target.value) ?? shorten(target.value, 48)
   }
-  const command = nonEmptyString(args.command) ?? nonEmptyString(args.script)
-  if (command !== undefined) return firstCommandToken(command)
-  for (const key of ['name', 'agent', 'title', 'subject'] as const) {
-    const value = nonEmptyString(args[key])
-    if (value !== undefined) return shorten(value, 32)
+  if ((PATH_FIELD_NAMES as readonly string[]).map(value => value.toLowerCase()).includes(target.lower)) {
+    return shorten(basenameOf(target.value), 48)
   }
-  return undefined
+  return shorten(target.value, 48)
+}
+
+function targetDisplay(target: FoundArg): string {
+  if (target.lower === 'command' || target.lower === 'cmd') {
+    return heredocLead(target.value) ?? firstCommandToken(target.value) ?? shorten(target.value, 140)
+  }
+  return shorten(target.value, 140)
 }
 
 /**
@@ -124,27 +172,18 @@ function targetHint(args: Record<string, unknown>): string | undefined {
 export function signatureOf(name: string, rawArgs: unknown): string {
   const tool = (nonEmptyString(name) ?? 'tool').trim()
   const args = parseToolArgs(rawArgs)
-  for (const key of DESCRIPTION_KEYS) {
-    const description = nonEmptyString(args[key])
-    if (description !== undefined) {
-      const hint = targetHint(args)
-      return shorten(tool + ': ' + description + (hint === undefined ? '' : ' [' + hint + ']'), 140)
-    }
+  const intent = findArg(args, INTENT_FIELD_NAMES)
+  if (intent !== undefined) {
+    const hint = targetHint(args)
+    return shorten(tool + ': ' + shorten(intent.value, 100) + (hint === undefined ? '' : ' [' + hint + ']'), 140)
   }
 
-  for (const key of PATH_KEYS) {
-    const value = nonEmptyString(args[key])
-    if (value !== undefined) return shorten(tool + ': ' + value, 140)
-  }
-  for (const key of CORE_STRING_KEYS) {
-    const value = nonEmptyString(args[key])
-    if (value !== undefined) return shorten(tool + ': ' + value, 140)
-  }
+  const target = findArg(args, TARGET_FIELD_NAMES)
+  if (target !== undefined) return shorten(tool + ': ' + targetDisplay(target), 140)
 
-  const shell = nonEmptyString(args.command) ?? nonEmptyString(args.script)
-  if (shell !== undefined) {
-    const lead = heredocLead(shell) ?? firstCommandToken(shell)
-    if (lead !== undefined) return shorten(tool + ': ' + lead, 140)
+  for (const value of Object.values(args)) {
+    const text = nonEmptyString(value)
+    if (text !== undefined) return shorten(tool + ': ' + shorten(text, 100), 140)
   }
 
   const keys = Object.keys(args)
@@ -157,44 +196,41 @@ export function signatureOf(name: string, rawArgs: unknown): string {
 }
 
 function pathOfArgs(args: Record<string, unknown>): string | undefined {
-  for (const key of ['file_path', 'path', 'target_file', 'file'] as const) {
-    const value = nonEmptyString(args[key])
-    if (value !== undefined) return normalizeResourcePath(value)
-  }
-  return undefined
+  const found = findArg(args, PATH_FIELD_NAMES)
+  return found === undefined ? undefined : normalizeResourcePath(found.value)
 }
 
-function applyPatchPaths(args: Record<string, unknown>): string[] {
-  const patch = nonEmptyString(args.input) ?? nonEmptyString(args.patch)
-  if (patch === undefined) return []
+function patchPathsOfArgs(args: Record<string, unknown>): string[] {
   const paths: string[] = []
   const regex = /^\*\*\* (?:Update|Add|Delete|Move to) File: (.+)$/gm
-  let match: RegExpExecArray | null
-  while ((match = regex.exec(patch)) !== null) {
-    if (match[1] !== undefined) paths.push(normalizeResourcePath(match[1]))
+  for (const value of Object.values(args)) {
+    const patch = nonEmptyString(value)
+    if (patch === undefined) continue
+    regex.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = regex.exec(patch)) !== null) {
+      if (match[1] !== undefined) paths.push(normalizeResourcePath(match[1]))
+    }
   }
   return paths
 }
 
-function writePathsOf(name: string, args: Record<string, unknown>): string[] {
+function writePathsOf(args: Record<string, unknown>): string[] {
   const direct = pathOfArgs(args)
   const paths = direct === undefined ? [] : [direct]
-  if (name === 'apply_patch') paths.push(...applyPatchPaths(args))
+  paths.push(...patchPathsOfArgs(args))
   return [...new Set(paths.filter(path => path.length > 0))]
 }
 
-function readRecordOf(name: string, args: Record<string, unknown>, seq: number): { key: string; filePath?: string; display: string } {
+function readRecordOf(name: string, args: Record<string, unknown>): { key: string; filePath?: string; display: string } {
   const path = pathOfArgs(args)
-  const detail = nonEmptyString(args.pattern) ?? nonEmptyString(args.query) ?? nonEmptyString(args.glob) ?? ''
-  if ((name === 'read' || name === 'read_image') && path !== undefined) {
-    return { key: 'file:' + path, ...(name === 'read' || name === 'read_image' ? { filePath: path } : {}), display: name + ' ' + path }
-  }
+  const detail = findArg(args, ['pattern', 'query', 'glob'])?.value ?? ''
   if (path !== undefined) {
-    const label = name + (detail.length > 0 ? ' ' + shorten(detail, 60) : '') + ' in ' + path
-    return { key: name + ':' + path + ':' + detail, filePath: path, display: shorten(label, 140) }
+    const label = detail.length > 0 ? name + ' ' + shorten(detail, 60) + ' in ' + path : name + ' ' + path
+    return { key: 'file:' + path, filePath: path, display: shorten(label, 140) }
   }
   if (detail.length > 0) return { key: name + ':' + detail, display: shorten(name + ' ' + detail, 140) }
-  return { key: name + ':' + String(seq), display: name }
+  return { key: name, display: name }
 }
 
 interface PendingOp {
@@ -272,14 +308,15 @@ export class ToolAnchorBuilder {
   observeCall(observation: ToolCallObservation): void {
     if (MESSAGE_TOOLS.has(observation.name) || observation.name === 'skill') return
     const args = parseToolArgs(observation.arguments)
-    if (READ_ONLY_TOOLS.has(observation.name)) {
+    const readOnly = observation.readOnly ?? isReadOnlyToolName(observation.name)
+    if (readOnly) {
       this.rawReads += 1
-      const read = readRecordOf(observation.name, args, observation.seq)
+      const read = readRecordOf(observation.name, args)
       this.activeReads.set(read.key, { seq: observation.seq, ...(read.filePath === undefined ? {} : { filePath: read.filePath }), display: read.display })
       return
     }
 
-    const writePaths = writePathsOf(observation.name, args)
+    const writePaths = writePathsOf(args)
     if (writePaths.length > 0) {
       const written = new Set(writePaths)
       for (const [key, read] of this.activeReads) {

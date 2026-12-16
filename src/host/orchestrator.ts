@@ -1,8 +1,9 @@
 /**
- * Multi-session lazy orchestration for Phase 3A.
+ * Multi-session lazy orchestration for SPEC v3.
  *
  * No global batch, timer, dialog, or rewriting of legacy sessions. A managed
- * session is projected only in `agent/pre-step`, commits only at HWM, and
+ * session is projected only in `agent/pre-step`, commits only ready per-layer
+ * quota bricks (and ready intra-turn segments) at that safe boundary, and
  * refreshes calibration/cache state from successfully committed usage.
  */
 
@@ -26,12 +27,16 @@ import {
 } from '../core/spans.js'
 import { renderLod1Card, rawEventText } from '../core/lod1.js'
 import {
+  DEFAULT_SOLVER_RULES,
+  DEFAULT_TAIL_MAX_TOKENS,
+  DEFAULT_TAIL_TURNS,
   solve,
   type PrebakeRequest,
   type SolverBlock,
+  type SolverLod1Brick,
   type SolverRules,
 } from '../core/solver.js'
-import { weightedTokens } from '../core/tokens.js'
+import { estimateTokens, weightedTokens } from '../core/tokens.js'
 import {
   TokenCalibrator,
   type CalibratorTelemetry,
@@ -52,8 +57,8 @@ import {
   type SessionGuard,
 } from './guard.js'
 import { restoredLodArtifacts, type BakerTrigger } from './baker.js'
+import type { Lod1BrickSource } from './turn-summarizer.js'
 
-export const DEFAULT_TAIL_TURNS = 2
 const RAW_SURFACE_TYPES: ReadonlySet<string> = new Set([
   'user/message',
   'assistant/message',
@@ -82,6 +87,7 @@ function positiveFinite(value: unknown): value is number {
 interface TurnIndex {
   readonly seqToTurn: ReadonlyMap<number, number>
   readonly protectedRanges: readonly Span[]
+  readonly turnRanges: ReadonlyMap<number, { readonly startSeq: number; readonly endSeq: number }>
 }
 
 function intersects(spans: readonly Span[], ranges: readonly Span[]): boolean {
@@ -93,6 +99,7 @@ function readTurnIndex(
   events: readonly SessionEvent[],
   isForkChild: boolean,
   tailTurns: number,
+  tailMaxTokens = DEFAULT_TAIL_MAX_TOKENS,
   inheritedEventCount = 0,
 ): TurnIndex {
   // Key turns by their durable start seq, not by the loop's numeric label, so
@@ -132,7 +139,26 @@ function readTurnIndex(
   if (openTurn !== undefined) protectedTurns.add(openTurn)
   const closed = ordered.filter(([id, turn]) => turn.endSeq !== undefined && id !== openTurn)
   if (tailTurns > 0) {
-    for (const [id] of closed.slice(-tailTurns)) protectedTurns.add(id)
+    let cumulative = 0
+    let protectedCount = 0
+    for (let index = closed.length - 1; index >= 0 && protectedCount < tailTurns; index -= 1) {
+      const [id, turn] = closed[index] as [number, { startSeq: number; endSeq?: number }]
+      let turnTokens = 0
+      for (let seq = turn.startSeq; seq <= (turn.endSeq ?? turn.startSeq); seq += 1) {
+        const item = events[seq]
+        if (item === undefined) continue
+        const type = item.type as string
+        if (type === 'user/message' || type === 'assistant/message' || type === 'tool/result'
+          || type === 'tool/call' || type === 'tool/ptc-dispatch-start' || type === 'tool/ptc-dispatch'
+          || type === 'developer/message' || type === 'system/message') {
+          turnTokens += estimateTokens(rawEventText(item))
+        }
+      }
+      if (cumulative + turnTokens > tailMaxTokens) break
+      cumulative += turnTokens
+      protectedTurns.add(id)
+      protectedCount += 1
+    }
   }
   if (isForkChild) {
     const firstOwn = ordered.find(([, turn]) => turn.startSeq >= inheritedEventCount)
@@ -155,12 +181,24 @@ function readTurnIndex(
     if (turn === undefined) continue
     ranges.push([turn.startSeq, turn.endSeq ?? Math.max(turn.startSeq, events.length - 1)])
   }
-  return { seqToTurn, protectedRanges: ranges }
+  const turnRanges = new Map<number, { readonly startSeq: number; readonly endSeq: number }>()
+  for (const [id, turn] of turns) {
+    turnRanges.set(id, {
+      startSeq: turn.startSeq,
+      endSeq: turn.endSeq ?? Math.max(turn.startSeq, events.length - 1),
+    })
+  }
+  return { seqToTurn, protectedRanges: ranges, turnRanges }
 }
 
 function hitSpanContained(hit: readonly Span[], parent: readonly Span[]): boolean {
   return hit.every(([start, end]) =>
     parent.some(([parentStart, parentEnd]) => start >= parentStart && end <= parentEnd))
+}
+
+function sameSpanLists(left: readonly Span[], right: readonly Span[]): boolean {
+  return left.length === right.length
+    && left.every((span, index) => span[0] === right[index]?.[0] && span[1] === right[index]?.[1])
 }
 
 function availableArtifact(artifact: unknown, surfaceNodes: ReadonlySet<number>): artifact is LodArtifact {
@@ -204,9 +242,12 @@ export interface OrchestratorOptions {
   readonly logger?: GuardLogger
   readonly calibrator?: TokenCalibratorOptions
   readonly artifactSource?: ArtifactSource
+  /** Per-turn brick factory view used to consume mechanical/summary LOD1 cards. */
+  readonly brickSource?: Lod1BrickSource
   /** Second argument carries the managed session and current step selection for the baker. */
   readonly onPrebakeRequest?: (request: PrebakeRequest, trigger: BakerTrigger) => void
   readonly tailTurns?: number
+  readonly tailMaxTokens?: number
   readonly solverRules?: Partial<SolverRules>
 }
 
@@ -431,6 +472,7 @@ function buildBlocks(input: BuildBlocksInput): SolverBlock[] {
         zoomHeat: 0,
       })
     } else {
+      const turnRange = turnIndex.turnRanges.get(turn)
       blocks.push({
         id: 'turn:' + String(turn) + ':' + String(startIndex),
         startIndex,
@@ -443,6 +485,10 @@ function buildBlocks(input: BuildBlocksInput): SolverBlock[] {
         protected: intersects(spans, turnIndex.protectedRanges),
         zoomHeat: zoomHeatFor({ sourceSpans: spans }, heatHits),
         turn,
+        ...(turnRange === undefined ? {} : {
+          turnStartSeq: turnRange.startSeq,
+          turnEndSeq: turnRange.endSeq,
+        }),
       })
     }
     index = endIndex + 1
@@ -457,8 +503,10 @@ export class Orchestrator {
   private readonly logger: GuardLogger
   private readonly calibratorOptions: TokenCalibratorOptions
   private readonly artifactSource: ArtifactSource
+  private readonly brickSource: Lod1BrickSource | undefined
   private readonly onPrebakeRequest: ((request: PrebakeRequest, trigger: BakerTrigger) => void) | undefined
   private readonly tailTurns: number
+  private readonly tailMaxTokens: number
   private readonly solverRules: Partial<SolverRules> | undefined
   private readonly states = new Map<string, SessionState>()
   private readonly listeners: (() => void)[] = []
@@ -466,9 +514,13 @@ export class Orchestrator {
   private disposed = false
 
   constructor(ctx: Context, options: OrchestratorOptions) {
-    const tailTurns = options.tailTurns ?? DEFAULT_TAIL_TURNS
+    const tailTurns = options.tailTurns ?? options.solverRules?.tailTurns ?? DEFAULT_TAIL_TURNS
     if (!Number.isInteger(tailTurns) || tailTurns < 0) {
       throw new RangeError('orchestrator: tailTurns must be a non-negative integer')
+    }
+    const tailMaxTokens = options.tailMaxTokens ?? options.solverRules?.tailMaxTokens ?? DEFAULT_TAIL_MAX_TOKENS
+    if (!finiteNonNegative(tailMaxTokens) || tailMaxTokens <= 0) {
+      throw new RangeError('orchestrator: tailMaxTokens must be a positive finite number')
     }
     this.ctx = ctx
     this.guard = options.guard
@@ -476,8 +528,10 @@ export class Orchestrator {
     this.logger = options.logger ?? console
     this.calibratorOptions = options.calibrator ?? {}
     this.artifactSource = options.artifactSource ?? { list: () => [] }
+    this.brickSource = options.brickSource
     this.onPrebakeRequest = options.onPrebakeRequest
     this.tailTurns = tailTurns
+    this.tailMaxTokens = tailMaxTokens
     this.solverRules = options.solverRules
   }
 
@@ -628,8 +682,10 @@ export class Orchestrator {
       events,
       session.header?.isSeeded === true,
       this.tailTurns,
+      this.tailMaxTokens,
       Number(session.inheritedEventCount ?? 0),
     )
+    const brickViews = this.brickSource?.list(session, events) ?? []
     const blocks = buildBlocks({
       events,
       surfaceNodes,
@@ -639,6 +695,50 @@ export class Orchestrator {
       heatHits: state.heatHits,
     })
     state.blocks = blocks
+    const effectiveRules: SolverRules = { ...DEFAULT_SOLVER_RULES, ...(this.solverRules ?? {}) }
+    // Intra-turn super-turn replacement is the sole legal surface edit for a
+    // ready Segment_A/B brick: only at agent/pre-step and only once LOD0
+    // reaches M0. The active [User] node is never inside the segment range.
+    const readySegments = this.brickSource?.listReadySegments?.(session, events) ?? []
+    if (readySegments.length > 0) {
+      const lod0Tokens = blocks.reduce((sum, block) => block.level === 0 ? sum + block.currentTokens : sum, 0)
+      if (lod0Tokens >= effectiveRules.lod0ReplaceTokens) {
+        for (const segment of readySegments) {
+          const startIndex = surfaceNodes.indexOf(segment.startSeq)
+          const endIndex = surfaceNodes.indexOf(segment.endSeq)
+          if (startIndex < 0 || endIndex < startIndex) continue
+          const rangeNodes = surfaceNodes.slice(startIndex, endIndex + 1)
+          if (rangeNodes.some(seq => ownFoldSourceOf(events[seq]) !== undefined)) continue
+          let segmentPlan
+          try {
+            segmentPlan = planFoldSpan({ events, surfaceNodes }, startIndex, endIndex)
+          } catch {
+            continue
+          }
+          if (segmentPlan.startIndex !== startIndex || segmentPlan.endIndex !== endIndex) continue
+          const expectedSpans = normalizeSourceSpans(segment.sourceSpans)
+          if (!sameSpanLists(segmentPlan.sourceSpans, expectedSpans)) continue
+          try {
+            const committed = await commitLod1Fold({
+              session,
+              startIndex,
+              endIndex,
+              configHash: this.configHash,
+              prebuilt: {
+                text: segment.text,
+                rawTokens: segment.rawTokens,
+                hasTurnSummary: segment.hasTurnSummary,
+              },
+            })
+            state.foldAliases.set(Number(committed.seq), normalizeSourceSpans(committed.source.sourceSpans))
+            this.adjustCacheAfterCommit(state, startIndex)
+          } catch (error: unknown) {
+            this.logger.warn('dsh-ctx-lod: segment replacement skipped: ' + errorMessage(error))
+          }
+          return
+        }
+      }
+    }
     for (const block of blocks) {
       if (block.kind === 'artifact' && block.foldSeq !== undefined) {
         state.foldAliases.set(block.foldSeq, block.sourceSpans)
@@ -681,6 +781,19 @@ export class Orchestrator {
       originalsById.set(artifact.id, artifact)
       solverArtifacts.push({ ...artifact, cardTokens: calibrator.priceMeasured(artifact.cardTokens) })
     }
+    const solverBricks: SolverLod1Brick[] | undefined = this.brickSource === undefined
+      ? undefined
+      : brickViews.map(view => ({
+          turnStartSeq: view.record.turnStartSeq,
+          turnEndSeq: view.record.turnEndSeq,
+          cardTokens: calibrator.priceMeasured(view.effectiveCardTokens),
+          rawTokens: calibrator.priceMeasured(view.record.rawTokens),
+          sourceCardTokens: view.effectiveCardTokens,
+          sourceRawTokens: view.record.rawTokens,
+          text: view.effectiveText,
+          hasTurnSummary: view.hasTurnSummary,
+          turnSummaryStatus: view.status,
+        }))
     const decision = solve({
       sessionId: String(session.id),
       mode: 'default',
@@ -690,6 +803,7 @@ export class Orchestrator {
       contextWindow,
       lastCachedIdx,
       availableArtifacts: solverArtifacts,
+      ...(solverBricks === undefined ? {} : { availableLod1Bricks: solverBricks }),
       measureLod1,
       ...(this.solverRules === undefined ? {} : { rules: this.solverRules }),
     })
@@ -719,11 +833,19 @@ export class Orchestrator {
       let committedSeq: number
       let committedSpans: readonly (readonly [number, number])[]
       if (action.kind === 'fold-raw-to-lod1') {
+        const brick = action.lod1Brick
         const committed = await commitLod1Fold({
           session,
           startIndex: action.startIndex,
           endIndex: action.endIndex,
           configHash: this.configHash,
+          ...(brick === undefined ? {} : {
+            prebuilt: {
+              text: brick.text,
+              rawTokens: brick.sourceRawTokens,
+              hasTurnSummary: brick.hasTurnSummary,
+            },
+          }),
         })
         committedSeq = Number(committed.seq)
         committedSpans = committed.source.sourceSpans

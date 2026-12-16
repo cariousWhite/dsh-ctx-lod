@@ -1,0 +1,954 @@
+/**
+ * Per-turn background brick factory + intra-turn super-turn pipeline (SPEC v3).
+ *
+ * Every managed `turn/end` persists a deterministic LOD1 brick. Heavy turns
+ * additionally launch one silent hot-prefix self-summary. A single turn that
+ * crosses LOD0 P0 (150k) mid-turn instead launches a segment summary over its
+ * closed step boundary while skipping the active [User] input; the
+ * orchestrator is the only place allowed to commit a ready segment at M0.
+ */
+
+import type { Context } from '@deepseek-ai/cordis'
+import type { LlmRuntime, TokenUsage } from '@deepseek-ai/dsh-llm'
+import type { Session, SessionEvent, SessionMessageProjection } from '@deepseek-ai/dsh-session'
+import { foldSurface } from '@deepseek-ai/dsh-session-store'
+import { normalizeSourceSpans, ownFoldSourceOf, planFoldSpan } from '../core/spans.js'
+import { rawEventText, renderLod1Card } from '../core/lod1.js'
+import { estimateTokens } from '../core/tokens.js'
+import {
+  DEFAULT_NON_BODY_SUMMARY_THRESHOLD,
+  TURN_SUMMARY_PROMPT,
+  attachTurnSummaryToLod1Text,
+  buildIncrementalTurnSummaryPrompt,
+  buildLod1BrickView,
+  measureTurnNonBodyTokens,
+  parseTurnSegmentRecord,
+  parseTurnSummaryRecord,
+  restoredLod1Bricks,
+  restoredTurnSegments,
+  restoredTurnSummaries,
+  segmentKey,
+  sha256Text,
+  turnKey,
+  validateTurnSummaryMarkdown,
+} from '../core/turn-summary.js'
+import {
+  LOD1_BRICK_RECORD_TYPE,
+  TURN_SEGMENT_RECORD_TYPE,
+  TURN_SUMMARY_RECORD_TYPE,
+  type Lod1BrickRecord,
+  type Lod1BrickView,
+  type TurnSegmentRecord,
+  type TurnSummaryRecord,
+  type TurnSummaryStatus,
+  type TurnSummaryUsageRecord,
+} from '../types.js'
+import { backoffDelayMs, waitForRetry } from './baker.js'
+import { safeAppendLodRecord, type AppendRecord, type GuardLogger, type SessionGuard } from './guard.js'
+import { runHotPrefixSummary } from './hot-prefix.js'
+import { DEFAULT_SOLVER_RULES } from '../core/solver.js'
+
+export interface Lod1SegmentReplacement {
+  readonly key: string
+  readonly turnStartSeq: number
+  readonly startSeq: number
+  readonly endSeq: number
+  readonly sourceSpans: readonly (readonly [number, number])[]
+  readonly text: string
+  readonly rawTokens: number
+  readonly hasTurnSummary: boolean
+}
+
+export interface Lod1BrickSource {
+  list(session: Session, events: readonly SessionEvent[]): readonly Lod1BrickView[]
+  /** Ready intra-turn segment bricks for the currently open turn, not yet on surface. */
+  listReadySegments?(session: Session, events: readonly SessionEvent[]): readonly Lod1SegmentReplacement[]
+}
+
+export interface TurnSummarizerOptions {
+  readonly guard: Pick<SessionGuard, 'isManaged'>
+  readonly configHash: string
+  readonly logger?: GuardLogger
+  readonly getProjections?: () => readonly SessionMessageProjection[]
+  readonly thresholdTokens?: number
+  /** LOD0 original-text pre-bake line (default 150_000) used by step/end segment detection. */
+  readonly lod0PrebakeTokens?: number
+  readonly maxRetries?: number
+  readonly retryBaseDelayMs?: number
+  readonly retryMaxDelayMs?: number
+  readonly wait?: (delayMs: number, signal: AbortSignal) => Promise<void>
+  readonly now?: () => number
+  readonly appendRecord?: AppendRecord
+}
+
+export const DEFAULT_TURN_SUMMARY_MAX_RETRIES = 1
+const DEFAULT_RETRY_BASE_DELAY_MS = 2_000
+const DEFAULT_RETRY_MAX_DELAY_MS = 30_000
+
+interface MutableBrick {
+  readonly record: Lod1BrickRecord
+  status: TurnSummaryStatus
+  summaryMarkdown?: string
+  summaryRecord?: TurnSummaryRecord
+}
+
+interface MutableSegment {
+  record: TurnSegmentRecord
+  completion?: Promise<void>
+  resolveCompletion?: () => void
+}
+
+interface BrickSummaryJob {
+  readonly kind: 'brick'
+  readonly key: string
+  readonly session: Session
+  readonly brick: MutableBrick
+  readonly controller: AbortController
+  attempts: number
+}
+
+interface SegmentSummaryJob {
+  readonly kind: 'segment'
+  readonly key: string
+  readonly session: Session
+  readonly segment: MutableSegment
+  readonly record: TurnSegmentRecord
+  readonly controller: AbortController
+  attempts: number
+}
+
+type SummaryJob = BrickSummaryJob | SegmentSummaryJob
+
+interface FactoryState {
+  readonly bricks: Map<string, MutableBrick>
+  readonly segments: Map<string, MutableSegment>
+  readonly queue: SummaryJob[]
+  active?: SummaryJob
+  cancelled: boolean
+}
+
+function finiteNonNegative(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function turnRangeEndingAt(events: readonly SessionEvent[], endSeq: number): { startSeq: number; endSeq: number } | undefined {
+  if (!Number.isSafeInteger(endSeq) || endSeq < 0 || endSeq >= events.length) return undefined
+  if ((events[endSeq]?.type as string) !== 'turn/end') return undefined
+  for (let seq = endSeq - 1; seq >= 0; seq -= 1) {
+    const type = events[seq]?.type as string | undefined
+    if (type === 'turn/start') return { startSeq: seq, endSeq }
+    if (type === 'turn/end') return undefined
+  }
+  return undefined
+}
+
+function openTurnAt(events: readonly SessionEvent[], endSeq: number): { startSeq: number } | undefined {
+  for (let seq = Math.min(endSeq, events.length - 1); seq >= 0; seq -= 1) {
+    const type = events[seq]?.type as string | undefined
+    if (type === 'turn/start') return { startSeq: seq }
+    if (type === 'turn/end') return undefined
+  }
+  return undefined
+}
+
+function isTurnOpen(events: readonly SessionEvent[], turnStartSeq: number): boolean {
+  if (events[turnStartSeq]?.type !== 'turn/start') return false
+  for (let seq = turnStartSeq + 1; seq < events.length; seq += 1) {
+    if (events[seq]?.type === 'turn/end') return false
+  }
+  return true
+}
+
+function findTurnUserSeq(events: readonly SessionEvent[], startSeq: number, endSeq: number): number | undefined {
+  for (let seq = startSeq + 1; seq <= endSeq; seq += 1) {
+    const event = events[seq]
+    if (event?.type !== 'user/message') continue
+    if (ownFoldSourceOf(event) !== undefined) continue
+    return seq
+  }
+  return undefined
+}
+
+function lastAssistantSeq(events: readonly SessionEvent[], startSeq: number, endSeq: number): number | null {
+  for (let seq = endSeq; seq >= startSeq; seq -= 1) {
+    if (events[seq]?.type === 'assistant/message') return seq
+  }
+  return null
+}
+
+function surfaceLod0Tokens(events: readonly SessionEvent[], surfaceNodes: readonly number[]): number {
+  let tokens = 0
+  for (const seq of surfaceNodes) {
+    const event = events[seq]
+    if (event === undefined) continue
+    if (ownFoldSourceOf(event) !== undefined) continue
+    tokens += estimateTokens(rawEventText(event))
+  }
+  return tokens
+}
+
+function segmentApplied(
+  events: readonly SessionEvent[],
+  surfaceNodes: readonly number[],
+  record: TurnSegmentRecord,
+): boolean {
+  for (const seq of surfaceNodes) {
+    const own = ownFoldSourceOf(events[seq])
+    if (own === undefined) continue
+    if (own.coveredMinSeq <= record.coveredMinSeq && own.coveredMaxSeq >= record.coveredMaxSeq) return true
+  }
+  return false
+}
+
+function usageRecordOf(usage: TokenUsage | undefined): TurnSummaryUsageRecord | undefined {
+  if (usage === undefined) return undefined
+  if (!finiteNonNegative(usage.inputTokens) || !finiteNonNegative(usage.outputTokens)) return undefined
+  const cacheRead = finiteNonNegative(usage.cacheReadTokens) ? usage.cacheReadTokens : 0
+  const cacheWrite = finiteNonNegative(usage.cacheWriteTokens) ? usage.cacheWriteTokens : 0
+  return {
+    inputTokens: usage.inputTokens,
+    cacheReadTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    outputTokens: usage.outputTokens,
+    ...(finiteNonNegative(usage.reasoningTokens) ? { reasoningTokens: usage.reasoningTokens } : {}),
+    ...(finiteNonNegative(usage.totalTokens) ? { totalTokens: usage.totalTokens } : {}),
+  }
+}
+
+export class TurnSummarizer implements Lod1BrickSource {
+  private readonly llm: LlmRuntime
+  private readonly guard: Pick<SessionGuard, 'isManaged'>
+  private readonly configHash: string
+  private readonly logger: GuardLogger
+  private readonly getProjections: (() => readonly SessionMessageProjection[]) | undefined
+  private readonly thresholdTokens: number
+  private readonly lod0PrebakeTokens: number
+  private readonly maxRetries: number
+  private readonly retryBaseDelayMs: number
+  private readonly retryMaxDelayMs: number
+  private readonly wait: (delayMs: number, signal: AbortSignal) => Promise<void>
+  private readonly now: () => number
+  private readonly appendRecord: AppendRecord | undefined
+  private readonly states = new Map<string, FactoryState>()
+  private readonly jobs = new Map<string, SummaryJob>()
+  private readonly handledEnds = new Map<string, Set<number>>()
+  private readonly inProgressEnds = new Set<string>()
+  private readonly eventChains = new Map<string, Promise<void>>()
+  private readonly listeners: (() => void)[] = []
+  private disposed = false
+
+  constructor(ctx: Pick<Context, 'llm'>, options: TurnSummarizerOptions) {
+    this.llm = ctx.llm
+    this.guard = options.guard
+    this.configHash = options.configHash
+    this.logger = options.logger ?? console
+    this.getProjections = options.getProjections
+    this.thresholdTokens = options.thresholdTokens ?? DEFAULT_NON_BODY_SUMMARY_THRESHOLD
+    this.lod0PrebakeTokens = options.lod0PrebakeTokens ?? DEFAULT_SOLVER_RULES.lod0PrebakeTokens
+    this.maxRetries = options.maxRetries ?? DEFAULT_TURN_SUMMARY_MAX_RETRIES
+    this.retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS
+    this.retryMaxDelayMs = options.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS
+    this.wait = options.wait ?? waitForRetry
+    this.now = options.now ?? (() => performance.now())
+    this.appendRecord = options.appendRecord
+    if (!finiteNonNegative(this.thresholdTokens)) {
+      throw new RangeError('dsh-ctx-lod: turnSummaryThresholdTokens must be finite and non-negative')
+    }
+    if (!finiteNonNegative(this.lod0PrebakeTokens) || this.lod0PrebakeTokens <= 0) {
+      throw new RangeError('dsh-ctx-lod: lod0PrebakeTokens must be positive and finite')
+    }
+    if (!Number.isSafeInteger(this.maxRetries) || this.maxRetries < 0) {
+      throw new RangeError('dsh-ctx-lod: turn summary maxRetries must be a non-negative integer')
+    }
+    if (!finiteNonNegative(this.retryBaseDelayMs) || this.retryBaseDelayMs <= 0) {
+      throw new RangeError('dsh-ctx-lod: turn summary retryBaseDelayMs must be positive')
+    }
+    if (!finiteNonNegative(this.retryMaxDelayMs) || this.retryMaxDelayMs < this.retryBaseDelayMs) {
+      throw new RangeError('dsh-ctx-lod: turn summary retryMaxDelayMs must be >= retryBaseDelayMs')
+    }
+  }
+
+  attach(ctx: Pick<Context, 'on'>): void {
+    if (this.disposed || this.listeners.length > 0) return
+    this.listeners.push(ctx.on('session/event', (session, event) => {
+      if (this.disposed) return
+      const type = event.type as string
+      if (type !== 'turn/end' && type !== 'step/end') return
+      this.scheduleEvent(session, event)
+    }))
+    this.listeners.push(ctx.on('session/disposed', (session) => {
+      this.cancelSession(String(session.id))
+    }))
+  }
+
+  private scheduleEvent(session: Session, event: SessionEvent): void {
+    const id = String(session.id)
+    const previous = this.eventChains.get(id) ?? Promise.resolve()
+    const next = previous
+      .then(() => (event.type as string) === 'step/end'
+        ? this.handleStepEnd(session, event)
+        : this.handleTurnEnd(session, event))
+      .catch((error: unknown) => {
+        this.warn('turn event handler failed: ' + errorMessage(error))
+      })
+      .finally(() => {
+        if (this.eventChains.get(id) === next) this.eventChains.delete(id)
+      })
+    this.eventChains.set(id, next)
+  }
+
+  dispose(): void {
+    if (this.disposed) return
+    this.disposed = true
+    for (const off of this.listeners.splice(0)) {
+      try { off() } catch { /* host scope may already be unwound */ }
+    }
+    for (const sessionId of [...this.states.keys()]) this.cancelSession(sessionId)
+    for (const state of this.states.values()) {
+      for (const segment of state.segments.values()) segment.resolveCompletion?.()
+    }
+    this.jobs.clear()
+    this.states.clear()
+    this.handledEnds.clear()
+    this.inProgressEnds.clear()
+    this.eventChains.clear()
+  }
+
+  private warn(message: string): void {
+    try { this.logger.warn('dsh-ctx-lod: ' + message) } catch { /* logging is best-effort */ }
+  }
+
+  private stateOf(sessionId: string): FactoryState {
+    let state = this.states.get(sessionId)
+    if (state === undefined) {
+      state = { bricks: new Map(), segments: new Map(), queue: [], cancelled: false }
+      this.states.set(sessionId, state)
+    }
+    return state
+  }
+
+  private projections(): readonly SessionMessageProjection[] {
+    try { return this.getProjections?.() ?? [] } catch { return [] }
+  }
+
+  private mergePersisted(state: FactoryState, events: readonly SessionEvent[]): void {
+    const summaries = restoredTurnSummaries(events)
+    for (const record of restoredLod1Bricks(events)) {
+      const key = turnKey(record.turnStartSeq, record.turnEndSeq)
+      let brick = state.bricks.get(key)
+      if (brick === undefined) {
+        brick = { record, status: record.turnSummaryStatus }
+        state.bricks.set(key, brick)
+      }
+      const summary = summaries.get(key)
+      if (summary !== undefined && brick.summaryRecord === undefined) {
+        brick.status = 'ready'
+        brick.summaryMarkdown = summary.summaryMarkdown
+        brick.summaryRecord = summary
+      }
+    }
+    for (const record of restoredTurnSegments(events)) {
+      const key = segmentKey(record.turnStartSeq, record.segmentStartSeq, record.segmentEndSeq)
+      if (!state.segments.has(key)) state.segments.set(key, { record })
+    }
+  }
+
+  private segmentsForTurn(state: FactoryState, turnStartSeq: number): MutableSegment[] {
+    return [...state.segments.values()]
+      .filter(segment => segment.record.turnStartSeq === turnStartSeq)
+      .sort((a, b) =>
+        a.record.segmentStartSeq - b.record.segmentStartSeq
+        || a.record.segmentEndSeq - b.record.segmentEndSeq)
+  }
+
+  /**
+   * Process one committed step/end. When the open turn's LOD0 raw text has
+   * crossed P0, bake one segment brick covering the closed steps strictly after
+   * the [User] input (and after any already-applied previous segment).
+   */
+  async handleStepEnd(session: Session, event: SessionEvent): Promise<void> {
+    if (this.disposed || !this.guard.isManaged(session)) return
+    if ((event.type as string) !== 'step/end') return
+    const endSeq = Number(event.seq)
+    const events = await session.readEvents()
+    if (this.disposed) return
+    const open = openTurnAt(events, endSeq)
+    if (open === undefined) return
+    const state = this.stateOf(String(session.id))
+    this.mergePersisted(state, events)
+    const surface = foldSurface(events.slice(0, endSeq + 1), this.projections())
+    const surfaceNodes = surface.nodes.map(Number)
+    if (surfaceLod0Tokens(events, surfaceNodes) < this.lod0PrebakeTokens) return
+    const userSeq = findTurnUserSeq(events, open.startSeq, endSeq)
+    if (userSeq === undefined) return
+    const segments = this.segmentsForTurn(state, open.startSeq).filter(segment => segment.record.status !== 'failed')
+    const latest = segments[segments.length - 1]
+    if (latest !== undefined) {
+      if (latest.record.status === 'pending') return
+      if (latest.record.status === 'ready' && !segmentApplied(events, surfaceNodes, latest.record)) return
+    }
+    const previousBoundary = latest === undefined ? userSeq : latest.record.segmentEndSeq
+    let startIndex = -1
+    let endIndex = -1
+    for (let index = 0; index < surfaceNodes.length; index += 1) {
+      const seq = surfaceNodes[index] as number
+      if (seq > endSeq) break
+      if (seq <= previousBoundary || seq <= userSeq) continue
+      const nodeEvent = events[seq]
+      if (nodeEvent === undefined || ownFoldSourceOf(nodeEvent) !== undefined) continue
+      if (startIndex < 0) startIndex = index
+      endIndex = index
+    }
+    if (startIndex < 0 || endIndex < startIndex) return
+    let plan
+    try {
+      plan = planFoldSpan({ events, surfaceNodes: surfaceNodes.slice(0, endIndex + 1) }, startIndex, endIndex)
+    } catch (error: unknown) {
+      this.warn('segment boundary planning failed: ' + errorMessage(error))
+      return
+    }
+    if (plan.coveredMinSeq <= previousBoundary) return
+    const userIndex = surfaceNodes.indexOf(userSeq)
+    if (userIndex >= 0 && plan.startIndex <= userIndex) return
+    const card = renderLod1Card({ events, plan, configHash: this.configHash })
+    const measurement = measureTurnNonBodyTokens(events, plan.coveredMinSeq, plan.coveredMaxSeq)
+    const record: TurnSegmentRecord = {
+      schemaVersion: 1,
+      turnStartSeq: open.startSeq,
+      boundarySeq: endSeq,
+      segmentStartSeq: surfaceNodes[plan.startIndex] as number,
+      segmentEndSeq: surfaceNodes[plan.endIndex] as number,
+      coveredMinSeq: plan.coveredMinSeq,
+      coveredMaxSeq: plan.coveredMaxSeq,
+      text: card.text,
+      contentHash: sha256Text(card.text),
+      mechanicalCardTokens: card.source.cardTokens,
+      cardTokens: estimateTokens(card.text),
+      rawTokens: card.source.rawTokens,
+      nonBodyTokens: measurement.nonBodyTokens,
+      status: 'pending',
+      sourceSpans: normalizeSourceSpans(card.source.sourceSpans).map(span => [span[0], span[1]] as [number, number]),
+      configHash: this.configHash,
+    }
+    try {
+      await safeAppendLodRecord(session, TURN_SEGMENT_RECORD_TYPE, record, this.appendRecord)
+    } catch (error: unknown) {
+      this.warn('could not persist turn segment for turn ' + String(open.startSeq) + ': ' + errorMessage(error))
+    }
+    if (this.disposed) return
+    let resolveCompletion: (() => void) | undefined
+    const completion = new Promise<void>(resolve => { resolveCompletion = resolve })
+    const segment: MutableSegment = {
+      record,
+      completion,
+      ...(resolveCompletion === undefined ? {} : { resolveCompletion }),
+    }
+    state.segments.set(segmentKey(record.turnStartSeq, record.segmentStartSeq, record.segmentEndSeq), segment)
+    this.enqueueSegmentJob(state, session, segment)
+  }
+
+  /**
+   * Process one committed turn/end. Regular turns persist one mechanical
+   * LOD1 brick and optionally launch a heavy-turn summary. Super turns that
+   * already baked segment(s) close their remaining tail and produce one
+   * complete turn brick plus a combined summary sidecar.
+   */
+  async handleTurnEnd(session: Session, event: SessionEvent): Promise<void> {
+    if (this.disposed || !this.guard.isManaged(session)) return
+    if ((event.type as string) !== 'turn/end') return
+    const sessionId = String(session.id)
+    const endSeq = Number(event.seq)
+    const marker = sessionId + ':' + String(endSeq)
+    if (this.handledEnds.get(sessionId)?.has(endSeq) || this.inProgressEnds.has(marker)) return
+    this.inProgressEnds.add(marker)
+    try {
+      const events = await session.readEvents()
+      if (this.disposed) return
+      const range = turnRangeEndingAt(events, endSeq)
+      if (range === undefined) return
+      const key = turnKey(range.startSeq, range.endSeq)
+      const state = this.stateOf(sessionId)
+      this.mergePersisted(state, events)
+      if (state.bricks.has(key)) {
+        let handled = this.handledEnds.get(sessionId)
+        if (handled === undefined) {
+          handled = new Set()
+          this.handledEnds.set(sessionId, handled)
+        }
+        handled.add(endSeq)
+        return
+      }
+      const segments = this.segmentsForTurn(state, range.startSeq)
+        .filter(segment => segment.record.status !== 'failed')
+      if (segments.length > 0) {
+        await this.closeSuperTurn(session, state, range, events, segments)
+        let handled = this.handledEnds.get(sessionId)
+        if (handled === undefined) {
+          handled = new Set()
+          this.handledEnds.set(sessionId, handled)
+        }
+        handled.add(endSeq)
+        return
+      }
+
+      const surface = foldSurface(events.slice(0, endSeq + 1), this.projections())
+      const surfaceNodes = surface.nodes.map(Number)
+      const startIndex = surfaceNodes.findIndex(seq => seq >= range.startSeq && seq <= endSeq)
+      if (startIndex < 0) return
+      let endIndex = startIndex
+      while (endIndex + 1 < surfaceNodes.length) {
+        const next = surfaceNodes[endIndex + 1] as number
+        if (next < range.startSeq || next > endSeq) break
+        endIndex += 1
+      }
+      const plan = planFoldSpan({ events, surfaceNodes }, startIndex, endIndex)
+      const card = renderLod1Card({ events, plan, configHash: this.configHash })
+      const measurement = measureTurnNonBodyTokens(events, range.startSeq, range.endSeq)
+      const needsTurnSummary = measurement.nonBodyTokens > this.thresholdTokens
+      const record: Lod1BrickRecord = {
+        schemaVersion: 1,
+        turnStartSeq: range.startSeq,
+        turnEndSeq: range.endSeq,
+        lastAssistantSeq: lastAssistantSeq(events, range.startSeq, range.endSeq),
+        nonBodyTokens: measurement.nonBodyTokens,
+        cardTokens: card.source.cardTokens,
+        rawTokens: card.source.rawTokens,
+        needsTurnSummary,
+        turnSummaryStatus: needsTurnSummary ? 'pending' : 'not-needed',
+        contentHash: sha256Text(card.text),
+        text: card.text,
+        sourceSpans: normalizeSourceSpans(card.source.sourceSpans).map(span => [span[0], span[1]] as [number, number]),
+        configHash: this.configHash,
+      }
+      try {
+        await safeAppendLodRecord(session, LOD1_BRICK_RECORD_TYPE, record, this.appendRecord)
+      } catch (error: unknown) {
+        this.warn('could not persist LOD1 brick for turn ' + key + ': ' + errorMessage(error))
+      }
+      if (this.disposed) return
+      const brick: MutableBrick = { record, status: record.turnSummaryStatus }
+      state.bricks.set(key, brick)
+      let handled = this.handledEnds.get(sessionId)
+      if (handled === undefined) {
+        handled = new Set()
+        this.handledEnds.set(sessionId, handled)
+      }
+      handled.add(endSeq)
+      if (needsTurnSummary) this.enqueueSummary(state, sessionId, session, brick)
+    } finally {
+      this.inProgressEnds.delete(marker)
+    }
+  }
+
+  private deferSegmentCompletion(): { completion: Promise<void>; resolve: () => void } {
+    let resolveCompletion: (() => void) | undefined
+    const completion = new Promise<void>(resolve => { resolveCompletion = resolve })
+    return {
+      completion,
+      resolve: () => {
+        const resolve = resolveCompletion
+        resolveCompletion = undefined
+        resolve?.()
+      },
+    }
+  }
+
+  private ensurePendingSegmentJob(state: FactoryState, session: Session, segment: MutableSegment): void {
+    if (segment.record.status !== 'pending') return
+    if (segment.completion === undefined) {
+      const deferred = this.deferSegmentCompletion()
+      segment.completion = deferred.completion
+      segment.resolveCompletion = deferred.resolve
+    }
+    this.enqueueSegmentJob(state, session, segment)
+  }
+
+  private async closeSuperTurn(
+    session: Session,
+    state: FactoryState,
+    range: { startSeq: number; endSeq: number },
+    events: readonly SessionEvent[],
+    segments: MutableSegment[],
+  ): Promise<void> {
+    const lastSegment = segments[segments.length - 1] as MutableSegment
+    const surface = foldSurface(events.slice(0, range.endSeq + 1), this.projections())
+    const surfaceNodes = surface.nodes.map(Number)
+    const startIndex = surfaceNodes.findIndex(seq => seq >= range.startSeq && seq <= range.endSeq)
+    if (startIndex < 0) return
+    let endIndex = startIndex
+    while (endIndex + 1 < surfaceNodes.length) {
+      const next = surfaceNodes[endIndex + 1] as number
+      if (next < range.startSeq || next > range.endSeq) break
+      endIndex += 1
+    }
+    const plan = planFoldSpan({ events, surfaceNodes }, startIndex, endIndex)
+    const card = renderLod1Card({ events, plan, configHash: this.configHash })
+    const measurement = measureTurnNonBodyTokens(events, range.startSeq, range.endSeq)
+    const record: Lod1BrickRecord = {
+      schemaVersion: 1,
+      turnStartSeq: range.startSeq,
+      turnEndSeq: range.endSeq,
+      lastAssistantSeq: lastAssistantSeq(events, range.startSeq, range.endSeq),
+      nonBodyTokens: measurement.nonBodyTokens,
+      cardTokens: card.source.cardTokens,
+      rawTokens: card.source.rawTokens,
+      needsTurnSummary: true,
+      turnSummaryStatus: 'pending',
+      contentHash: sha256Text(card.text),
+      text: card.text,
+      sourceSpans: normalizeSourceSpans(card.source.sourceSpans).map(span => [span[0], span[1]] as [number, number]),
+      configHash: this.configHash,
+    }
+    try {
+      await safeAppendLodRecord(session, LOD1_BRICK_RECORD_TYPE, record, this.appendRecord)
+    } catch (error: unknown) {
+      this.warn('could not persist super-turn LOD1 brick ' + String(range.startSeq) + '..' + String(range.endSeq)
+        + ': ' + errorMessage(error))
+    }
+    if (this.disposed) return
+    const brick: MutableBrick = { record, status: 'pending' }
+    state.bricks.set(turnKey(range.startSeq, range.endSeq), brick)
+
+    try {
+      this.ensurePendingSegmentJob(state, session, lastSegment)
+      if (lastSegment.completion !== undefined) {
+        await lastSegment.completion
+      }
+      if (this.disposed) return
+      const segmentMarkdown = lastSegment.record.status === 'ready'
+        ? lastSegment.record.summaryMarkdown
+        : undefined
+      const finalAssistant = lastAssistantSeq(events, range.startSeq, range.endSeq)
+      const tailStart = lastSegment.record.segmentEndSeq + 1
+      const tailEnd = finalAssistant !== null && finalAssistant > lastSegment.record.segmentEndSeq
+        ? finalAssistant - 1
+        : range.endSeq
+      const tailMeasurement = measureTurnNonBodyTokens(events, tailStart, Math.max(tailStart, tailEnd))
+      let tailMarkdown: string | undefined
+      let tailUsage: TurnSummaryUsageRecord | undefined
+      let tailDuration: number | undefined
+      let tailRoute: TurnSummaryRecord['route']
+      if (tailMeasurement.nonBodyTokens > this.thresholdTokens) {
+        const controller = new AbortController()
+        const result = await runHotPrefixSummary({
+          llm: this.llm,
+          events,
+          endSeq: range.endSeq,
+          projections: this.projections(),
+          prompt: buildIncrementalTurnSummaryPrompt(lastSegment.record.segmentEndSeq, range.endSeq),
+          purpose: 'ctxlod-turn-summary',
+          signal: controller.signal,
+          now: this.now,
+        })
+        if (!result.complete) throw new Error(result.error ?? 'incremental tail summary returned incomplete output')
+        tailMarkdown = validateTurnSummaryMarkdown(result.summaryMarkdown)
+        if (tailMarkdown === undefined) throw new Error('incremental tail summary returned empty Markdown')
+        tailUsage = usageRecordOf(result.usage)
+        tailDuration = result.durationMs
+        if (result.route !== undefined) tailRoute = { provider: result.route.provider, model: result.route.model }
+      }
+      const combined = validateTurnSummaryMarkdown(
+        [segmentMarkdown, tailMarkdown].filter((part): part is string => part !== undefined).join('\n\n'),
+      )
+      if (combined === undefined) throw new Error('super-turn closure has no summary Markdown')
+      const usage = tailUsage ?? lastSegment.record.usage
+      const durationMs = tailDuration ?? lastSegment.record.durationMs
+      const route = tailRoute ?? lastSegment.record.route
+      const summaryRecord: TurnSummaryRecord = {
+        schemaVersion: 1,
+        turnStartSeq: range.startSeq,
+        turnEndSeq: range.endSeq,
+        summaryMarkdown: combined,
+        contentHash: sha256Text(combined),
+        selfSummaryTokens: estimateTokens(combined),
+        nonBodyTokens: measurement.nonBodyTokens,
+        ...(usage === undefined ? {} : { usage }),
+        ...(durationMs === undefined ? {} : { durationMs }),
+        ...(route === undefined ? {} : { route }),
+      }
+      try {
+        await safeAppendLodRecord(session, TURN_SUMMARY_RECORD_TYPE, summaryRecord, this.appendRecord)
+      } catch (error: unknown) {
+        this.warn('could not persist super-turn summary for ' + String(range.startSeq) + '..' + String(range.endSeq)
+          + ': ' + errorMessage(error))
+      }
+      if (this.disposed) return
+      brick.status = 'ready'
+      brick.summaryMarkdown = combined
+      brick.summaryRecord = parseTurnSummaryRecord(summaryRecord) ?? summaryRecord
+    } catch (error: unknown) {
+      if (!this.disposed) {
+        this.warn('super-turn closure failed for ' + String(range.startSeq) + '..' + String(range.endSeq)
+          + ': ' + errorMessage(error))
+      }
+    }
+  }
+
+  /** Effective bricks for currently visible raw turns, restoring sidecars on demand. */
+  list(session: Session, events: readonly SessionEvent[]): readonly Lod1BrickView[] {
+    if (this.disposed || !this.guard.isManaged(session)) return []
+    const sessionId = String(session.id)
+    const state = this.stateOf(sessionId)
+    this.mergePersisted(state, events)
+    for (const segment of state.segments.values()) {
+      if (segment.record.status === 'pending' && isTurnOpen(events, segment.record.turnStartSeq)) {
+        this.ensurePendingSegmentJob(state, session, segment)
+      }
+    }
+    const surface = new Set([...session.surface.nodes].map(Number))
+    const views: Lod1BrickView[] = []
+    for (const [key, brick] of state.bricks) {
+      const { turnStartSeq, turnEndSeq } = brick.record
+      let visible = false
+      for (const seq of surface) {
+        if (seq >= turnStartSeq && seq <= turnEndSeq) {
+          visible = true
+          break
+        }
+      }
+      if (!visible) continue
+      if (brick.status === 'pending' && brick.summaryRecord === undefined && brick.record.needsTurnSummary) {
+        const jobKey = 'brick:' + sessionId + ':' + key
+        if (!this.jobs.has(jobKey)) this.enqueueSummary(state, sessionId, session, brick)
+      }
+      const view = buildLod1BrickView(brick.record, brick.summaryRecord)
+      views.push(brick.summaryRecord === undefined && view.status !== brick.status
+        ? { ...view, status: brick.status }
+        : view)
+    }
+    return views.sort((a, b) =>
+      a.record.turnStartSeq - b.record.turnStartSeq || a.record.turnEndSeq - b.record.turnEndSeq)
+  }
+
+  listReadySegments(session: Session, events: readonly SessionEvent[]): readonly Lod1SegmentReplacement[] {
+    if (this.disposed || !this.guard.isManaged(session)) return []
+    const state = this.stateOf(String(session.id))
+    this.mergePersisted(state, events)
+    const surface = [...session.surface.nodes].map(Number)
+    const result: Lod1SegmentReplacement[] = []
+    for (const segment of state.segments.values()) {
+      const record = segment.record
+      if (record.status !== 'ready' || record.summaryMarkdown === undefined) continue
+      if (!isTurnOpen(events, record.turnStartSeq)) continue
+      if (segmentApplied(events, surface, record)) continue
+      if (!surface.includes(record.segmentStartSeq) || !surface.includes(record.segmentEndSeq)) continue
+      result.push({
+        key: segmentKey(record.turnStartSeq, record.segmentStartSeq, record.segmentEndSeq),
+        turnStartSeq: record.turnStartSeq,
+        startSeq: record.segmentStartSeq,
+        endSeq: record.segmentEndSeq,
+        sourceSpans: record.sourceSpans,
+        text: record.text,
+        rawTokens: record.rawTokens,
+        hasTurnSummary: true,
+      })
+    }
+    return result.sort((a, b) =>
+      a.turnStartSeq - b.turnStartSeq || a.startSeq - b.startSeq || a.endSeq - b.endSeq)
+  }
+
+  private enqueueSummary(state: FactoryState, sessionId: string, session: Session, brick: MutableBrick): void {
+    if (this.disposed || state.cancelled) return
+    const jobKey = 'brick:' + sessionId + ':' + turnKey(brick.record.turnStartSeq, brick.record.turnEndSeq)
+    if (this.jobs.has(jobKey)) return
+    const job: BrickSummaryJob = {
+      kind: 'brick',
+      key: jobKey,
+      session,
+      brick,
+      controller: new AbortController(),
+      attempts: 0,
+    }
+    this.jobs.set(jobKey, job)
+    state.queue.push(job)
+    this.pump(state)
+  }
+
+  private enqueueSegmentJob(state: FactoryState, session: Session, segment: MutableSegment): void {
+    if (this.disposed || state.cancelled) return
+    const record = segment.record
+    const jobKey = 'segment:' + String(session.id) + ':' + segmentKey(record.turnStartSeq, record.segmentStartSeq, record.segmentEndSeq)
+    if (this.jobs.has(jobKey)) return
+    const job: SegmentSummaryJob = {
+      kind: 'segment',
+      key: jobKey,
+      session,
+      segment,
+      record,
+      controller: new AbortController(),
+      attempts: 0,
+    }
+    this.jobs.set(jobKey, job)
+    state.queue.push(job)
+    this.pump(state)
+  }
+
+  private pump(state: FactoryState): void {
+    if (this.disposed || state.cancelled || state.active !== undefined || state.queue.length === 0) return
+    const job = state.queue.shift() as SummaryJob
+    state.active = job
+    void this.runJob(state, job)
+      .then(undefined, (error: unknown) => {
+        this.warn('turn summary worker failed: ' + errorMessage(error))
+      })
+      .finally(() => {
+        this.jobs.delete(job.key)
+        if (job.kind === 'segment') job.segment.resolveCompletion?.()
+        if (state.active === job) state.active = undefined
+        this.pump(state)
+      })
+  }
+
+  private async runJob(state: FactoryState, job: SummaryJob): Promise<void> {
+    const signal = job.controller.signal
+    const maxAttempts = 1 + this.maxRetries
+    while (job.attempts < maxAttempts) {
+      if (this.disposed || state.cancelled || signal.aborted) return
+      job.attempts += 1
+      try {
+        if (job.kind === 'brick') await this.summarizeBrickOnce(job, signal)
+        else await this.summarizeSegmentOnce(job, signal)
+        return
+      } catch (error: unknown) {
+        if (this.disposed || state.cancelled || signal.aborted) return
+        if (job.attempts >= maxAttempts) {
+          if (job.kind === 'brick') {
+            job.brick.status = 'failed'
+            this.warn('turn summary failed for ' + job.key + ' after ' + String(job.attempts)
+              + ' attempt(s): ' + errorMessage(error))
+          } else {
+            job.segment.record = { ...job.segment.record, status: 'failed' }
+            this.warn('turn segment summary failed for ' + job.key + ' after ' + String(job.attempts)
+              + ' attempt(s): ' + errorMessage(error))
+          }
+          return
+        }
+        const delay = backoffDelayMs(job.attempts, this.retryBaseDelayMs, this.retryMaxDelayMs)
+        try {
+          await this.wait(delay, signal)
+        } catch {
+          return
+        }
+      }
+    }
+  }
+
+  private async summarizeBrickOnce(job: BrickSummaryJob, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    const events = await job.session.readEvents()
+    signal.throwIfAborted()
+    const result = await runHotPrefixSummary({
+      llm: this.llm,
+      events,
+      endSeq: job.brick.record.turnEndSeq,
+      projections: this.projections(),
+      prompt: TURN_SUMMARY_PROMPT,
+      purpose: 'ctxlod-turn-summary',
+      signal,
+      now: this.now,
+    })
+    if (signal.aborted) throw signal.reason ?? new Error('turn summary aborted')
+    if (!result.complete) throw new Error(result.error ?? 'turn summary returned incomplete output')
+    const markdown = validateTurnSummaryMarkdown(result.summaryMarkdown)
+    if (markdown === undefined) throw new Error('turn summary returned empty Markdown')
+    const usage = usageRecordOf(result.usage)
+    const record: TurnSummaryRecord = {
+      schemaVersion: 1,
+      turnStartSeq: job.brick.record.turnStartSeq,
+      turnEndSeq: job.brick.record.turnEndSeq,
+      summaryMarkdown: markdown,
+      contentHash: sha256Text(markdown),
+      selfSummaryTokens: estimateTokens(markdown),
+      nonBodyTokens: job.brick.record.nonBodyTokens,
+      ...(usage === undefined ? {} : { usage }),
+      durationMs: result.durationMs,
+      ...(result.route === undefined ? {} : {
+        route: { provider: result.route.provider, model: result.route.model },
+      }),
+    }
+    try {
+      await safeAppendLodRecord(job.session, TURN_SUMMARY_RECORD_TYPE, record, this.appendRecord)
+    } catch (error: unknown) {
+      if (signal.aborted || this.disposed) throw signal.reason ?? error
+      this.warn('could not persist turn-summary for ' + job.key + '; keeping in-memory: ' + errorMessage(error))
+    }
+    if (this.disposed || signal.aborted) return
+    job.brick.status = 'ready'
+    job.brick.summaryMarkdown = markdown
+    job.brick.summaryRecord = parseTurnSummaryRecord(record) ?? record
+  }
+
+  private async summarizeSegmentOnce(job: SegmentSummaryJob, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted()
+    const record = job.record
+    const events = await job.session.readEvents()
+    signal.throwIfAborted()
+    const result = await runHotPrefixSummary({
+      llm: this.llm,
+      events,
+      endSeq: record.boundarySeq,
+      projections: this.projections(),
+      prompt: TURN_SUMMARY_PROMPT,
+      purpose: 'ctxlod-turn-summary',
+      signal,
+      now: this.now,
+    })
+    if (signal.aborted) throw signal.reason ?? new Error('turn segment summary aborted')
+    if (!result.complete) throw new Error(result.error ?? 'turn segment summary returned incomplete output')
+    const markdown = validateTurnSummaryMarkdown(result.summaryMarkdown)
+    if (markdown === undefined) throw new Error('turn segment summary returned empty Markdown')
+    const usage = usageRecordOf(result.usage)
+    const effectiveText = attachTurnSummaryToLod1Text(
+      record.text,
+      record.coveredMinSeq,
+      record.coveredMaxSeq,
+      markdown,
+    )
+    const updated: TurnSegmentRecord = {
+      ...record,
+      text: effectiveText,
+      contentHash: sha256Text(effectiveText),
+      cardTokens: estimateTokens(effectiveText),
+      status: 'ready',
+      summaryMarkdown: markdown,
+      summaryHash: sha256Text(markdown),
+      selfSummaryTokens: estimateTokens(markdown),
+      ...(usage === undefined ? {} : { usage }),
+      durationMs: result.durationMs,
+      ...(result.route === undefined ? {} : {
+        route: { provider: result.route.provider, model: result.route.model },
+      }),
+    }
+    if (parseTurnSegmentRecord(updated) === undefined) throw new Error('updated turn segment record is invalid')
+    try {
+      await safeAppendLodRecord(job.session, TURN_SEGMENT_RECORD_TYPE, updated, this.appendRecord)
+    } catch (error: unknown) {
+      if (signal.aborted || this.disposed) throw signal.reason ?? error
+      this.warn('could not persist turn-segment for ' + job.key + '; keeping in-memory: ' + errorMessage(error))
+    }
+    if (this.disposed || signal.aborted) return
+    job.segment.record = updated
+  }
+
+  private cancelSession(sessionId: string): void {
+    const state = this.states.get(sessionId)
+    if (state === undefined) return
+    state.cancelled = true
+    this.states.delete(sessionId)
+    for (const job of state.queue.splice(0)) {
+      job.controller.abort(new Error('dsh-ctx-lod: session disposed'))
+      this.jobs.delete(job.key)
+      if (job.kind === 'segment') job.segment.resolveCompletion?.()
+    }
+    if (state.active !== undefined) {
+      state.active.controller.abort(new Error('dsh-ctx-lod: session disposed'))
+      this.jobs.delete(state.active.key)
+      if (state.active.kind === 'segment') state.active.segment.resolveCompletion?.()
+    }
+    for (const segment of state.segments.values()) segment.resolveCompletion?.()
+  }
+}

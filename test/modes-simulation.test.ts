@@ -24,11 +24,18 @@ const PATTERNS: readonly Pattern[] = [
 
 const RAW_TURN_TOKENS = 10_000
 const RULES: SolverRules = {
-  // The two-turn protected tail is 20k tokens: 25% of the 80k HWM.
-  hwmRatio: 0.8,
-  breathingTargetRatio: 0.9,
-  prebakeRatio: 0.6,
-  brickTargetTokens: 3000,
+  // Scaled-down but structurally identical v3 per-layer quotas: independent
+  // thresholds and the same 85% physical emergency fuse.
+  lod0PrebakeTokens: 20_000,
+  lod0ReplaceTokens: 30_000,
+  lod1PrebakeTokens: 15_000,
+  lod1ReplaceTokens: 20_000,
+  lod2PlusPrebakeTokens: 5_000,
+  lod2PlusReplaceTokens: 8_000,
+  emergencyCeilingRatio: 0.85,
+  tailTurns: 2,
+  tailMaxTokens: 50_000,
+  turnSummaryThresholdTokens: 50_000,
 }
 
 interface SimulationResult {
@@ -205,7 +212,8 @@ describe('multi-turn recursive LOD simulation', () => {
     expect(design.closesByLevel.get(2)).toBeGreaterThan(0)
     expect(design.closesByLevel.get(3)).toBeGreaterThan(0)
     expect(design.maxLevel).toBeGreaterThan(encoding.maxLevel)
-    expect(design.closesByLevel.get(1) ?? 0).toBeGreaterThan(encoding.closesByLevel.get(1) ?? 0)
+    // LOD0->LOD1 folding is deterministic per raw turn and identical for both patterns.
+    expect(design.closesByLevel.get(1) ?? 0).toBe(encoding.closesByLevel.get(1) ?? 0)
     expect(design.closesByLevel.get(2) ?? 0).toBeGreaterThan(encoding.closesByLevel.get(2) ?? 0)
     expect(design.peakHotRecompute).toBeGreaterThan(encoding.peakHotRecompute)
     expect(design.cacheInvalidationSteps).toBeGreaterThan(0)

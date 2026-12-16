@@ -7,13 +7,24 @@ import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent'
-import type { CompactionEngine } from '@deepseek-ai/dsh-compaction'
-import type { Session, SessionEvent, SessionId, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import { appendPluginRecord, pluginRecordOf } from '@deepseek-ai/dsh-session-store'
-import type { CtxlodStateRecord, LodArtifactRecord } from '../types.js'
+import {
+  LOD1_BRICK_RECORD_TYPE as BRICK_RECORD_TYPE,
+  TURN_SEGMENT_RECORD_TYPE as SEGMENT_RECORD_TYPE,
+  TURN_SUMMARY_RECORD_TYPE as SUMMARY_RECORD_TYPE,
+  type CtxlodStateRecord,
+  type Lod1BrickRecord,
+  type LodArtifactRecord,
+  type TurnSegmentRecord,
+  type TurnSummaryRecord,
+} from '../types.js'
 
 export const STATE_RECORD_TYPE = 'plugin:ctxlod/state' as const
 export const ARTIFACT_RECORD_TYPE = 'plugin:ctxlod/artifact' as const
+const LOD1_BRICK_RECORD_TYPE = BRICK_RECORD_TYPE
+const TURN_SUMMARY_RECORD_TYPE = SUMMARY_RECORD_TYPE
+const TURN_SEGMENT_RECORD_TYPE = SEGMENT_RECORD_TYPE
 export const RECALL_TOOL_NAME = 'ctx_recall'
 
 export interface GuardLogger {
@@ -21,8 +32,18 @@ export interface GuardLogger {
   info?(message: string): void
 }
 
-export type AppendLodRecordType = typeof STATE_RECORD_TYPE | typeof ARTIFACT_RECORD_TYPE
-export type AppendLodRecordData = CtxlodStateRecord | LodArtifactRecord
+export type AppendLodRecordType =
+  | typeof STATE_RECORD_TYPE
+  | typeof ARTIFACT_RECORD_TYPE
+  | typeof LOD1_BRICK_RECORD_TYPE
+  | typeof TURN_SUMMARY_RECORD_TYPE
+  | typeof TURN_SEGMENT_RECORD_TYPE
+export type AppendLodRecordData =
+  | CtxlodStateRecord
+  | LodArtifactRecord
+  | Lod1BrickRecord
+  | TurnSummaryRecord
+  | TurnSegmentRecord
 export type AppendRecord = (
   session: Session,
   type: AppendLodRecordType,
@@ -31,10 +52,26 @@ export type AppendRecord = (
 
 /** Route to the host's generic append helper without widening its public data map. */
 const hostAppendRecord: AppendRecord = (session, type, data) => {
-  if (type === ARTIFACT_RECORD_TYPE) {
-    return appendPluginRecord(session, ARTIFACT_RECORD_TYPE, data as LodArtifactRecord)
+  switch (type) {
+    case ARTIFACT_RECORD_TYPE:
+      return appendPluginRecord(session, ARTIFACT_RECORD_TYPE, data as LodArtifactRecord)
+    case LOD1_BRICK_RECORD_TYPE:
+      return appendPluginRecord(
+        session,
+        LOD1_BRICK_RECORD_TYPE,
+        data as Lod1BrickRecord,
+      )
+    case TURN_SUMMARY_RECORD_TYPE:
+      return appendPluginRecord(
+        session,
+        TURN_SUMMARY_RECORD_TYPE,
+        data as TurnSummaryRecord,
+      )
+    case STATE_RECORD_TYPE:
+      return appendPluginRecord(session, STATE_RECORD_TYPE, data as CtxlodStateRecord)
+    case TURN_SEGMENT_RECORD_TYPE:
+      return appendPluginRecord(session, TURN_SEGMENT_RECORD_TYPE, data as TurnSegmentRecord)
   }
-  return appendPluginRecord(session, STATE_RECORD_TYPE, data as CtxlodStateRecord)
 }
 
 export type SessionClassification = 'managed' | 'legacy' | 'unknown'
@@ -107,8 +144,26 @@ export async function safeAppendLodRecord(
 ): Promise<number>
 export async function safeAppendLodRecord(
   session: Session,
+  type: typeof LOD1_BRICK_RECORD_TYPE,
+  data: Lod1BrickRecord,
+  appendRecord?: AppendRecord,
+): Promise<number>
+export async function safeAppendLodRecord(
+  session: Session,
+  type: typeof TURN_SUMMARY_RECORD_TYPE,
+  data: TurnSummaryRecord,
+  appendRecord?: AppendRecord,
+): Promise<number>
+export async function safeAppendLodRecord(
+  session: Session,
+  type: typeof TURN_SEGMENT_RECORD_TYPE,
+  data: TurnSegmentRecord,
+  appendRecord?: AppendRecord,
+): Promise<number>
+export async function safeAppendLodRecord(
+  session: Session,
   typeOrData: AppendLodRecordType | CtxlodStateRecord,
-  dataOrAppend?: CtxlodStateRecord | LodArtifactRecord | AppendRecord,
+  dataOrAppend?: AppendLodRecordData | AppendRecord,
   maybeAppend?: AppendRecord,
 ): Promise<number> {
   const explicitType = typeof typeOrData === 'string'

@@ -124,6 +124,40 @@ describe('Cordis host entry', () => {
     }
   })
 
+  it('accepts SPEC v3 explicit per-layer thresholds and rejects legacy small-window scaling keys', () => {
+    const accepted = createPluginContext()
+    expect(() => apply(accepted.ctx, {
+      lod0PrebakeTokens: 150_000,
+      lod0ReplaceTokens: 200_000,
+      lod1PrebakeTokens: 75_000,
+      lod1ReplaceTokens: 100_000,
+      lod2PlusPrebakeTokens: 35_000,
+      lod2PlusReplaceTokens: 50_000,
+      turnSummaryThresholdTokens: 50_000,
+      emergencyCeilingRatio: 0.85,
+      tailMaxTokens: 50_000,
+      tailTurns: 2,
+    })).not.toThrow()
+    accepted.ctx.dispose()
+    for (const config of [
+      { hwmRatio: 0.5 },
+      { absoluteHwmTokens: 250_000 },
+      { prebakeRatio: 0.6 },
+      { breathingTargetRatio: 0.9 },
+      { brickTargetTokens: 4_096 },
+      { lod0PrebakeTokens: 0 },
+      { lod1ReplaceTokens: -1 },
+      { lod2PlusPrebakeTokens: Number.NaN },
+      { emergencyCeilingRatio: 1.2 },
+      { tailMaxTokens: 0 },
+    ]) {
+      const rejected = createPluginContext()
+      expect(() => apply(rejected.ctx, config as never)).toThrow(RangeError)
+      expect(rejected.tools).toEqual([])
+      expect(rejected.sections).toEqual([])
+    }
+  })
+
   it('registers the read-only experiment tool only when enableExpTools is true', () => {
     const off = createPluginContext()
     apply(off.ctx, {})

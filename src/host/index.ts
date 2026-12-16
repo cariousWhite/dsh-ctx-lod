@@ -18,6 +18,8 @@ import { createRecallTool } from './recall.js'
 import { Orchestrator } from './orchestrator.js'
 import { Lod2Baker } from './baker.js'
 import { createExpTurnSummaryTool } from './exp-turn-summary.js'
+import { DEFAULT_SOLVER_RULES, type SolverRules } from '../core/solver.js'
+import { TurnSummarizer } from './turn-summarizer.js'
 
 export const name = 'ctxlod'
 export const inject = ['tools', 'systemPrompt', 'sessions', 'agents', 'llm'] as const
@@ -31,6 +33,26 @@ export interface Config {
   readonly summaryModel?: string
   /** Opt-in read-only experiment tool. Off by default; never changes fold policy. */
   readonly enableExpTools?: boolean
+  /** LOD0 original-text background pre-bake line (default 150_000). */
+  readonly lod0PrebakeTokens?: number
+  /** LOD0 original-text front replacement line (default 200_000). */
+  readonly lod0ReplaceTokens?: number
+  /** LOD1 background pre-bake line (default 75_000). */
+  readonly lod1PrebakeTokens?: number
+  /** LOD1 front replacement line (default 100_000). */
+  readonly lod1ReplaceTokens?: number
+  /** Per-layer pre-bake line for LOD2 and above (default 35_000). */
+  readonly lod2PlusPrebakeTokens?: number
+  /** Per-layer replacement line for LOD2 and above (default 50_000). */
+  readonly lod2PlusReplaceTokens?: number
+  /** nonBodyTokens threshold for hot-prefix per-turn self-summary (default 50_000). */
+  readonly turnSummaryThresholdTokens?: number
+  /** Window fraction accepted as the physical emergency ceiling (default 0.85). */
+  readonly emergencyCeilingRatio?: number
+  /** Maximum cumulative tokens of the protected tail (default 50_000). */
+  readonly tailMaxTokens?: number
+  /** Number of newest closed turns protected as the tail (default 2). */
+  readonly tailTurns?: number
 }
 
 interface NormalizedConfig {
@@ -38,14 +60,24 @@ interface NormalizedConfig {
   readonly summaryProvider?: string
   readonly summaryModel?: string
   readonly enableExpTools?: true
+  readonly rules: SolverRules
 }
+
+const CONFIG_KEYS: ReadonlySet<string> = new Set([
+  'mode', 'summaryProvider', 'summaryModel', 'enableExpTools',
+  'lod0PrebakeTokens', 'lod0ReplaceTokens',
+  'lod1PrebakeTokens', 'lod1ReplaceTokens',
+  'lod2PlusPrebakeTokens', 'lod2PlusReplaceTokens',
+  'turnSummaryThresholdTokens', 'emergencyCeilingRatio',
+  'tailMaxTokens', 'tailTurns',
+])
 
 function normalizedConfig(config: Config): NormalizedConfig {
   if (typeof config !== 'object' || config === null || Array.isArray(config)) {
     throw new RangeError('dsh-ctx-lod: config must be an object')
   }
   for (const key of Object.keys(config)) {
-    if (key !== 'mode' && key !== 'summaryProvider' && key !== 'summaryModel' && key !== 'enableExpTools') {
+    if (!CONFIG_KEYS.has(key)) {
       throw new RangeError('dsh-ctx-lod: unsupported config key "' + key + '"')
     }
   }
@@ -63,6 +95,48 @@ function normalizedConfig(config: Config): NormalizedConfig {
   if (config.enableExpTools !== undefined && typeof config.enableExpTools !== 'boolean') {
     throw new RangeError('dsh-ctx-lod: enableExpTools must be a boolean')
   }
+  const ratio = (name: string, value: unknown, fallback: number): number => {
+    if (value === undefined) return fallback
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > 1) {
+      throw new RangeError('dsh-ctx-lod: ' + name + ' must be a finite number in (0, 1]')
+    }
+    return value
+  }
+  const positive = (name: string, value: unknown, fallback: number): number => {
+    if (value === undefined) return fallback
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+      throw new RangeError('dsh-ctx-lod: ' + name + ' must be a positive finite number')
+    }
+    return value
+  }
+  if (config.tailTurns !== undefined
+    && (typeof config.tailTurns !== 'number' || !Number.isSafeInteger(config.tailTurns) || config.tailTurns < 0)) {
+    throw new RangeError('dsh-ctx-lod: tailTurns must be a non-negative integer')
+  }
+  if (config.turnSummaryThresholdTokens !== undefined
+    && (typeof config.turnSummaryThresholdTokens !== 'number' || !Number.isFinite(config.turnSummaryThresholdTokens)
+      || config.turnSummaryThresholdTokens < 0)) {
+    throw new RangeError('dsh-ctx-lod: turnSummaryThresholdTokens must be a finite non-negative number')
+  }
+  const rules: SolverRules = {
+    ...DEFAULT_SOLVER_RULES,
+    lod0PrebakeTokens: positive('lod0PrebakeTokens', config.lod0PrebakeTokens, DEFAULT_SOLVER_RULES.lod0PrebakeTokens),
+    lod0ReplaceTokens: positive('lod0ReplaceTokens', config.lod0ReplaceTokens, DEFAULT_SOLVER_RULES.lod0ReplaceTokens),
+    lod1PrebakeTokens: positive('lod1PrebakeTokens', config.lod1PrebakeTokens, DEFAULT_SOLVER_RULES.lod1PrebakeTokens),
+    lod1ReplaceTokens: positive('lod1ReplaceTokens', config.lod1ReplaceTokens, DEFAULT_SOLVER_RULES.lod1ReplaceTokens),
+    lod2PlusPrebakeTokens: positive(
+      'lod2PlusPrebakeTokens', config.lod2PlusPrebakeTokens, DEFAULT_SOLVER_RULES.lod2PlusPrebakeTokens,
+    ),
+    lod2PlusReplaceTokens: positive(
+      'lod2PlusReplaceTokens', config.lod2PlusReplaceTokens, DEFAULT_SOLVER_RULES.lod2PlusReplaceTokens,
+    ),
+    turnSummaryThresholdTokens: config.turnSummaryThresholdTokens ?? DEFAULT_SOLVER_RULES.turnSummaryThresholdTokens,
+    emergencyCeilingRatio: ratio(
+      'emergencyCeilingRatio', config.emergencyCeilingRatio, DEFAULT_SOLVER_RULES.emergencyCeilingRatio,
+    ),
+    tailTurns: config.tailTurns ?? DEFAULT_SOLVER_RULES.tailTurns,
+    tailMaxTokens: positive('tailMaxTokens', config.tailMaxTokens, DEFAULT_SOLVER_RULES.tailMaxTokens),
+  }
   return {
     mode,
     ...(hasProvider
@@ -72,6 +146,7 @@ function normalizedConfig(config: Config): NormalizedConfig {
         }
       : {}),
     ...(config.enableExpTools === true ? { enableExpTools: true as const } : {}),
+    rules,
   }
 }
 
@@ -85,6 +160,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   // config hash avoids changing managed-session markers merely by switching it on.
   const configHash = computeConfigHash({
     mode: resolvedConfig.mode,
+    rules: resolvedConfig.rules,
     ...(resolvedConfig.summaryProvider === undefined || resolvedConfig.summaryModel === undefined
       ? {}
       : {
@@ -105,11 +181,23 @@ export function apply(ctx: Context, config: Config = {}): void {
       ? { route: { provider: resolvedConfig.summaryProvider, model: resolvedConfig.summaryModel } }
       : {}),
   })
+  const turnSummarizer = new TurnSummarizer(ctx, {
+    guard,
+    configHash,
+    logger: ctx.logger,
+    getProjections: () => ctx.sessions.messageProjections,
+    thresholdTokens: resolvedConfig.rules.turnSummaryThresholdTokens,
+    lod0PrebakeTokens: resolvedConfig.rules.lod0PrebakeTokens,
+  })
   const orchestrator = new Orchestrator(ctx, {
     configHash,
     guard,
     logger: ctx.logger,
     artifactSource: baker,
+    brickSource: turnSummarizer,
+    tailTurns: resolvedConfig.rules.tailTurns,
+    tailMaxTokens: resolvedConfig.rules.tailMaxTokens,
+    solverRules: resolvedConfig.rules,
     onPrebakeRequest: (request, trigger) => {
       void baker.enqueue(request, trigger)
     },
@@ -133,9 +221,11 @@ export function apply(ctx: Context, config: Config = {}): void {
   disposers.push(registerRecallPrompt(ctx, session => guard.isManaged(session)))
   guard.attach(ctx)
   orchestrator.attach(ctx)
+  turnSummarizer.attach(ctx)
   baker.attach(ctx)
   disposers.push(() => baker.dispose())
   disposers.push(() => orchestrator.dispose())
+  disposers.push(() => turnSummarizer.dispose())
   disposers.push(() => guard.dispose())
 
   ctx.effect(() => () => {
@@ -174,6 +264,8 @@ export * from './commit.js'
 export * from './orchestrator.js'
 export * from './baker.js'
 export * from './exp-turn-summary.js'
+export * from './hot-prefix.js'
+export * from './turn-summarizer.js'
 export * from '../core/solver.js'
 export * from '../core/token-calibrator.js'
 export * from '../core/lod1.js'
@@ -182,4 +274,5 @@ export * from '../core/spans.js'
 export * from '../core/tokens.js'
 export * from '../core/tools-anchor.js'
 export * from '../core/transcript.js'
+export * from '../core/turn-summary.js'
 export * from '../types.js'

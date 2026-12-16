@@ -16,6 +16,7 @@ import {
   type Lod2Parent,
 } from '../src/core/lod2.js'
 import { estimateTokens } from '../src/core/tokens.js'
+import { sha256Text } from '../src/core/turn-summary.js'
 import { foldEvent, imageBlock, toolCallEvent, userEvent } from './fixtures.js'
 
 const FILLER = 'Historical implementation detail with identifier deepseek-v4.1-flash, threshold 0.85, and path src/host/baker.ts. '.repeat(90)
@@ -236,7 +237,53 @@ describe('deterministic coverage and rendering', () => {
       'ls in src/host [seq=42]',
       '</manifest>',
     ])
-    expect(buildLod2Coverage([fallback]).files).toEqual([{ seq: 42, path: 'src/host' }])
+    // The fallback parent only has a read manifest; read-only exploration paths
+    // are not promoted into higher-LOD produced-file coverage.
+    expect(buildLod2Coverage([fallback]).files).toEqual([])
+  })
+
+  it('keeps <coverage> lightweight: hundreds of read-only step ops never enter higher LOD; only core produced files remain', () => {
+    const events: any[] = []
+    events[1] = userEvent(1, 'produce a summary pointer test')
+    for (let seq = 2; seq <= 41; seq += 1) {
+      events[seq] = toolCallEvent(seq, 'read', { path: 'tmp/temp-' + String(seq) + '.ts' }, 'read-' + String(seq))
+      events[seq + 100] = toolCallEvent(seq, 'grep', { pattern: 'x', path: 'tmp/temp-' + String(seq) + '.ts' }, 'grep-' + String(seq))
+    }
+    events[42] = toolCallEvent(42, 'write', { path: 'src/final.ts', content: 'x' }, 'write-final')
+    events[43] = toolCallEvent(43, 'apply_patch', { input: '*** Update File: src/core/x.ts\n@@\n-a\n+b' }, 'patch-x')
+    events[50] = foldEvent(50, 'ctxlod-lod1', [[1, 43]], lod1Text(1, ['[User#1] raw']))
+    const parents = collectLod2Parents(events, {
+      targetLevel: 2,
+      sourceSpans: [[1, 43]],
+      parentFoldSeqs: [50],
+    })
+    const coverage = buildLod2Coverage(parents)
+    expect(coverage.files).toEqual([
+      { seq: 42, path: 'src/final.ts' },
+      { seq: 43, path: 'src/core/x.ts' },
+    ])
+    expect(JSON.stringify(coverage)).not.toContain('temp-2.ts')
+    expect(estimateTokens(JSON.stringify(coverage))).toBeLessThan(400)
+  })
+
+  it('attaches a late turn summary whose interval intersects (not equals or covers) the frozen parent range', () => {
+    const events: any[] = []
+    events[30] = foldEvent(30, 'ctxlod-lod1', [[10, 18]], lod1Text(10, ['[User#10] raw body']))
+    const markdown = '## 一、概览\nINTERSECT_LATE_SUMMARY'
+    events[31] = {
+      seq: 31, time: 0, type: 'plugin:ctxlod/turn-summary', ignorable: true,
+      data: {
+        schemaVersion: 1, turnStartSeq: 15, turnEndSeq: 25, summaryMarkdown: markdown,
+        contentHash: sha256Text(markdown), selfSummaryTokens: estimateTokens(markdown), nonBodyTokens: 500,
+      },
+    }
+    const parents = collectLod2Parents(events, {
+      targetLevel: 2,
+      sourceSpans: [[10, 18]],
+      parentFoldSeqs: [30],
+    })
+    expect(parents[0]?.text).toContain('INTERSECT_LATE_SUMMARY')
+    expect(parents[0]?.text).toContain('<turn-summary seq="15..25">')
   })
 
   it('merges exact spans, dedupes images/skills/files by earliest seq, and ignores model-authored fake pointers', () => {
@@ -279,10 +326,8 @@ describe('deterministic coverage and rendering', () => {
       { seq: 13, name: 'dsh-doc' },
       { seq: 30, name: 'other-skill' },
     ])
-    expect(coverage.files).toEqual([
-      { seq: 14, path: 'src/core/lod2.ts' },
-      { seq: 15, path: 'src/host/baker.ts' },
-    ])
+    // Fallback manifest read/grep entries are not core produced files.
+    expect(coverage.files).toEqual([])
 
     const rendered = renderLod2Artifact({
       level: 2,
@@ -404,7 +449,8 @@ describe('deterministic coverage and rendering', () => {
     expect(lod3.coverage.parentCards).toEqual([{ seq: 40, level: 2, sourceSpans: [[10, 18]] }])
     expect(lod3.coverage.images).toEqual([{ seq: 12, attachmentId: 'sha256:img', mime: 'image/png' }])
     expect(lod3.coverage.skills).toEqual([{ seq: 13, name: 'dsh-doc' }])
-    expect(lod3.coverage.files).toEqual([{ seq: 14, path: 'src/core/lod2.ts' }])
+    // The read manifest never leaks into recursive coverage.
+    expect(lod3.coverage.files).toEqual([])
     expect(lod3.record.rawTokens).toBe(lod2.artifact.rawTokens)
   })
 

@@ -15,6 +15,7 @@ import {
   type LodFoldSource,
 } from '../types.js'
 import { renderLod1Card } from '../core/lod1.js'
+import { estimateTokens } from '../core/tokens.js'
 import { normalizeSourceSpans, ownFoldSourceOf, planFoldSpan, type FoldSpanPlan, type Span } from '../core/spans.js'
 
 export class FoldConflictError extends Error {
@@ -46,6 +47,12 @@ export interface CommitLod1FoldOptions {
   readonly startIndex: number
   readonly endIndex: number
   readonly configHash: string
+  /** Prebuilt per-turn brick bytes; committed verbatim even when a summary was attached. */
+  readonly prebuilt?: {
+    readonly text: string
+    readonly rawTokens: number
+    readonly hasTurnSummary?: boolean
+  }
 }
 
 export interface CommitLod1FoldResult {
@@ -55,6 +62,7 @@ export interface CommitLod1FoldResult {
   readonly text: string
   readonly message: UserMessage
   readonly baselineNodeCount: number
+  readonly hasTurnSummary: boolean
 }
 
 export interface CommitHigherLodFoldOptions {
@@ -175,15 +183,49 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
       }
     }
 
-    const card = renderLod1Card({ events, plan, configHash })
-    const appended = appendFrozenReplacement(session, baseline, card.text, card.source)
+    let text: string
+    let rawTokens: number
+    let hasTurnSummary: boolean
+    if (options.prebuilt === undefined) {
+      const card = renderLod1Card({ events, plan, configHash })
+      text = card.text
+      rawTokens = card.source.rawTokens
+      hasTurnSummary = card.source.hasTurnSummary === true
+    } else {
+      if (typeof options.prebuilt.text !== 'string' || options.prebuilt.text.trim().length === 0) {
+        throw new FoldConflictError('prebuilt LOD1 card text must be a non-empty string')
+      }
+      if (!finiteNonNegative(options.prebuilt.rawTokens)) {
+        throw new FoldConflictError('prebuilt LOD1 rawTokens must be non-negative')
+      }
+      text = options.prebuilt.text
+      rawTokens = options.prebuilt.rawTokens
+      hasTurnSummary = options.prebuilt.hasTurnSummary === true
+    }
+    const source: LodFoldSource = {
+      kind: 'ctxlod-lod1',
+      form: 'notice',
+      summary: 'ctxlod-lod1 frozen history seq ' + String(plan.coveredMinSeq) + '..' + String(plan.coveredMaxSeq)
+        + ' (' + String(plan.nodeCount) + ' nodes)',
+      schemaVersion: 1,
+      configHash,
+      coveredMinSeq: plan.coveredMinSeq,
+      coveredMaxSeq: plan.coveredMaxSeq,
+      sourceSpans: plan.sourceSpans.map(([start, end]) => [start, end] as [number, number]),
+      rawTokens,
+      cardTokens: estimateTokens(text),
+      nodeCount: plan.nodeCount,
+      ...(hasTurnSummary ? { hasTurnSummary: true } : {}),
+    }
+    const appended = appendFrozenReplacement(session, baseline, text, source)
     return {
       seq: appended.seq,
       plan,
-      source: card.source,
-      text: card.text,
+      source,
+      text,
       message: appended.message,
       baselineNodeCount: baseline.baselineNodeCount,
+      hasTurnSummary,
     }
   })
 }
