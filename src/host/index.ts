@@ -165,6 +165,7 @@ export function apply(ctx: Context, config: Config = {}): void {
   const baker = new Lod2Baker(ctx, {
     guard,
     logger: ctx.logger,
+    getProjections: () => ctx.sessions.messageProjections,
     resolveSession: sessionId => ctx.sessions.get(sessionId as Parameters<typeof ctx.sessions.get>[0]),
     ...(resolvedConfig.summaryProvider !== undefined && resolvedConfig.summaryModel !== undefined
       ? { route: { provider: resolvedConfig.summaryProvider, model: resolvedConfig.summaryModel } }

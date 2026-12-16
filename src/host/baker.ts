@@ -20,7 +20,7 @@ import type {
   LlmRuntime,
   ReasoningEffortId,
 } from '@deepseek-ai/dsh-llm'
-import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionMessageProjection } from '@deepseek-ai/dsh-session'
 import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import type { PrebakeRequest } from '../core/solver.js'
 import {
@@ -35,6 +35,7 @@ import {
   lodArtifactFromRecord,
 } from '../core/lod2.js'
 import type { LodArtifact } from '../types.js'
+import { replayBoundary, runHotPrefixSummary } from './hot-prefix.js'
 import { withActiveFoldLock } from './commit.js'
 import {
   ARTIFACT_RECORD_TYPE,
@@ -53,6 +54,8 @@ export interface BakerRoute {
 export interface BakerTrigger {
   readonly session: Session
   readonly modelSelection?: Readonly<ModelSelection>
+  /** Last surface node seq confirmed cached by the main-model request (null before the first request). */
+  readonly lastCachedNodeSeq?: number | null
 }
 
 export interface Lod2BakerOptions {
@@ -71,6 +74,8 @@ export interface Lod2BakerOptions {
   readonly wait?: (delayMs: number, signal: AbortSignal) => Promise<void>
   /** Injectable sidecar appender for focused failure-degradation tests. */
   readonly appendRecord?: AppendRecord
+  /** Session message projections used to replay the exact hot prefix. */
+  readonly getProjections?: () => readonly SessionMessageProjection[]
 }
 
 interface SessionWarehouse {
@@ -316,6 +321,9 @@ export class Lod2Baker {
   private readonly maxOutputTokens: number | undefined
   private readonly wait: (delayMs: number, signal: AbortSignal) => Promise<void>
   private readonly appendRecord: AppendRecord | undefined
+  private readonly getProjections: (() => readonly SessionMessageProjection[]) | undefined
+  private readonly cachedBoundaries = new Map<string, number | null>()
+  private readonly cacheWaiters = new Map<string, Set<() => void>>()
   private readonly lanes = new Map<string, SessionLane>()
   private readonly stores = new Map<string, SessionWarehouse>()
   private readonly inFlight = new Map<string, BakerJob>()
@@ -337,6 +345,7 @@ export class Lod2Baker {
     this.maxOutputTokens = options.maxOutputTokens
     this.wait = options.wait ?? waitForRetry
     this.appendRecord = options.appendRecord
+    this.getProjections = options.getProjections
     if (!Number.isSafeInteger(this.maxRetries) || this.maxRetries < 0) {
       throw new RangeError('dsh-ctx-lod: maxRetries must be a non-negative integer')
     }
@@ -365,6 +374,49 @@ export class Lod2Baker {
     return store === undefined ? [] : [...store.artifacts]
   }
 
+  /** Called by Orchestrator whenever the main-model cached prefix boundary changes. */
+  noteCachedBoundary(sessionId: string, lastCachedNodeSeq: number | null): void {
+    if (this.disposed) return
+    this.cachedBoundaries.set(sessionId, lastCachedNodeSeq)
+    const waiters = this.cacheWaiters.get(sessionId)
+    if (waiters !== undefined) {
+      for (const wake of [...waiters]) wake()
+    }
+  }
+
+  private projections(): readonly SessionMessageProjection[] {
+    try { return this.getProjections?.() ?? [] } catch { return [] }
+  }
+
+  private async waitForCachedParent(sessionId: string, requiredSeq: number, signal: AbortSignal): Promise<void> {
+    while (true) {
+      signal.throwIfAborted()
+      const boundary = this.cachedBoundaries.get(sessionId)
+      if (typeof boundary === 'number' && boundary >= requiredSeq) return
+      await new Promise<void>((resolve, reject) => {
+        if (signal.aborted) {
+          reject(abortReason(signal))
+          return
+        }
+        let waiters = this.cacheWaiters.get(sessionId)
+        if (waiters === undefined) {
+          waiters = new Set()
+          this.cacheWaiters.set(sessionId, waiters)
+        }
+        const cleanup = (): void => {
+          signal.removeEventListener('abort', onAbort)
+          const current = this.cacheWaiters.get(sessionId)
+          current?.delete(wake)
+          if (current !== undefined && current.size === 0) this.cacheWaiters.delete(sessionId)
+        }
+        const wake = (): void => { cleanup(); resolve() }
+        const onAbort = (): void => { cleanup(); reject(abortReason(signal)) }
+        waiters.add(wake)
+        signal.addEventListener('abort', onAbort, { once: true })
+      })
+    }
+  }
+
   /**
    * Enqueue one pre-bake request. The returned promise never rejects: permanent
    * failures cool the key and resolve undefined so callers cannot leak an
@@ -381,6 +433,9 @@ export class Lod2Baker {
       return Promise.resolve(undefined)
     }
     if (this.guard !== undefined && !this.guard.isManaged(session)) return Promise.resolve(undefined)
+    if (trigger?.lastCachedNodeSeq !== undefined) {
+      this.noteCachedBoundary(sessionId, trigger.lastCachedNodeSeq ?? null)
+    }
 
     const key = bakerJobKey(sessionId, request.targetLevel, request.parentFoldSeqs)
     const existingJob = this.inFlight.get(key)
@@ -434,6 +489,9 @@ export class Lod2Baker {
       }
     }
     this.stores.delete(sessionId)
+    this.cachedBoundaries.delete(sessionId)
+    for (const wake of [...(this.cacheWaiters.get(sessionId) ?? [])]) wake()
+    this.cacheWaiters.delete(sessionId)
   }
 
   /** Plugin unload: abort every lane and prevent any further model call. */
@@ -448,6 +506,8 @@ export class Lod2Baker {
     this.lanes.clear()
     this.inFlight.clear()
     this.stores.clear()
+    this.cachedBoundaries.clear()
+    this.cacheWaiters.clear()
   }
 
   private storeOf(sessionId: string): SessionWarehouse {
@@ -520,74 +580,139 @@ export class Lod2Baker {
 
   private async bakeOnce(job: BakerJob, signal: AbortSignal): Promise<LodArtifact> {
     signal.throwIfAborted()
+    const sessionId = String(job.session.id)
     if (!surfaceContainsParents(job.session, job.request)) {
       throw new Lod2InputError('pre-bake parents are no longer present on the current surface (stale request)')
     }
-    const events = await job.session.readEvents()
+    let events = await job.session.readEvents()
     signal.throwIfAborted()
     if (!surfaceContainsParents(job.session, job.request)) {
       throw new Lod2InputError('pre-bake parents were consumed while reading the event snapshot')
     }
-    const parents = collectLod2Parents(events, job.request)
-    const prompt = buildLod2Prompt({ targetLevel: job.request.targetLevel, parents })
-    const route = this.resolveRoute(job)
-    if (route === undefined) {
-      const error = new Lod2Error('no explicit summary route and no current session route are available', 'LOD2_NO_ROUTE', false)
-      throw error
-    }
+    let parents = collectLod2Parents(events, job.request)
+    let prompt = buildLod2Prompt({ targetLevel: job.request.targetLevel, parents })
 
-    const call = await this.llm.prepareCall({
-      provider: route.provider,
-      model: route.model,
-      ...(this.maxOutputTokens === undefined ? {} : { maxTokens: this.maxOutputTokens }),
-    }, signal, (controls, model) => {
-      const effort = selectLowestReasoningEffort(model)
-      return effort === undefined ? controls : { ...controls, reasoningEffort: effort }
-    })
-    signal.throwIfAborted()
-
-    // Deliberately no sessionId and no tools: this is a silent auxiliary call
-    // that cannot write the main conversation or inherit its tool surface.
-    const options: GenerateOptions = {
-      ...call.config,
-      messages: [{ role: 'user', content: [{ type: 'text', text: prompt.user }] }],
-      system: prompt.system,
-      purpose: 'ctxlod-lod2',
-      signal,
-    }
-    const assembler = new BlockAssembler()
-    for await (const chunk of call.stream(options)) {
-      signal.throwIfAborted()
-      assembler.push(chunk)
-    }
-    signal.throwIfAborted()
-
-    const finish = assembler.finish
-    if (finish.kind === 'aborted') {
-      const error = new Error(finish.failure.message) as ErrorWithFacts
-      error.name = 'AbortError'
-      error.code = finish.failure.code
-      throw error
-    }
-    if (finish.kind === 'error') throw failureToError(finish.failure)
-    if (finish.kind === 'max-tokens') {
-      throw new Lod2OutputError('LOD2_OUTPUT_TRUNCATED', 'background bake reached maxOutputTokens before completing JSON')
-    }
-    if (finish.kind === 'tool-calls') {
-      throw new Lod2OutputError('LOD2_OUTPUT_INVALID_SCHEMA', 'background bake returned a tool call instead of summary JSON')
-    }
-
-    const blocks = assembler.blocks()
-    const textParts: string[] = []
-    for (const block of blocks) {
-      if (block.type === 'text') {
-        textParts.push(block.text)
-        continue
+    // Default route (no explicit summaryProvider/summaryModel): reuse the exact
+    // main-model hot prefix truncated at the last target card so the call shares
+    // the original system/tools/ToolHistory KV cache. Explicit independent
+    // routes always use the cold start path below.
+    let useHotPrefix = this.route === undefined
+    let hotBoundarySeq: number | undefined
+    if (useHotPrefix) {
+      const lastParentSeq = job.request.parentFoldSeqs[job.request.parentFoldSeqs.length - 1] as number
+      let headerAvailable = false
+      try {
+        headerAvailable = replayBoundary(events, lastParentSeq, this.projections()).header !== undefined
+      } catch {
+        headerAvailable = false
       }
-      if (block.type === 'reasoning') continue
-      throw new Lod2OutputError('LOD2_OUTPUT_INVALID_SCHEMA', 'background bake returned non-text block "' + block.type + '"')
+      if (!headerAvailable) {
+        // Test fixtures / malformed logs without a replayable request/header:
+        // automatically fall back to an independent cold call.
+        useHotPrefix = false
+      } else {
+        await this.waitForCachedParent(sessionId, lastParentSeq, signal)
+        signal.throwIfAborted()
+        if (this.disposed || !surfaceContainsParents(job.session, job.request)) {
+          throw new Lod2InputError('pre-bake parents became stale while waiting for the main-model cache boundary')
+        }
+        events = await job.session.readEvents()
+        signal.throwIfAborted()
+        if (!surfaceContainsParents(job.session, job.request)) {
+          throw new Lod2InputError('pre-bake parents were consumed while waiting for the cache boundary')
+        }
+        parents = collectLod2Parents(events, job.request)
+        prompt = buildLod2Prompt({ targetLevel: job.request.targetLevel, parents })
+        hotBoundarySeq = lastParentSeq
+      }
     }
-    const parsed = parseLod2Output(textParts.join(''))
+
+    let parsed: ReturnType<typeof parseLod2Output> | undefined
+    if (useHotPrefix && hotBoundarySeq !== undefined) {
+      const result = await runHotPrefixSummary({
+        llm: this.llm,
+        events,
+        endSeq: hotBoundarySeq,
+        projections: this.projections(),
+        prompt: prompt.prompt,
+        purpose: 'ctxlod-lod2',
+        signal,
+      })
+      signal.throwIfAborted()
+      if (result.finishKind === 'no-header' || result.finishKind === 'boundary') {
+        useHotPrefix = false
+      } else {
+        if (!result.complete) {
+          const code = result.finishKind === 'max-tokens'
+            ? 'LOD2_OUTPUT_TRUNCATED'
+            : result.toolCallsAttempted.length > 0
+              ? 'LOD2_OUTPUT_TOOL_CALL'
+              : 'LOD2_OUTPUT_FAILED'
+          throw new Lod2OutputError(code, result.error ?? 'LOD2 hot-prefix summary did not complete')
+        }
+        parsed = parseLod2Output(result.summaryMarkdown ?? '')
+      }
+    }
+
+    if (parsed === undefined) {
+      const route = this.resolveRoute(job)
+      if (route === undefined) {
+        const error = new Lod2Error('no explicit summary route and no current session route are available', 'LOD2_NO_ROUTE', false)
+        throw error
+      }
+      const call = await this.llm.prepareCall({
+        provider: route.provider,
+        model: route.model,
+        ...(this.maxOutputTokens === undefined ? {} : { maxTokens: this.maxOutputTokens }),
+      }, signal, (controls, model) => {
+        const effort = selectLowestReasoningEffort(model)
+        return effort === undefined ? controls : { ...controls, reasoningEffort: effort }
+      })
+      signal.throwIfAborted()
+
+      // Deliberately no sessionId and no tools: this independent cold call
+      // cannot write the main conversation or inherit its tool surface.
+      const options: GenerateOptions = {
+        ...call.config,
+        messages: [{ role: 'user', content: [{ type: 'text', text: prompt.coldPrompt }] }],
+        purpose: 'ctxlod-lod2',
+        signal,
+      }
+      const assembler = new BlockAssembler()
+      for await (const chunk of call.stream(options)) {
+        signal.throwIfAborted()
+        assembler.push(chunk)
+      }
+      signal.throwIfAborted()
+
+      const finish = assembler.finish
+      if (finish.kind === 'aborted') {
+        const error = new Error(finish.failure.message) as ErrorWithFacts
+        error.name = 'AbortError'
+        error.code = finish.failure.code
+        throw error
+      }
+      if (finish.kind === 'error') throw failureToError(finish.failure)
+      if (finish.kind === 'max-tokens') {
+        throw new Lod2OutputError('LOD2_OUTPUT_TRUNCATED', 'background bake reached maxOutputTokens before completing the Markdown summary')
+      }
+
+      const blocks = assembler.blocks()
+      if (finish.kind === 'tool-calls' || blocks.some(block => block.type === 'tool-call')) {
+        throw new Lod2OutputError('LOD2_OUTPUT_TOOL_CALL', 'background bake attempted a tool call instead of returning a Markdown summary')
+      }
+      const textParts: string[] = []
+      for (const block of blocks) {
+        if (block.type === 'text') {
+          textParts.push(block.text)
+          continue
+        }
+        if (block.type === 'reasoning') continue
+        throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'background bake returned non-text block "' + block.type + '"')
+      }
+      parsed = parseLod2Output(textParts.join(''))
+    }
+
     const rendered = renderLod2Artifact({
       level: job.request.targetLevel,
       parents,

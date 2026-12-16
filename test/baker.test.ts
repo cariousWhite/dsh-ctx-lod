@@ -20,7 +20,7 @@ import {
   createEventBus,
   createFakeLlm,
   deferred,
-  jsonAnswer,
+  markdownAnswer,
   makePrebakeRequest,
   managedLod1Session,
   quietLogger,
@@ -40,7 +40,7 @@ describe('Lod2Baker official silent call path', () => {
     const fixture = await managedLod1Session('baker-explicit', 2)
     const fake = createFakeLlm({
       efforts: ['high', 'xhigh', 'max'],
-      plan: successPlan(jsonAnswer('Stage complete; verification remains.', [
+      plan: successPlan(markdownAnswer('Stage complete; verification remains.', [
         { rule: 'Keep deepseek-v4.1-flash and threshold 0.85 exactly.' },
       ])),
     })
@@ -70,8 +70,15 @@ describe('Lod2Baker official silent call path', () => {
       })
       const options = fake.calls[0]?.options
       expect(options?.purpose).toBe('ctxlod-lod2')
-      expect(options?.system).toContain('[User#seq]')
+      expect(options?.system).toBeUndefined()
+      const coldPrompt = options?.messages[0]?.content?.[0] as { text?: string } | undefined
       expect(options?.messages[0]?.role).toBe('user')
+      expect(coldPrompt?.text).toContain('以下是待压缩的 2 张已冻结 LOD1 卡片')
+      expect(coldPrompt?.text).toContain('## 刚性约定与约束')
+      expect(coldPrompt?.text).toContain('<lod1')
+      expect(coldPrompt?.text).toContain('Requirement 1')
+      expect(coldPrompt?.text).toContain('## 阶段总览与用户诉求')
+      expect(coldPrompt?.text).toContain('压缩合并为一份详尽、脉络清晰的 LOD2 阶段摘要')
       expect(options?.signal).toBeInstanceOf(AbortSignal)
       expect(Object.prototype.hasOwnProperty.call(options, 'sessionId')).toBe(false)
       expect(Object.prototype.hasOwnProperty.call(options, 'tools')).toBe(false)
@@ -107,7 +114,7 @@ describe('Lod2Baker official silent call path', () => {
     const selectionFixture = await managedLod1Session('baker-route-selection', 2)
     const selectionLlm = createFakeLlm({
       efforts: ['minimal', 'low', 'high'],
-      plan: successPlan(jsonAnswer('Selection route result.')),
+      plan: successPlan(markdownAnswer('Selection route result.')),
     })
     const selectionBaker = new Lod2Baker({ llm: selectionLlm }, {
       logger: quietLogger(),
@@ -142,7 +149,7 @@ describe('Lod2Baker official silent call path', () => {
         return typeof value === 'function' ? value.bind(target) : value
       },
     })
-    const headerLlm = createFakeLlm({ plan: successPlan(jsonAnswer('Header route result.')) })
+    const headerLlm = createFakeLlm({ plan: successPlan(markdownAnswer('Header route result.')) })
     const headerLogger = quietLogger()
     const headerBaker = new Lod2Baker({ llm: headerLlm }, {
       logger: headerLogger,
@@ -187,10 +194,10 @@ describe('Lod2Baker official silent call path', () => {
         if (index === 0) {
           started.resolve()
           await gate.promise
-          yield* successChunks(jsonAnswer('First queued brick.'))
+          yield* successChunks(markdownAnswer('First queued brick.'))
           return
         }
-        yield* successChunks(jsonAnswer('Second queued brick.'))
+        yield* successChunks(markdownAnswer('Second queued brick.'))
       },
     })
     const baker = new Lod2Baker({ llm: fake }, {
@@ -264,7 +271,7 @@ describe('Lod2Baker official silent call path', () => {
     })
     const fake = createFakeLlm({
       efforts: ['high', 'xhigh'],
-      plan: successPlan(jsonAnswer('Recursive stage is now compact.')),
+      plan: successPlan(markdownAnswer('Recursive stage is now compact.')),
     })
     const baker = new Lod2Baker({ llm: fake }, {
       logger: quietLogger(),
@@ -282,13 +289,12 @@ describe('Lod2Baker official silent call path', () => {
       expect(fake.calls).toHaveLength(1)
       expect(fake.calls[0]?.config.reasoningEffort).toBe('high')
       const options = fake.calls[0]?.options
-      expect(options?.system).toContain('Retain ALL historical <directives>')
+      expect(options?.system).toBeUndefined()
       const input = options?.messages[0]?.content?.[0] as { text?: string } | undefined
-      expect(input?.text).toContain('"directives"')
-      expect(input?.text).toContain('"summary"')
-      expect(input?.text).not.toContain('"frozenCard"')
-      expect(input?.text).not.toContain('"coverage"')
+      expect(input?.text).toContain('必须保留父卡片 <directives> 中的全部历史约定')
       expect(input?.text).toContain('Keep deepseek-v4.1-flash and threshold 0.85 exactly.')
+      expect(input?.text).toContain('Stage detail with verified conclusion.')
+      expect(input?.text).not.toContain('"frozenCard"')
       expect(artifact?.text).toContain('<lod3 ')
       expect(artifact?.text).toContain('<coverage>')
       expect(artifact?.sourceSpans).toEqual(lod2.artifact.sourceSpans)
@@ -309,7 +315,7 @@ describe('single-flight and per-session queueing', () => {
       plan: async function* (): AsyncIterable<StreamChunk> {
         started.resolve()
         await gate.promise
-        yield* successChunks(jsonAnswer('Shared stage result.'))
+        yield* successChunks(markdownAnswer('Shared stage result.'))
       },
     })
     const baker = new Lod2Baker({ llm: fake }, {
@@ -353,7 +359,7 @@ describe('single-flight and per-session queueing', () => {
       plan: async function* (index: number): AsyncIterable<StreamChunk> {
         starts[index]?.resolve()
         await gates[index]?.promise
-        yield* successChunks(jsonAnswer('Serial stage ' + String(index + 1) + '.'))
+        yield* successChunks(markdownAnswer('Serial stage ' + String(index + 1) + '.'))
       },
     })
     const baker = new Lod2Baker({ llm: fake }, {
@@ -464,7 +470,7 @@ describe('cancellation', () => {
         started.resolve()
         yield { type: 'block-start', index: 0, blockType: 'text' } as StreamChunk
         await release.promise
-        yield* successChunks(jsonAnswer('Late completion must be ignored.'))
+        yield* successChunks(markdownAnswer('Late completion must be ignored.'))
       },
     })
     const baker = new Lod2Baker({ llm: fake }, {
@@ -492,7 +498,7 @@ describe('cancellation', () => {
 })
 
 describe('bounded retries, backoff, and graceful degradation', () => {
-  it('retries 429 and invalid JSON, honors provider retry-after, and records only the final artifact', async () => {
+  it('retries 429 and invalid Markdown, honors provider retry-after, and records only the final artifact', async () => {
     const fixture = await managedLod1Session('baker-retry-success', 2)
     const fake = createFakeLlm({
       efforts: ['low'],
@@ -513,10 +519,10 @@ describe('bounded retries, backoff, and graceful degradation', () => {
           return
         }
         if (index === 1) {
-          yield* successChunks('not json')
+          yield* successChunks('not markdown')
           return
         }
-        yield* successChunks(jsonAnswer('Recovered after transient failures.', [
+        yield* successChunks(markdownAnswer('Recovered after transient failures.', [
           { rule: 'Keep deepseek-v4.1-flash unchanged.' },
         ]))
       },
@@ -547,7 +553,7 @@ describe('bounded retries, backoff, and graceful degradation', () => {
     const fake = createFakeLlm({
       plan: async function* (index: number): AsyncIterable<StreamChunk> {
         if (index === 0) throw new TypeError('fetch failed: ECONNRESET')
-        yield* successChunks('not json')
+        yield* successChunks('not markdown')
       },
     })
     const waits: number[] = []
@@ -577,7 +583,7 @@ describe('bounded retries, backoff, and graceful degradation', () => {
   it('retries and then cools a key when the strict compression gate rejects valid output', async () => {
     const fixture = await managedLod1Session('baker-gate-reject', 1, true)
     const fake = createFakeLlm({
-      plan: successPlan(jsonAnswer('x'.repeat(3_000))),
+      plan: successPlan(markdownAnswer('x'.repeat(3_000))),
     })
     const waits: number[] = []
     const logger = quietLogger()
@@ -603,7 +609,7 @@ describe('bounded retries, backoff, and graceful degradation', () => {
 
   it('keeps a validated artifact in memory when sidecar persistence fails and reuses it without another call', async () => {
     const fixture = await managedLod1Session('baker-sidecar-fail', 2)
-    const fake = createFakeLlm({ plan: successPlan(jsonAnswer('In-memory fallback is valid.')) })
+    const fake = createFakeLlm({ plan: successPlan(markdownAnswer('In-memory fallback is valid.')) })
     const logger = quietLogger()
     let appendCalls = 0
     const failingAppend: any = () => {

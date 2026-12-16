@@ -22,7 +22,7 @@ import {
   artifactEvents,
   createFakeLlm,
   emitPreStep,
-  jsonAnswer,
+  markdownAnswer,
   makePrebakeRequest,
   managedLod1Session,
   orchestrationContext,
@@ -41,7 +41,7 @@ const RULES: Partial<SolverRules> = {
   lod2PlusReplaceTokens: 1,
 }
 
-const STAGE_JSON = jsonAnswer('Stage complete; verification and the next checkpoint remain unresolved.', [
+const STAGE_MARKDOWN = markdownAnswer('Stage complete; verification and the next checkpoint remain unresolved.', [
   { rule: 'Keep deepseek-v4.1-flash, threshold 0.85, and D:\\Development\\AI\\dsh-ctx-lod exactly.' },
 ])
 
@@ -50,7 +50,7 @@ describe('Phase 3B end-to-end closed loop', () => {
     const fixture = await managedLod1Session('integration-restart', 2)
     const fake = createFakeLlm({
       efforts: ['high', 'xhigh', 'max'],
-      plan: successPlan(STAGE_JSON),
+      plan: successPlan(STAGE_MARKDOWN),
     })
     const { ctx, bus, warnings } = orchestrationContext(fake)
     const requests: PrebakeRequest[] = []
@@ -164,7 +164,7 @@ describe('Phase 3B end-to-end closed loop', () => {
 
   it('restores inherited artifacts for a seeded fork and consumes them with zero wait and zero model calls', async () => {
     const fixture = await managedLod1Session('integration-fork', 2)
-    const fake = createFakeLlm({ efforts: ['low'], plan: successPlan(STAGE_JSON) })
+    const fake = createFakeLlm({ efforts: ['low'], plan: successPlan(STAGE_MARKDOWN) })
     const { ctx, bus } = orchestrationContext(fake)
     const baker = new Lod2Baker(ctx, {
       guard: fixture.guard,
@@ -255,7 +255,7 @@ describe('Phase 3B end-to-end closed loop', () => {
 
     const fake = createFakeLlm({
       efforts: ['high', 'xhigh'],
-      plan: successPlan(jsonAnswer('Recursive stage is now compact.')),
+      plan: successPlan(markdownAnswer('Recursive stage is now compact.')),
     })
     const { ctx, bus } = orchestrationContext(fake)
     const requests: PrebakeRequest[] = []
@@ -314,7 +314,7 @@ describe('Phase 3B end-to-end closed loop', () => {
     const guard = new SessionGuard({ configHash: 'cfg', logger: quietLogger() })
     expect(await guard.classify(session)).toBe('legacy')
 
-    const fake = createFakeLlm({ efforts: ['low'], plan: successPlan(STAGE_JSON) })
+    const fake = createFakeLlm({ efforts: ['low'], plan: successPlan(STAGE_MARKDOWN) })
     const { ctx, bus } = orchestrationContext(fake)
     const requests: PrebakeRequest[] = []
     const baker = new Lod2Baker(ctx, {

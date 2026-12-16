@@ -120,9 +120,26 @@ export function createFakeLlm(input: FakeLlmInput): {
   return { prepareCall, calls }
 }
 
-export function jsonAnswer(summary: string, directives: Array<{ seq?: number; rule: string }> = []): string {
-  return JSON.stringify({ directives, summary })
+export function markdownAnswer(summary: string, directives: Array<{ seq?: number; rule: string }> = []): string {
+  const directiveLines = directives.length === 0
+    ? ['无']
+    : directives.map(directive =>
+      '- ' + (directive.seq === undefined ? '' : '[seq=' + String(directive.seq) + '] ') + directive.rule)
+  return [
+    '## 刚性约定与约束',
+    ...directiveLines,
+    '## 阶段总览与用户诉求',
+    summary,
+    '## 分阶段推进脉络',
+    '- 阶段目标与做法：' + summary,
+    '- 最终解决与验证结果：已完成验证。',
+    '## 未决事项与遗留问题',
+    '无',
+  ].join('\n')
 }
+
+/** @deprecated use markdownAnswer; kept as an alias for older fixture imports. */
+export const jsonAnswer = markdownAnswer
 
 export interface Lod1SessionFixture {
   readonly session: Session

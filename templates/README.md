@@ -14,12 +14,14 @@ Do not rename files or structural tags unless the accompanying code is updated.
 - `self-summary-slots/`: short mechanical slot fragments selected by the two booleans
   (`scope-none-ended.md`, `scope-none-open.md`, `scope-prev-open.md`, `scope-prev-ended.md`,
   `no-repeat-*.md`, `overview-none.md`, `steps-none.txt`, `steps-prev.txt`,
-  `closing-heading-*.txt`, `closing-open.md`, `closing-ended.md`).
+  `closing-heading-*.txt`, `closing-open.md`, `closing-ended-single.md`, `closing-ended-tail.md`).
   The long shared discipline/structure body exists only once in `self-summary.md`.
-- `lod2-system.md`: LOD2+ compression system prompt. Placeholders: `{{targetLevel}}`, `{{scopeRule}}`.
-- `lod2-scope-lod2.md`: scope text inserted for LOD1 -> LOD2.
-- `lod2-scope-recursive.md`: scope text inserted for LOD2 -> LOD3+. Placeholder: `{{parentLevel}}`.
-- `lod2-user.md`: LOD2+ user wrapper. Placeholders: `{{targetLevel}}`, `{{itemsJson}}`.
+- `lod2-summary.md`: ONE Markdown four-section LOD2+ storyline prompt (replaces the old JSON prompts).
+  Placeholders: `{{firstTargetCardTag}}`, `{{lastTargetCardTag}}`, `{{targetCount}}`, `{{parentLevel}}`, `{{targetLevel}}`, `{{recursiveDirectiveRule}}`, `{{sourceSynthesisHint}}`.
+- `lod2-slots/`: two-level dynamic slot fragments + minimal cold-start data wrapper:
+  - `recursive-directive-lod2.txt`, `recursive-directive-recursive.txt`
+  - `source-synthesis-lod2.txt`, `source-synthesis-recursive.txt`
+  - `cold-data.md`: minimal wrapper around target cards for the independent-route / no-header cold path. Placeholders: `{{targetCount}}`, `{{parentLevel}}`, `{{cards}}`.
 - `exp-turn-summary.md`: read-only experiment tool prompt (legacy experiment text).
 
 ## formats/

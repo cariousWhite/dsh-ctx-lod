@@ -113,6 +113,8 @@
   - 体积严格保持 **$O(\text{父卡片数})$ 常数级（~200~400 token）**，绝不把底下 300 个 step 的 `[ops]` 或几十个临时读文件抄进 LOD2+；
   - 仅保留三项极简指针：① 首行 `parent_cards (LOD{k}): seq=A[s1..e1], seq=B[s2..e2]`；② 按 `attachmentId` 去重保留最早 `seq` 的唯一图片列表；③ 精简后的最终核心产出文件 / skill 索引（JSON 同时保留结构化 `parentCards`）。
 
+* **LOD2+ 摘要提示词与烘焙**：统一为中文 Markdown 四节（刚性约定与约束 / 阶段总览与用户诉求 / 分阶段推进脉络 / 未决事项与遗留问题），不再要求 JSON；默认同模型路由复用主会话精确热前缀并截断至最后一张目标卡片（要求目标卡片已进入缓存，原 system/tools/ToolHistory 全保留，严禁传 sessionId 或执行 tool-call），显式独立 summaryProvider/summaryModel 或无 request/header 可重放时自动回退冷启动独立调用。
+
 ### 4.3 逐级下钻无损降落伞（`ctx_recall`）
 * 唯一生产工具 `ctx_recall`（`seq` + `offset`/`limit`/`grep`/`include`），三重硬钳制（20 事件 / 16KB / 4 真图，绝不静默截断）、窗口化 `tool/call ↔ tool/result` 自动配对、真图 `attachmentId` 回放。
 * **逐级下钻**：支持 `LODk → ... → LOD2 → LOD1 → 原始 seq`，历史卡片清晰输出 `[ctxlod-card | level=... | ownership=...]` 头部（grep 模式下同步保留）、递归解析 `parentFoldSeqs` 归属与 `onRecalled` 热度归因（`zoomHeat >= 2` 自动 Pin）。

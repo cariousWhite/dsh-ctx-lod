@@ -456,7 +456,13 @@ describe('Orchestrator', () => {
     const { session, guard } = await managedSession('orchestrator-usage')
     const rich = appendRichBody(session, 1, 3000)
     const harness = createHarness()
-    const orchestrator = makeOrchestrator(harness.ctx, guard)
+    const boundaryCalls: Array<[string, number | null]> = []
+    const orchestrator = makeOrchestrator(harness.ctx, guard, {
+      artifactSource: {
+        list: () => [],
+        noteCachedBoundary: (sessionId, lastCachedNodeSeq) => { boundaryCalls.push([sessionId, lastCachedNodeSeq]) },
+      },
+    })
     orchestrator.attach(harness.ctx)
     await harness.preStep(session)
     orchestrator.recordRecall(session, [rich.userSeq])
@@ -489,6 +495,7 @@ describe('Orchestrator', () => {
     expect(telemetry?.calibrator.billedCacheRatio).toBeCloseTo(0.6, 10)
     expect(telemetry?.lastCachedNodeSeq).toBe(lastSentSeq)
     expect(telemetry?.lastCachedIdx).toBe(session.surface.nodes.map(Number).indexOf(lastSentSeq))
+    expect(boundaryCalls).toContainEqual([String(session.id), lastSentSeq])
 
     // The cached boundary lies inside turn 1. Once turn 1 becomes eligible
     // and is folded, the cached prefix is conservatively cut before the card.
@@ -499,6 +506,7 @@ describe('Orchestrator', () => {
     telemetry = orchestrator.telemetry(session)
     expect(telemetry?.lastCachedNodeSeq).toBeNull()
     expect(telemetry?.lastCachedIdx).toBeNull()
+    expect(boundaryCalls.at(-1)?.[1]).toBeNull()
     orchestrator.dispose()
   })
 

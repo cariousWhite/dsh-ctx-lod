@@ -207,6 +207,8 @@ export function selectAvailableLodArtifacts(
 export interface ArtifactSource {
   /** Return immutable ready higher-LOD bricks for one session. */
   list(sessionId: string): readonly LodArtifact[]
+  /** Observe the main-model cached prefix boundary for cache-gated pre-bakes. */
+  noteCachedBoundary?(sessionId: string, lastCachedNodeSeq: number | null): void
 }
 
 export interface OrchestratorOptions {
@@ -776,7 +778,11 @@ export class Orchestrator {
       for (const seq of request.parentFoldSeqs) state.requestedPrebakeParents.add(seq)
       if (this.onPrebakeRequest !== undefined) {
         try {
-          this.onPrebakeRequest(request, { session, modelSelection: selection })
+          this.onPrebakeRequest(request, {
+            session,
+            modelSelection: selection,
+            lastCachedNodeSeq: state.lastCachedNodeSeq,
+          })
         } catch (error: unknown) {
           this.logger.warn('dsh-ctx-lod: prebake sink failed: ' + errorMessage(error))
         }
@@ -831,6 +837,7 @@ export class Orchestrator {
     const cachedIndex = nodes.indexOf(state.lastCachedNodeSeq)
     if (cachedIndex < 0 || cachedIndex >= startIndex) {
       state.lastCachedNodeSeq = startIndex > 0 ? (nodes[startIndex - 1] ?? null) : null
+      this.artifactSource.noteCachedBoundary?.(String(state.session.id), state.lastCachedNodeSeq)
     }
   }
 
@@ -868,6 +875,7 @@ export class Orchestrator {
     const present = pending.lastSurfaceNodeSeq !== null
       && session.surface.nodes.some(seq => Number(seq) === pending.lastSurfaceNodeSeq)
     state.lastCachedNodeSeq = present ? pending.lastSurfaceNodeSeq : null
+    this.artifactSource.noteCachedBoundary?.(String(session.id), state.lastCachedNodeSeq)
   }
 
   /**

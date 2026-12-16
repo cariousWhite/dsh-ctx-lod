@@ -198,7 +198,7 @@ export interface HotPrefixToolAttempt {
   readonly name: string
 }
 
-export type HotPrefixPurpose = 'ctxlod-turn-summary' | 'ctxlod-exp-turn-summary'
+export type HotPrefixPurpose = 'ctxlod-turn-summary' | 'ctxlod-exp-turn-summary' | 'ctxlod-lod2'
 
 export interface HotPrefixRunInput {
   readonly llm: Pick<LlmRuntime, 'prepareCall'>

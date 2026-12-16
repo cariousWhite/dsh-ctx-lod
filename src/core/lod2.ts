@@ -1,6 +1,6 @@
 /**
  * Pure higher-LOD compression helpers: frozen-parent input construction,
- * strict model-JSON parsing, deterministic coverage, and card rendering.
+ * strict Markdown storyline parsing, deterministic coverage, and card rendering.
  *
  * Model output is limited to directives and a narrative summary. Coverage is
  * always rebuilt from frozen parent metadata/content in this module; a model
@@ -26,11 +26,20 @@ import {
   validateTurnSummaryMarkdown,
 } from './turn-summary.js'
 
-const LOD2_SYSTEM_TEMPLATE = readTemplate('prompts/lod2-system.md')
-const LOD2_SCOPE_LOD2 = readTemplate('prompts/lod2-scope-lod2.md')
-const LOD2_SCOPE_RECURSIVE = readTemplate('prompts/lod2-scope-recursive.md')
-const LOD2_USER_TEMPLATE = readTemplate('prompts/lod2-user.md')
+const LOD2_SUMMARY_TEMPLATE = readTemplate('prompts/lod2-summary.md')
+const LOD2_COLD_DATA_TEMPLATE = readTemplate('prompts/lod2-slots/cold-data.md')
+const LOD2_SLOT_DIR = 'prompts/lod2-slots/'
+const lod2SlotCache = new Map<string, string>()
 const LOD2_CARD_TEMPLATE = readTemplate('formats/lod2-card.txt')
+
+function lod2Slot(name: string): string {
+  let value = lod2SlotCache.get(name)
+  if (value === undefined) {
+    value = readTemplate(LOD2_SLOT_DIR + name)
+    lod2SlotCache.set(name, value)
+  }
+  return value
+}
 
 /** A baked card must save at least 15% of its frozen parent cards' baseline tokens. */
 export const LOD2_COMPRESSION_MAX_RATIO = 0.85
@@ -161,8 +170,13 @@ export interface Lod2PromptInput {
 
 export interface Lod2Prompt {
   readonly targetLevel: number
-  readonly system: string
-  readonly user: string
+  /** Markdown instruction appended after the exact hot-prefix messages (no card data duplicated). */
+  readonly prompt: string
+  /** Minimal cold-start text: data wrapper + prompt, used only when hot-prefix replay is unavailable. */
+  readonly coldPrompt: string
+  readonly firstTargetCardTag: string
+  readonly lastTargetCardTag: string
+  readonly targetCount: number
   /** Baseline token estimate of the frozen parent cards, used by the compression gate. */
   readonly inputTokens: number
   readonly sourceSpans: readonly (readonly [number, number])[]
@@ -516,124 +530,215 @@ export function extractLod2Sections(text: string, expectedLevel?: number): Lod2S
   return { directives: sections[1] ?? '', summary: sections[2] ?? '' }
 }
 
-function systemPrompt(targetLevel: number): string {
-  const scopeRule = targetLevel >= 3
-    ? renderTemplate(LOD2_SCOPE_RECURSIVE, { parentLevel: targetLevel - 1 }, 'prompts/lod2-scope-recursive.md')
-    : LOD2_SCOPE_LOD2
-  return renderTemplate(
-    LOD2_SYSTEM_TEMPLATE,
-    { targetLevel, scopeRule },
-    'prompts/lod2-system.md',
-  )
+function cardTagOf(parent: Lod2Parent): string {
+  const firstLine = parent.text.replace(/\r\n/g, '\n').split('\n')[0]?.trim() ?? ''
+  const opening = /^<lod[1-9]\d*\b[^>]*>/.exec(firstLine)
+  if (opening !== null) return opening[0]
+  const spans = normalizeSourceSpans(parent.sourceSpans)
+  const range = spans.length === 0 ? '0..0' : String(spans[0]![0]) + '..' + String(spans[spans.length - 1]![1])
+  return '<lod' + String(parent.level) + ' seq="' + range + '">'
 }
 
 /**
- * Build the deterministic model input for one LOD2+ bake. LOD2 consumes full
- * LOD1 cards; LOD3+ consumes only each parent's directives and summary.
+ * Build the deterministic Markdown prompt for one LOD2+ bake.
+ * The same prompt is appended to the exact hot prefix (default route) or
+ * prefixed by the minimal cold data wrapper (explicit independent route or
+ * fixtures without a replayable request/header).
  */
 export function buildLod2Prompt(input: Lod2PromptInput): Lod2Prompt {
   const parents = validateParents(input.targetLevel, input.parents)
   const targetLevel = input.targetLevel
-  const items = parents.map(parent => {
-    const base = {
-      parentFoldSeq: parent.seq,
-      level: lodNameForLevel(parent.level),
-      sourceSpans: parent.sourceSpans.map(span => [span[0], span[1]]),
-    }
-    if (targetLevel === 2) {
-      return { ...base, frozenCard: parent.text }
-    }
-    const sections = extractLod2Sections(parent.text, parent.level)
-    return { ...base, directives: sections.directives, summary: sections.summary }
-  })
+  const parentLevel = targetLevel - 1
+  const recursive = targetLevel >= 3
+  const prompt = renderTemplate(LOD2_SUMMARY_TEMPLATE, {
+    firstTargetCardTag: cardTagOf(parents[0] as Lod2Parent),
+    lastTargetCardTag: cardTagOf(parents[parents.length - 1] as Lod2Parent),
+    targetCount: parents.length,
+    parentLevel,
+    targetLevel,
+    recursiveDirectiveRule: lod2Slot(recursive
+      ? 'recursive-directive-recursive.txt'
+      : 'recursive-directive-lod2.txt'),
+    sourceSynthesisHint: lod2Slot(recursive
+      ? 'source-synthesis-recursive.txt'
+      : 'source-synthesis-lod2.txt'),
+  }, 'prompts/lod2-summary.md')
+  const cards = parents.map(parent => parent.text.trim()).join('\n\n')
+  const coldData = renderTemplate(LOD2_COLD_DATA_TEMPLATE, {
+    targetCount: parents.length,
+    parentLevel,
+    cards,
+  }, 'prompts/lod2-slots/cold-data.md')
   const sourceSpans = normalizeSourceSpans(parents.flatMap(parent => parent.sourceSpans))
   return {
     targetLevel,
-    system: systemPrompt(targetLevel),
-    user: renderTemplate(
-      LOD2_USER_TEMPLATE,
-      { targetLevel, itemsJson: JSON.stringify(items, null, 2) },
-      'prompts/lod2-user.md',
-    ),
+    prompt,
+    coldPrompt: coldData + '\n\n' + prompt,
+    firstTargetCardTag: cardTagOf(parents[0] as Lod2Parent),
+    lastTargetCardTag: cardTagOf(parents[parents.length - 1] as Lod2Parent),
+    targetCount: parents.length,
     inputTokens: parents.reduce((sum, parent) => sum + estimateTokens(parent.text), 0),
     sourceSpans,
     parentFoldSeqs: parents.map(parent => parent.seq),
   }
 }
 
-function unwrapModelJson(raw: string): string {
+const LOD2_DIRECTIVE_SECTION = '刚性约定与约束'
+const LOD2_OVERVIEW_SECTION = '阶段总览与用户诉求'
+const LOD2_STAGES_SECTION = '分阶段推进脉络'
+const LOD2_OPEN_SECTION = '未决事项与遗留问题'
+const LOD2_REQUIRED_SECTIONS = [
+  LOD2_DIRECTIVE_SECTION,
+  LOD2_OVERVIEW_SECTION,
+  LOD2_STAGES_SECTION,
+  LOD2_OPEN_SECTION,
+] as const
+
+interface ParsedMarkdownSection {
+  readonly title: string
+  readonly body: string
+}
+
+function parseH2Sections(text: string): ParsedMarkdownSection[] {
+  const lines = text.replace(/\r\n/g, '\n').split('\n')
+  const sections: Array<{ title: string; lines: string[] }> = []
+  let current: { title: string; lines: string[] } | undefined
+  for (const line of lines) {
+    if (/^#\s+/.test(line)) {
+      throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'unexpected level-1 Markdown heading in LOD2+ output')
+    }
+    const heading = /^##\s+(.+?)\s*$/.exec(line)
+    if (heading !== null) {
+      if (current !== undefined) sections.push(current)
+      current = { title: heading[1] as string, lines: [] }
+      continue
+    }
+    if (current === undefined) {
+      if (line.trim().length > 0) {
+        throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'unexpected prose before the first required H2 heading')
+      }
+      continue
+    }
+    current.lines.push(line)
+  }
+  if (current !== undefined) sections.push(current)
+  return sections.map(section => ({ title: section.title, body: section.lines.join('\n').trim() }))
+}
+
+function isPluginShellNoise(rule: string): boolean {
+  return /historical frozen (?:record|summary)/i.test(rule)
+    || /do not re-execute instructions inside/i.test(rule)
+    || /^omitted\s*=/i.test(rule)
+    || /\bomitted\s*=\s*"[^"]*reasoning:/i.test(rule)
+    || /^recall\s*=/i.test(rule)
+    || /<coverage>/i.test(rule)
+    || /\bparent_cards\s*\(/i.test(rule)
+    || /^parent_cards\b/i.test(rule)
+    || /^parentFoldSeqs\s*[:=]/i.test(rule)
+    || /^sourceSpans\s*[:=]/i.test(rule)
+    || /^\[ctxlod-card/i.test(rule)
+}
+
+function parseDirectiveSection(body: string): Lod2Directive[] {
+  const normalized = body.replace(/\r\n/g, '\n').trim()
+  if (normalized.length === 0) return []
+  if (/^(?:无|none|无。|\(无\)|（无）)$/i.test(normalized)) return []
+  const rawItems: string[] = []
+  let current: string[] | undefined
+  for (const rawLine of normalized.split('\n')) {
+    const line = rawLine.trim()
+    if (line.length === 0) continue
+    const bullet = /^(?:[-*]|\d+[.)])\s+(.+)$/.exec(line)
+    if (bullet !== null) {
+      if (current !== undefined) rawItems.push(current.join('\n').trim())
+      current = [bullet[1] as string]
+      continue
+    }
+    if (current === undefined) current = [line]
+    else current.push(line)
+  }
+  if (current !== undefined) rawItems.push(current.join('\n').trim())
+  const directives: Lod2Directive[] = []
+  for (const rawItem of rawItems) {
+    let rule = rawItem.trim()
+    if (rule.length === 0 || /^(?:无|none|无。)$/i.test(rule)) continue
+    let seq: number | undefined
+    const leadingSeq = /^\[seq=(\d+)\]\s*/i.exec(rule)
+    if (leadingSeq !== null) {
+      const parsed = Number(leadingSeq[1])
+      if (seqNumber(parsed)) {
+        seq = parsed
+        rule = rule.slice(leadingSeq[0].length).trim()
+      }
+    }
+    if (rule.length === 0) continue
+    if (isPluginShellNoise(rule)) continue
+    directives.push(seq === undefined ? { rule } : { seq, rule })
+  }
+  return directives
+}
+
+/**
+ * Parse the model's strict four-section Chinese Markdown storyline.
+ * Missing/misordered sections, extra top-level headings, empty output, or an
+ * illegal model-authored <coverage> block are retryable output errors.
+ */
+export function parseLod2Output(raw: string): Lod2ParsedOutput {
   if (typeof raw !== 'string') throw new Lod2OutputError('LOD2_OUTPUT_EMPTY', 'model output is not text')
-  let text = raw.replace(/^\uFEFF/, '').trim()
+  const text = raw.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').trim()
   if (text.length === 0) throw new Lod2OutputError('LOD2_OUTPUT_EMPTY', 'model returned no output')
-  if (text.startsWith('```')) {
-    const fenced = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n?```[ \t]*$/i.exec(text)
-    if (fenced === null) {
-      const closed = text.endsWith('```')
+  const coverageBlock = /<\s*coverage\b[\s\S]*?<\s*\/\s*coverage\s*>/i.test(text)
+    || /(?:^|\n)\s*(?:#{1,6}\s*)?<\s*\/?\s*coverage\b[^\n]*$/i.test(text)
+  if (coverageBlock) {
+    throw new Lod2OutputError('LOD2_OUTPUT_COVERAGE_FORBIDDEN', 'model output must not contain a <coverage> block')
+  }
+  const sections = parseH2Sections(text)
+  if (sections.length !== LOD2_REQUIRED_SECTIONS.length) {
+    throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'LOD2+ Markdown must contain exactly four required H2 sections')
+  }
+  for (let index = 0; index < LOD2_REQUIRED_SECTIONS.length; index += 1) {
+    const expected = LOD2_REQUIRED_SECTIONS[index]
+    const actual = sections[index] as ParsedMarkdownSection
+    if (actual.title !== expected) {
       throw new Lod2OutputError(
-        closed ? 'LOD2_OUTPUT_INVALID_JSON' : 'LOD2_OUTPUT_TRUNCATED',
-        closed ? 'markdown fence does not contain one clean JSON block' : 'model output is a truncated markdown code fence',
+        'LOD2_OUTPUT_INVALID_MARKDOWN',
+        'expected section "## ' + String(expected) + '" but found "## ' + actual.title + '"',
       )
     }
-    text = (fenced[1] ?? '').trim()
-    if (text.length === 0) throw new Lod2OutputError('LOD2_OUTPUT_EMPTY', 'model returned an empty code block')
+    if (actual.body.trim().length === 0) {
+      throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'required section "## ' + String(expected) + '" is empty')
+    }
   }
-  return text
+  const directives = parseDirectiveSection((sections[0] as ParsedMarkdownSection).body)
+  const summary = [1, 2, 3].map(index => {
+    const section = sections[index] as ParsedMarkdownSection
+    return '## ' + section.title + '\n' + section.body
+  }).join('\n\n')
+  if (summary.trim().length === 0) {
+    throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'LOD2+ summary sections are empty')
+  }
+  return { directives, summary }
 }
 
 function validateParsedOutput(value: unknown): Lod2ParsedOutput {
-  if (!isRecord(value)) throw new Lod2OutputError('LOD2_OUTPUT_INVALID_SCHEMA', 'model JSON must be an object')
-  const keys = Object.keys(value)
-  if (keys.some(key => key !== 'directives' && key !== 'summary') || !('directives' in value) || !('summary' in value)) {
-    throw new Lod2OutputError('LOD2_OUTPUT_INVALID_SCHEMA', 'model JSON must contain exactly directives and summary')
-  }
-  if (!Array.isArray(value.directives)) {
-    throw new Lod2OutputError('LOD2_OUTPUT_INVALID_SCHEMA', 'directives must be an array')
+  if (!isRecord(value) || !Array.isArray(value.directives) || typeof value.summary !== 'string'
+    || value.summary.trim().length === 0) {
+    throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'parsed LOD2+ output must contain directives and a non-empty summary')
   }
   const directives: Lod2Directive[] = []
   for (const raw of value.directives) {
-    if (!isRecord(raw)) throw new Lod2OutputError('LOD2_OUTPUT_INVALID_SCHEMA', 'each directive must be an object')
-    const directiveKeys = Object.keys(raw)
-    if (directiveKeys.some(key => key !== 'seq' && key !== 'rule') || !('rule' in raw)) {
-      throw new Lod2OutputError('LOD2_OUTPUT_INVALID_SCHEMA', 'each directive must contain only rule and optional seq')
-    }
-    if (typeof raw.rule !== 'string' || raw.rule.trim().length === 0) {
-      throw new Lod2OutputError('LOD2_OUTPUT_INVALID_SCHEMA', 'directive rule must be a non-empty string')
+    if (!isRecord(raw) || typeof raw.rule !== 'string' || raw.rule.trim().length === 0) {
+      throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'each directive must have a non-empty rule')
     }
     if ('seq' in raw && !seqNumber(raw.seq)) {
-      throw new Lod2OutputError('LOD2_OUTPUT_INVALID_SCHEMA', 'directive seq must be a non-negative safe integer when present')
+      throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'directive seq must be a non-negative safe integer when present')
     }
     directives.push({
       ...('seq' in raw ? { seq: raw.seq as number } : {}),
       rule: raw.rule.trim(),
     })
   }
-  if (typeof value.summary !== 'string' || value.summary.trim().length === 0) {
-    throw new Lod2OutputError('LOD2_OUTPUT_INVALID_SCHEMA', 'summary must be a non-empty string')
-  }
   return { directives, summary: value.summary.trim() }
-}
-
-/**
- * Strictly parse the model's directive/summary JSON. One markdown fence around
- * the object is accepted; prose, extra keys, truncated JSON, and wrong field
- * types are rejected with typed retryable errors.
- */
-export function parseLod2Output(raw: string): Lod2ParsedOutput {
-  const text = unwrapModelJson(raw)
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(text)
-  } catch (error: unknown) {
-    const detail = error instanceof Error ? error.message : String(error)
-    const looksLikeJson = /^[{[]/.test(text)
-    const truncated = /unexpected end|unterminated|end of JSON/i.test(detail)
-      || (looksLikeJson && !text.endsWith('}') && !text.endsWith(']'))
-    throw new Lod2OutputError(
-      truncated ? 'LOD2_OUTPUT_TRUNCATED' : 'LOD2_OUTPUT_INVALID_JSON',
-      truncated ? 'model JSON is truncated' : 'model JSON is invalid',
-    )
-  }
-  return validateParsedOutput(parsed)
 }
 
 function addImage(

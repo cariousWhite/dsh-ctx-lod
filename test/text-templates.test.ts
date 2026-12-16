@@ -41,6 +41,7 @@ describe('persistent unified self-summary template', () => {
     expect(noneEnded).toContain('## 其他必须保留的极重要信息')
     expect(noneEnded).not.toContain('当前断点状态')
     expect(noneEnded).not.toContain('前段复盘截止锚点')
+    expect(noneEnded).not.toContain('前段断点')
 
     expect(noneOpen).toContain('当前这一轮工作尚未结束，但已执行了大量步骤')
     expect(noneOpen).toContain('## 工作总览与阶段划分')

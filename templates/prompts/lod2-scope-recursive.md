@@ -1,1 +1,0 @@
-RECURSIVE RULE (LOD2 -> LOD3+): Each parent is already a frozen LOD{{parentLevel}} summary. Its <directives> and <summary> are supplied below. Retain ALL historical <directives> unless a LATER parent EXPLICITLY overturns a specific one. Never silently drop an older directive merely because it is old. Preserve explicit supersession wording and unresolved requirements.

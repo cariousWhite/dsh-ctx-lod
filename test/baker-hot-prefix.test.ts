@@ -1,0 +1,203 @@
+import { describe, expect, it } from 'vitest'
+import type { ToolSchema } from '@deepseek-ai/dsh-llm'
+import { SessionGuard } from '../src/host/guard.js'
+import { Lod2Baker } from '../src/host/baker.js'
+import { commitLod1Fold } from '../src/host/commit.js'
+import {
+  appendAssistantMessage,
+  appendUserMessage,
+  createRealSession,
+  textBlock,
+} from './fixtures.js'
+import {
+  createFakeLlm,
+  makePrebakeRequest,
+  markdownAnswer,
+  managedLod1Session,
+  quietLogger,
+  successPlan,
+} from './baker-helpers.js'
+
+const TOOL: ToolSchema = {
+  name: 'probe',
+  description: 'probe tool',
+  parameters: { type: 'object', properties: {} },
+}
+
+async function hotFixture(id: string): Promise<any> {
+  const { session, data } = createRealSession(id)
+  const guard = new SessionGuard({ configHash: 'cfg', logger: { warn() {} } })
+  guard.noteSessionCreated(session)
+  expect(await guard.classify(session)).toBe('managed')
+  for (let turn = 1; turn <= 2; turn += 1) {
+    session.append('turn/start', { turn })
+    appendUserMessage(session, 'Requirement ' + String(turn) + ': keep main-model cache. ' + 'u'.repeat(500))
+    if (turn === 1) {
+      session.append('request/header', {
+        header: {
+          config: { provider: 'main-provider', model: 'main-model' },
+          tools: [TOOL],
+        },
+        reason: 'initial',
+      } as any)
+    }
+    appendAssistantMessage(session, [textBlock('Conclusion ' + String(turn) + ' with file src/x.ts. ' + 'a'.repeat(400))])
+    session.append('turn/end', { turn, reason: { kind: 'completed' } })
+  }
+  const folds: any[] = []
+  for (let index = 0; index < 2; index += 1) {
+    folds.push(await commitLod1Fold({ session, startIndex: index, endIndex: index + 1, configHash: 'cfg' }))
+  }
+  // New raw content after the target batch must be cut off by the hot prefix boundary.
+  session.append('turn/start', { turn: 3 })
+  appendUserMessage(session, 'FUTURE_AFTER_TARGET_SECRET')
+  appendAssistantMessage(session, 'FUTURE_REPLY_SECRET')
+  session.append('turn/end', { turn: 3, reason: { kind: 'completed' } })
+  return { session, data, guard, folds }
+}
+
+describe('Lod2Baker hot-prefix truncation with cache gate', () => {
+  it('reuses the original main request/header/tools and truncates at the last cached target card', async () => {
+    const fixture = await hotFixture('baker-hot-prefix')
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: successPlan(markdownAnswer('Hot prefix stage complete; verify next.', [
+        { rule: 'Keep main-model route and threshold 0.85.' },
+      ])),
+    })
+    const baker = new Lod2Baker({ llm: fake }, {
+      logger: quietLogger(),
+      maxRetries: 0,
+      retryBaseDelayMs: 1,
+      retryMaxDelayMs: 2,
+    })
+    try {
+      const request = makePrebakeRequest(fixture.session, fixture.folds)
+      const lastParentSeq = Number(fixture.folds[1].seq)
+      const artifact = await baker.enqueue(request, {
+        session: fixture.session,
+        modelSelection: { provider: 'main-provider', model: 'main-model' },
+        lastCachedNodeSeq: lastParentSeq,
+      })
+      expect(artifact?.level).toBe(2)
+      expect(fake.calls).toHaveLength(1)
+      expect(fake.calls[0]?.config).toMatchObject({ provider: 'main-provider', model: 'main-model' })
+      const options = fake.calls[0]?.options as any
+      expect(options.purpose).toBe('ctxlod-lod2')
+      expect(options.tools).toEqual([TOOL])
+      expect(Object.prototype.hasOwnProperty.call(options, 'sessionId')).toBe(false)
+      expect(options.sessionId).toBeUndefined()
+      expect(options.system).toBeUndefined()
+      const messages = options.messages as Array<{ content: Array<{ text?: string }> }>
+      const serialized = JSON.stringify(messages)
+      expect(serialized).not.toContain('FUTURE_AFTER_TARGET_SECRET')
+      expect(serialized).not.toContain('FUTURE_REPLY_SECRET')
+      // Everything up to (and including) the last target card is the exact hot prefix.
+      expect(messages[messages.length - 2]?.content[0]?.text).toBe(fixture.folds[1].text)
+      expect(serialized).toContain('Requirement 1')
+      expect(serialized).toContain('Requirement 2')
+      const appendedPrompt = messages[messages.length - 1]?.content[0]?.text ?? ''
+      expect(appendedPrompt).toContain('## 刚性约定与约束')
+      expect(appendedPrompt).toContain('共 2 张已冻结的 LOD1 卡片')
+      expect(appendedPrompt).not.toContain(fixture.folds[1].text)
+      expect(artifact?.text).toContain('<directives>')
+      expect(artifact?.text).toContain('Keep main-model route and threshold 0.85.')
+      expect(artifact?.text).toContain('<coverage>')
+    } finally {
+      baker.dispose()
+    }
+  })
+
+  it('waits until the last target card is confirmed cached by the next main-model request', async () => {
+    const fixture = await hotFixture('baker-hot-prefix-defer')
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: successPlan(markdownAnswer('Deferred hot prefix completed.')),
+    })
+    const baker = new Lod2Baker({ llm: fake }, {
+      logger: quietLogger(),
+      maxRetries: 0,
+      retryBaseDelayMs: 1,
+      retryMaxDelayMs: 2,
+    })
+    try {
+      const request = makePrebakeRequest(fixture.session, fixture.folds)
+      const lastParentSeq = Number(fixture.folds[1].seq)
+      const pending = baker.enqueue(request, {
+        session: fixture.session,
+        lastCachedNodeSeq: lastParentSeq - 1,
+      })
+      await new Promise<void>(resolve => setTimeout(resolve, 25))
+      expect(fake.calls).toHaveLength(0)
+      baker.noteCachedBoundary(String(fixture.session.id), lastParentSeq)
+      await expect(pending).resolves.toBeDefined()
+      expect(fake.calls).toHaveLength(1)
+      const messages = (fake.calls[0]?.options as any).messages as Array<{ content: Array<{ text?: string }> }>
+      expect(messages[messages.length - 2]?.content[0]?.text).toBe(fixture.folds[1].text)
+      expect(JSON.stringify(messages)).not.toContain('FUTURE_AFTER_TARGET_SECRET')
+    } finally {
+      baker.dispose()
+    }
+  })
+
+  it('uses the cold independent path for an explicit summary route even when a hot header exists', async () => {
+    const fixture = await hotFixture('baker-explicit-cold')
+    const fake = createFakeLlm({
+      efforts: ['high'],
+      plan: successPlan(markdownAnswer('Cold independent route completed.')),
+    })
+    const baker = new Lod2Baker({ llm: fake }, {
+      route: { provider: 'summary-provider', model: 'summary-model' },
+      logger: quietLogger(),
+      maxRetries: 0,
+      retryBaseDelayMs: 1,
+      retryMaxDelayMs: 2,
+    })
+    try {
+      const request = makePrebakeRequest(fixture.session, fixture.folds)
+      const artifact = await baker.enqueue(request, { session: fixture.session })
+      expect(artifact?.level).toBe(2)
+      expect(fake.calls).toHaveLength(1)
+      expect(fake.calls[0]?.config).toMatchObject({ provider: 'summary-provider', model: 'summary-model', reasoningEffort: 'high' })
+      const options = fake.calls[0]?.options as any
+      expect(options.system).toBeUndefined()
+      expect(options.tools).toBeUndefined()
+      expect(options.sessionId).toBeUndefined()
+      const cold = options.messages[0]?.content?.[0]?.text as string
+      expect(cold).toContain('以下是待压缩的 2 张已冻结 LOD1 卡片')
+      expect(cold).toContain('## 刚性约定与约束')
+      expect(cold).toContain(fixture.folds[0].text)
+      expect(cold).not.toContain('FUTURE_AFTER_TARGET_SECRET')
+    } finally {
+      baker.dispose()
+    }
+  })
+
+  it('falls back to a cold call when the fixture has no replayable request/header', async () => {
+    const fixture = await managedLod1Session('baker-no-header-fallback', 2)
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: successPlan(markdownAnswer('No-header cold fallback completed.')),
+    })
+    const baker = new Lod2Baker({ llm: fake }, {
+      logger: quietLogger(),
+      maxRetries: 0,
+      retryBaseDelayMs: 1,
+      retryMaxDelayMs: 2,
+    })
+    try {
+      const artifact = await baker.enqueue(makePrebakeRequest(fixture.session, fixture.folds), {
+        session: fixture.session,
+        modelSelection: { provider: 'test-provider', model: 'test-model' },
+      })
+      expect(artifact?.level).toBe(2)
+      expect(fake.calls).toHaveLength(1)
+      const options = fake.calls[0]?.options as any
+      expect(options.tools).toBeUndefined()
+      expect(options.system).toBeUndefined()
+      expect(options.messages[0]?.content?.[0]?.text).toContain('以下是待压缩的 2 张已冻结 LOD1 卡片')
+    } finally {
+      baker.dispose()
+    }
+  })
+})

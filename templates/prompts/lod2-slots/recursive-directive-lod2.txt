@@ -1,0 +1,1 @@
+优先从 [User#seq]、[Assistant#seq]、[Subagent#seq] 与 <turn-summary> 中提取真实约定，不要把机械标签当成用户发言。

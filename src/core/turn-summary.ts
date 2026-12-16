@@ -81,7 +81,9 @@ export function buildSelfSummaryPrompt(input: SelfSummaryPromptInput): string {
     input.isTurnEnd ? 'closing-heading-ended.txt' : 'closing-heading-open.txt',
   )
   const closingInstructions = selfSummarySlot(
-    input.isTurnEnd ? 'closing-ended.md' : 'closing-open.md',
+    input.isTurnEnd
+      ? (input.hasPrev ? 'closing-ended-tail.md' : 'closing-ended-single.md')
+      : 'closing-open.md',
   )
   return renderTemplate(SELF_SUMMARY_TEMPLATE, {
     scopeOpening: selfSummarySlot('scope-' + caseKey + '.md'),
