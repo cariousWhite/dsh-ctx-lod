@@ -126,7 +126,6 @@ const RULES: Partial<SolverRules> = {
   lod2PlusPrebakeTokens: 1,
   lod2PlusReplaceTokens: 1,
   emergencyCeilingRatio: 0.85,
-  tailMaxTokens: 50_000,
 }
 
 function makeOrchestrator(
@@ -138,7 +137,6 @@ function makeOrchestrator(
     configHash: 'cfg',
     guard,
     logger: ctx.logger,
-    tailTurns: 1,
     solverRules: RULES,
     ...options,
   })
@@ -195,27 +193,31 @@ describe('Orchestrator', () => {
     orchestrator.dispose()
   })
 
-  it('protects the open turn, tail turns, fork first turn, and [From-Agent] turn', async () => {
+  it('protects the open turn, fork first turn, and [From-Agent] turn; closed turns are no longer tail-pinned', async () => {
     const open = await managedSession('orchestrator-open')
     appendRichTurn(open.session, 1, 4000)
-    open.session.append('turn/start', { turn: 2 })
+    const openTurnStart = Number(open.session.append('turn/start', { turn: 2 }).seq)
     const openHarness = createHarness()
-    const openOrchestrator = makeOrchestrator(openHarness.ctx, open.guard, { tailTurns: 1 })
+    const openOrchestrator = makeOrchestrator(openHarness.ctx, open.guard)
     openOrchestrator.attach(openHarness.ctx)
     await openHarness.preStep(open.session)
-    expect((await open.session.readEvents()).some((event: any) => event.data?.source?.kind?.startsWith?.('ctxlod-lod'))).toBe(false)
+    const openFolds = (await open.session.readEvents()).filter((event: any) => event.data?.source?.kind === 'ctxlod-lod1')
+    // The closed turn 1 can fold; the open turn 2 must stay raw/uncovered.
+    expect(openFolds).toHaveLength(1)
+    expect((openFolds[0] as any).data.source.coveredMaxSeq).toBeLessThan(openTurnStart)
     openOrchestrator.dispose()
 
-    const tail = await managedSession('orchestrator-tail')
-    appendRichTurn(tail.session, 1, 4000)
-    tail.session.append('turn/start', { turn: 2 })
-    const tailHarness = createHarness()
-    // Open turn + one protected closed turn: turn 1 is still inside the tail.
-    const tailOrchestrator = makeOrchestrator(tailHarness.ctx, tail.guard, { tailTurns: 1 })
-    tailOrchestrator.attach(tailHarness.ctx)
-    await tailHarness.preStep(tail.session)
-    expect((await tail.session.readEvents()).some((event: any) => event.data?.source?.kind?.startsWith?.('ctxlod-lod'))).toBe(false)
-    tailOrchestrator.dispose()
+    const closed = await managedSession('orchestrator-tail-removed')
+    appendRichTurn(closed.session, 1, 4000)
+    closed.session.append('turn/start', { turn: 2 })
+    const closedHarness = createHarness()
+    // tailTurns/tailMaxTokens were deprecated: the closed turn is now folded
+    // while only the open turn 2 remains protected.
+    const closedOrchestrator = makeOrchestrator(closedHarness.ctx, closed.guard)
+    closedOrchestrator.attach(closedHarness.ctx)
+    await closedHarness.preStep(closed.session)
+    expect((await closed.session.readEvents()).some((event: any) => event.data?.source?.kind === 'ctxlod-lod1')).toBe(true)
+    closedOrchestrator.dispose()
 
     const fromAgent = await managedSession('orchestrator-agent-brief')
     fromAgent.session.append('turn/start', { turn: 1 })
@@ -226,7 +228,7 @@ describe('Orchestrator', () => {
     fromAgent.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
     fromAgent.session.append('turn/start', { turn: 2 })
     const agentHarness = createHarness()
-    const agentOrchestrator = makeOrchestrator(agentHarness.ctx, fromAgent.guard, { tailTurns: 0 })
+    const agentOrchestrator = makeOrchestrator(agentHarness.ctx, fromAgent.guard)
     agentOrchestrator.attach(agentHarness.ctx)
     await agentHarness.preStep(fromAgent.session)
     expect((await fromAgent.session.readEvents()).some((event: any) => event.data?.source?.kind?.startsWith?.('ctxlod-lod'))).toBe(false)
@@ -246,7 +248,7 @@ describe('Orchestrator', () => {
       },
     }) as Session
     const forkHarness = createHarness()
-    const forkOrchestrator = makeOrchestrator(forkHarness.ctx, fork.guard, { tailTurns: 0 })
+    const forkOrchestrator = makeOrchestrator(forkHarness.ctx, fork.guard)
     forkOrchestrator.attach(forkHarness.ctx)
     await forkHarness.preStep(forkView)
     const forkFolds = (await fork.session.readEvents()).filter((event: any) => event.data?.source?.kind === 'ctxlod-lod1')
@@ -266,7 +268,7 @@ describe('Orchestrator', () => {
     ])
     appendAssistantMessage(pinned.session, 'done')
     const harness = createHarness()
-    const orchestrator = makeOrchestrator(harness.ctx, pinned.guard, { tailTurns: 0 })
+    const orchestrator = makeOrchestrator(harness.ctx, pinned.guard)
     orchestrator.attach(harness.ctx)
     await harness.preStep(pinned.session)
     const recallTool = createRecallTool({
@@ -288,7 +290,7 @@ describe('Orchestrator', () => {
     appendAssistantMessage(once.session, [reasoningBlock('R'.repeat(4000)), textBlock('working')])
     appendAssistantMessage(once.session, 'done')
     const oneHarness = createHarness()
-    const oneOrchestrator = makeOrchestrator(oneHarness.ctx, once.guard, { tailTurns: 0 })
+    const oneOrchestrator = makeOrchestrator(oneHarness.ctx, once.guard)
     oneOrchestrator.attach(oneHarness.ctx)
     await oneHarness.preStep(once.session)
     const oneRecallTool = createRecallTool({
@@ -315,7 +317,7 @@ describe('Orchestrator', () => {
     ])
     appendAssistantMessage(session, 'done')
     const harness = createHarness()
-    const orchestrator = makeOrchestrator(harness.ctx, guard, { tailTurns: 0 })
+    const orchestrator = makeOrchestrator(harness.ctx, guard)
     orchestrator.attach(harness.ctx)
     await harness.preStep(session)
     const state = (orchestrator as any).states.get(String(session.id))
@@ -349,7 +351,7 @@ describe('Orchestrator', () => {
     appendRichTurn(session, 2, 3000)
     session.append('turn/start', { turn: 3 })
     const harness = createHarness()
-    const orchestrator = makeOrchestrator(harness.ctx, guard, { tailTurns: 0 })
+    const orchestrator = makeOrchestrator(harness.ctx, guard)
     orchestrator.attach(harness.ctx)
     await harness.preStep(session)
     const allEvents: any[] = await session.readEvents()
@@ -382,7 +384,6 @@ describe('Orchestrator', () => {
     expect(spans.length).toBeGreaterThan(0)
     const { ctx, preStep } = createHarness()
     const orchestrator = makeOrchestrator(ctx, guard, {
-      tailTurns: 0,
       artifactSource: { list: id => id === String(session.id) ? bricks : [] },
       solverRules: { ...RULES },
     })
@@ -408,7 +409,6 @@ describe('Orchestrator', () => {
     const emitted: PrebakeRequest[] = []
     const { ctx, preStep } = createHarness()
     const orchestrator = makeOrchestrator(ctx, guard, {
-      tailTurns: 0,
       solverRules: { ...RULES },
       onPrebakeRequest: request => { emitted.push(request) },
     })
@@ -431,7 +431,7 @@ describe('Orchestrator', () => {
     const foldEventBefore: any = (await session.readEvents())[Number(fold.seq)]
     session.append('turn/start', { turn: 2 })
     const { ctx, preStep } = createHarness(1_000_000_000)
-    const orchestrator = makeOrchestrator(ctx, guard, { configHash: 'new-config', tailTurns: 0 })
+    const orchestrator = makeOrchestrator(ctx, guard, { configHash: 'new-config' })
     orchestrator.attach(ctx)
     await preStep(session)
     await preStep(session)
@@ -456,7 +456,7 @@ describe('Orchestrator', () => {
     const { session, guard } = await managedSession('orchestrator-usage')
     const rich = appendRichBody(session, 1, 3000)
     const harness = createHarness()
-    const orchestrator = makeOrchestrator(harness.ctx, guard, { tailTurns: 0 })
+    const orchestrator = makeOrchestrator(harness.ctx, guard)
     orchestrator.attach(harness.ctx)
     await harness.preStep(session)
     orchestrator.recordRecall(session, [rich.userSeq])
@@ -508,7 +508,7 @@ describe('Orchestrator', () => {
     const oldFold = await commitLod1Fold({ session, startIndex: 0, endIndex: 3, configHash: 'cfg' })
     appendRichBody(session, 2, 3000)
     const harness = createHarness()
-    const orchestrator = makeOrchestrator(harness.ctx, guard, { tailTurns: 0 })
+    const orchestrator = makeOrchestrator(harness.ctx, guard)
     orchestrator.attach(harness.ctx)
     await harness.preStep(session)
 
@@ -542,7 +542,6 @@ describe('Orchestrator', () => {
     const harness = createHarness()
     let bricks: LodArtifact[] = []
     const orchestrator = makeOrchestrator(harness.ctx, guard, {
-      tailTurns: 0,
       artifactSource: { list: () => bricks },
       solverRules: { ...RULES },
     })

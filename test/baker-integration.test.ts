@@ -66,7 +66,6 @@ describe('Phase 3B end-to-end closed loop', () => {
       configHash: 'cfg',
       guard: fixture.guard,
       logger: ctx.logger,
-      tailTurns: 0,
       solverRules: RULES,
       artifactSource: baker,
       onPrebakeRequest: (request, trigger) => {
@@ -110,7 +109,6 @@ describe('Phase 3B end-to-end closed loop', () => {
         configHash: 'cfg',
         guard: restoredGuard,
         logger: restoredHarness.ctx.logger,
-        tailTurns: 0,
         solverRules: RULES,
         artifactSource: { list: () => [] },
         onPrebakeRequest: (request) => { restoredRequests.push(request) },
@@ -179,7 +177,6 @@ describe('Phase 3B end-to-end closed loop', () => {
       configHash: 'cfg',
       guard: fixture.guard,
       logger: ctx.logger,
-      tailTurns: 0,
       solverRules: RULES,
       artifactSource: baker,
       onPrebakeRequest: (request, trigger) => { void baker.enqueue(request, trigger) },
@@ -214,7 +211,6 @@ describe('Phase 3B end-to-end closed loop', () => {
         configHash: 'cfg',
         guard: forkGuard,
         logger: forkHarness.ctx.logger,
-        tailTurns: 0,
         solverRules: RULES,
         artifactSource: { list: () => [] },
         onPrebakeRequest: (request) => { forkRequests.push(request) },
@@ -274,7 +270,6 @@ describe('Phase 3B end-to-end closed loop', () => {
       configHash: 'cfg',
       guard: fixture.guard,
       logger: ctx.logger,
-      tailTurns: 0,
       solverRules: RULES,
       artifactSource: baker,
       onPrebakeRequest: (request, trigger) => {
@@ -334,7 +329,6 @@ describe('Phase 3B end-to-end closed loop', () => {
       configHash: 'cfg',
       guard,
       logger: ctx.logger,
-      tailTurns: 0,
       solverRules: RULES,
       artifactSource: baker,
       onPrebakeRequest: (request, trigger) => {

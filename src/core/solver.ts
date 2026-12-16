@@ -60,16 +60,10 @@ export interface SolverRules {
   readonly lod2PlusReplaceTokens: number
   /** Global physical emergency ceiling as a fraction of contextWindow. */
   readonly emergencyCeilingRatio: number
-  /** Number of newest closed turns eligible for tail protection. */
-  readonly tailTurns: number
-  /** Maximum cumulative tokens of the protected tail. */
-  readonly tailMaxTokens: number
   /** nonBodyTokens threshold that triggers a hot-prefix turn self-summary. */
   readonly turnSummaryThresholdTokens: number
 }
 
-export const DEFAULT_TAIL_TURNS = 2
-export const DEFAULT_TAIL_MAX_TOKENS = 50_000
 export const DEFAULT_TURN_SUMMARY_THRESHOLD_TOKENS = 50_000
 export const DEFAULT_EMERGENCY_CEILING_RATIO = 0.85
 
@@ -81,8 +75,6 @@ export const DEFAULT_SOLVER_RULES: SolverRules = {
   lod2PlusPrebakeTokens: 35_000,
   lod2PlusReplaceTokens: 50_000,
   emergencyCeilingRatio: DEFAULT_EMERGENCY_CEILING_RATIO,
-  tailTurns: DEFAULT_TAIL_TURNS,
-  tailMaxTokens: DEFAULT_TAIL_MAX_TOKENS,
   turnSummaryThresholdTokens: DEFAULT_TURN_SUMMARY_THRESHOLD_TOKENS,
 }
 
@@ -416,8 +408,6 @@ export function solve(input: SolverInput): SolverDecision {
     || !finiteNonNegative(rules.lod2PlusPrebakeTokens) || rules.lod2PlusPrebakeTokens <= 0
     || !finiteNonNegative(rules.lod2PlusReplaceTokens) || rules.lod2PlusReplaceTokens <= 0
     || !finiteNonNegative(rules.emergencyCeilingRatio) || rules.emergencyCeilingRatio <= 0 || rules.emergencyCeilingRatio > 1
-    || !Number.isSafeInteger(rules.tailTurns) || rules.tailTurns < 0
-    || !finiteNonNegative(rules.tailMaxTokens) || rules.tailMaxTokens <= 0
     || !finiteNonNegative(rules.turnSummaryThresholdTokens)
   ) {
     throw new RangeError('solver: rules must define positive finite per-layer thresholds')

@@ -49,10 +49,6 @@ export interface Config {
   readonly turnSummaryThresholdTokens?: number
   /** Window fraction accepted as the physical emergency ceiling (default 0.85). */
   readonly emergencyCeilingRatio?: number
-  /** Maximum cumulative tokens of the protected tail (default 50_000). */
-  readonly tailMaxTokens?: number
-  /** Number of newest closed turns protected as the tail (default 2). */
-  readonly tailTurns?: number
 }
 
 interface NormalizedConfig {
@@ -69,7 +65,6 @@ const CONFIG_KEYS: ReadonlySet<string> = new Set([
   'lod1PrebakeTokens', 'lod1ReplaceTokens',
   'lod2PlusPrebakeTokens', 'lod2PlusReplaceTokens',
   'turnSummaryThresholdTokens', 'emergencyCeilingRatio',
-  'tailMaxTokens', 'tailTurns',
 ])
 
 function normalizedConfig(config: Config): NormalizedConfig {
@@ -109,10 +104,6 @@ function normalizedConfig(config: Config): NormalizedConfig {
     }
     return value
   }
-  if (config.tailTurns !== undefined
-    && (typeof config.tailTurns !== 'number' || !Number.isSafeInteger(config.tailTurns) || config.tailTurns < 0)) {
-    throw new RangeError('dsh-ctx-lod: tailTurns must be a non-negative integer')
-  }
   if (config.turnSummaryThresholdTokens !== undefined
     && (typeof config.turnSummaryThresholdTokens !== 'number' || !Number.isFinite(config.turnSummaryThresholdTokens)
       || config.turnSummaryThresholdTokens < 0)) {
@@ -134,8 +125,6 @@ function normalizedConfig(config: Config): NormalizedConfig {
     emergencyCeilingRatio: ratio(
       'emergencyCeilingRatio', config.emergencyCeilingRatio, DEFAULT_SOLVER_RULES.emergencyCeilingRatio,
     ),
-    tailTurns: config.tailTurns ?? DEFAULT_SOLVER_RULES.tailTurns,
-    tailMaxTokens: positive('tailMaxTokens', config.tailMaxTokens, DEFAULT_SOLVER_RULES.tailMaxTokens),
   }
   return {
     mode,
@@ -195,8 +184,6 @@ export function apply(ctx: Context, config: Config = {}): void {
     logger: ctx.logger,
     artifactSource: baker,
     brickSource: turnSummarizer,
-    tailTurns: resolvedConfig.rules.tailTurns,
-    tailMaxTokens: resolvedConfig.rules.tailMaxTokens,
     solverRules: resolvedConfig.rules,
     onPrebakeRequest: (request, trigger) => {
       void baker.enqueue(request, trigger)

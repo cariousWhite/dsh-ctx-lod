@@ -17,6 +17,7 @@ import { rawEventText, renderLod1Card } from '../core/lod1.js'
 import { estimateTokens } from '../core/tokens.js'
 import {
   DEFAULT_NON_BODY_SUMMARY_THRESHOLD,
+  SEGMENT_SUMMARY_PROMPT,
   TURN_SUMMARY_PROMPT,
   attachTurnSummaryToLod1Text,
   buildIncrementalTurnSummaryPrompt,
@@ -892,7 +893,7 @@ export class TurnSummarizer implements Lod1BrickSource {
       events,
       endSeq: record.boundarySeq,
       projections: this.projections(),
-      prompt: TURN_SUMMARY_PROMPT,
+      prompt: SEGMENT_SUMMARY_PROMPT,
       purpose: 'ctxlod-turn-summary',
       signal,
       now: this.now,

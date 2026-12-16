@@ -14,12 +14,13 @@ Clean-room LOD context management plugin for DeepSeek Harness (`0.3.0-rc.2`).
 - `lod1.ts`: deterministic frozen card text, boundary-tag escaping, unified raw/card token stats.
 - `commit.ts`: atomic `surfaceOp: replace` commit with complete `sourceEventSeqs`, `form:notice` summary, optimistic surface snapshot and per-session active-fold mutex.
 - `token-calibrator.ts`: three-class weights, image subtraction, sliding median window (`W=7`), clamped route factor `k`, cache/recall telemetry.
-- `solver.ts`: single default recursive LOD mode. Below HWM it is a no-op; at HWM it folds the remaining raw run to one LOD1 card only when that reaches the breathing target, otherwise it consumes every ready higher-level brick covering the leftmost continuous prefix and emits stable pre-bake requests for uncovered bricks.
+- `solver.ts`: SPEC v3 per-layer independent quotas (`LOD0 150k/200k`, `LOD1 75k/100k`, `LOD2+ 35k/50k` per layer) with leftmost same-level prefix selection, zero cross-layer borrowing and the global 85% emergency ceiling.
 - `commit.ts` higher-LOD extension: commits an immutable `LodArtifact` verbatim over exact lower-level own folds with parent provenance; supports `ctxlod-lod2`, `ctxlod-lod3`, and later recursive levels.
-- `orchestrator.ts`: lazy per-session `agent/pre-step` projection, tail/open/fork/[From-Agent]/zoom-heat protection, old-fold immutability, config-hash resync, `lastCachedNodeSeq` anchoring, `llm/stream` typing observation, `assistant/message.usage` calibration, and `ctx_recall` heat updates.
+- `orchestrator.ts`: lazy per-session `agent/pre-step` projection, open/fork/[From-Agent]/zoom-heat protection (tail turn/token pins removed), old-fold immutability, config-hash resync, `lastCachedNodeSeq` anchoring, `llm/stream` typing observation, `assistant/message.usage` calibration, and `ctx_recall` heat updates.
 - `lod2.ts`: pure LOD1→LOD2 and recursive LOD2→LOD3+ input construction; strict directives/summary JSON parsing with fence/truncation handling; deterministic code-generated coverage (spans, `parent_cards` coordinates, image pointers deduped by earliest seq, skill/file index); boundary-tag escaping; frozen semantic header; 85% compression gate.
 - `baker.ts`: silent `ctx.llm.prepareCall` → `prepared.stream` → `BlockAssembler` auxiliary calls with declared `ctxlod-lod2` purpose (no `sessionId`, no `tools`), adapter-whitelisted lowest reasoning effort, canonical single-flight, one-active-call-per-session FIFO, abort on session disposal/plugin unload, bounded exponential retry with provider retry-after and key cooling, and in-memory fallback when sidecar persistence fails.
 - `plugin:ctxlod/artifact`: validated, content-hashed `ignorable: true` sidecar records persisted after the bake gate. Restart/fork projection restores them into `availableArtifacts` and filters any artifact whose parent folds have already been consumed.
+- `templates/`: persistent UTF-8 text files for turn-summary / Segment prompts, LOD2+ prompts and LOD1/LOD2+ card formats; edit and restart DSH, no rebuild needed. See `templates/README.md`.
 
 ## Progressive LOD drill-down
 

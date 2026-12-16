@@ -28,15 +28,13 @@ import {
 import { renderLod1Card, rawEventText } from '../core/lod1.js'
 import {
   DEFAULT_SOLVER_RULES,
-  DEFAULT_TAIL_MAX_TOKENS,
-  DEFAULT_TAIL_TURNS,
   solve,
   type PrebakeRequest,
   type SolverBlock,
   type SolverLod1Brick,
   type SolverRules,
 } from '../core/solver.js'
-import { estimateTokens, weightedTokens } from '../core/tokens.js'
+import { weightedTokens } from '../core/tokens.js'
 import {
   TokenCalibrator,
   type CalibratorTelemetry,
@@ -98,8 +96,6 @@ function intersects(spans: readonly Span[], ranges: readonly Span[]): boolean {
 function readTurnIndex(
   events: readonly SessionEvent[],
   isForkChild: boolean,
-  tailTurns: number,
-  tailMaxTokens = DEFAULT_TAIL_MAX_TOKENS,
   inheritedEventCount = 0,
 ): TurnIndex {
   // Key turns by their durable start seq, not by the loop's numeric label, so
@@ -137,29 +133,6 @@ function readTurnIndex(
   const ordered = [...turns.entries()].sort((a, b) => a[1].startSeq - b[1].startSeq)
   const protectedTurns = new Set<number>()
   if (openTurn !== undefined) protectedTurns.add(openTurn)
-  const closed = ordered.filter(([id, turn]) => turn.endSeq !== undefined && id !== openTurn)
-  if (tailTurns > 0) {
-    let cumulative = 0
-    let protectedCount = 0
-    for (let index = closed.length - 1; index >= 0 && protectedCount < tailTurns; index -= 1) {
-      const [id, turn] = closed[index] as [number, { startSeq: number; endSeq?: number }]
-      let turnTokens = 0
-      for (let seq = turn.startSeq; seq <= (turn.endSeq ?? turn.startSeq); seq += 1) {
-        const item = events[seq]
-        if (item === undefined) continue
-        const type = item.type as string
-        if (type === 'user/message' || type === 'assistant/message' || type === 'tool/result'
-          || type === 'tool/call' || type === 'tool/ptc-dispatch-start' || type === 'tool/ptc-dispatch'
-          || type === 'developer/message' || type === 'system/message') {
-          turnTokens += estimateTokens(rawEventText(item))
-        }
-      }
-      if (cumulative + turnTokens > tailMaxTokens) break
-      cumulative += turnTokens
-      protectedTurns.add(id)
-      protectedCount += 1
-    }
-  }
   if (isForkChild) {
     const firstOwn = ordered.find(([, turn]) => turn.startSeq >= inheritedEventCount)
     if (firstOwn !== undefined) protectedTurns.add(firstOwn[0])
@@ -246,8 +219,6 @@ export interface OrchestratorOptions {
   readonly brickSource?: Lod1BrickSource
   /** Second argument carries the managed session and current step selection for the baker. */
   readonly onPrebakeRequest?: (request: PrebakeRequest, trigger: BakerTrigger) => void
-  readonly tailTurns?: number
-  readonly tailMaxTokens?: number
   readonly solverRules?: Partial<SolverRules>
 }
 
@@ -505,8 +476,6 @@ export class Orchestrator {
   private readonly artifactSource: ArtifactSource
   private readonly brickSource: Lod1BrickSource | undefined
   private readonly onPrebakeRequest: ((request: PrebakeRequest, trigger: BakerTrigger) => void) | undefined
-  private readonly tailTurns: number
-  private readonly tailMaxTokens: number
   private readonly solverRules: Partial<SolverRules> | undefined
   private readonly states = new Map<string, SessionState>()
   private readonly listeners: (() => void)[] = []
@@ -514,14 +483,6 @@ export class Orchestrator {
   private disposed = false
 
   constructor(ctx: Context, options: OrchestratorOptions) {
-    const tailTurns = options.tailTurns ?? options.solverRules?.tailTurns ?? DEFAULT_TAIL_TURNS
-    if (!Number.isInteger(tailTurns) || tailTurns < 0) {
-      throw new RangeError('orchestrator: tailTurns must be a non-negative integer')
-    }
-    const tailMaxTokens = options.tailMaxTokens ?? options.solverRules?.tailMaxTokens ?? DEFAULT_TAIL_MAX_TOKENS
-    if (!finiteNonNegative(tailMaxTokens) || tailMaxTokens <= 0) {
-      throw new RangeError('orchestrator: tailMaxTokens must be a positive finite number')
-    }
     this.ctx = ctx
     this.guard = options.guard
     this.configHash = options.configHash
@@ -530,8 +491,6 @@ export class Orchestrator {
     this.artifactSource = options.artifactSource ?? { list: () => [] }
     this.brickSource = options.brickSource
     this.onPrebakeRequest = options.onPrebakeRequest
-    this.tailTurns = tailTurns
-    this.tailMaxTokens = tailMaxTokens
     this.solverRules = options.solverRules
   }
 
@@ -681,8 +640,6 @@ export class Orchestrator {
     const turnIndex = readTurnIndex(
       events,
       session.header?.isSeeded === true,
-      this.tailTurns,
-      this.tailMaxTokens,
       Number(session.inheritedEventCount ?? 0),
     )
     const brickViews = this.brickSource?.list(session, events) ?? []

@@ -89,8 +89,6 @@ const RULES: SolverRules = {
   lod2PlusPrebakeTokens: 300,
   lod2PlusReplaceTokens: 500,
   emergencyCeilingRatio: 0.85,
-  tailTurns: 0,
-  tailMaxTokens: 50_000,
   turnSummaryThresholdTokens: 50_000,
 }
 

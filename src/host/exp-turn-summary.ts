@@ -27,6 +27,7 @@ import { stripSubagentSettlement } from '../core/transcript.js'
 import { parseToolArgs } from '../core/tools-anchor.js'
 
 import { prefixFingerprint, replayBoundary, type BoundaryReplay } from './hot-prefix.js'
+import { readTemplate } from '../core/text-templates.js'
 export { reconstructToolHistoryAt } from './hot-prefix.js'
 
 export const EXP_TURN_SUMMARY_TOOL_NAME = 'ctx_exp_turn_summary'
@@ -59,34 +60,7 @@ export const EXP_TARGET_FIELDS = [
 ] as const
 
 /** The exact Markdown prompt appended after the selected hot prefix. */
-export const EXP_TURN_SUMMARY_PROMPT = [
-  '[系统内部归档任务——非用户新需求]',
-  '请立即对你刚刚完成的这一轮工作，写一份详尽的中文 Markdown 复盘记录，以便后续上下文压缩后你依然完全掌握本轮全部前因后果。',
-  '',
-  '严格纪律：',
-  '1. 严禁调用任何工具，严禁继续修改代码或执行命令，只输出这份 Markdown 复盘文档。',
-  '2. 不要复述或概括用户的原始需求（用户原话已被完整保留），请专注记录你自己在本轮做了什么。',
-  '3. 不要为了省字数而省略关键技术细节，严禁缩写、泛化或改写任何精确标识符（如文件名、函数/类型名、服务/模型/路由名、配置项、报错码、commit hash 等）。',
-  '',
-  '请严格按以下结构详尽展开：',
-  '',
-  '## 一、本轮工作总览与阶段划分',
-  '- 说明你为了完成本轮任务，整体规划并执行了哪几个主要阶段/步骤。',
-  '',
-  '## 二、分步骤详细经过（按执行顺序逐一写清）',
-  '对每一个主要步骤，分别写清楚以下全部内容：',
-  '- **步骤目标与动作**：这一步要做什么，实际做了什么。',
-  '- **使用的工具与涉及对象**：调用了哪些关键工具，读写或修改了哪些具体文件/接口。',
-  '- **遇到的问题**：排查或验证中遇到了什么具体报错、冲突、评审问题或边界坑。',
-  '- **尝试与测试的方案**：先后测试或对比了哪些方案，结果如何。',
-  '- **最终解决方案**：最后采纳了什么方案，为什么这样改，验证结果是什么。',
-  '- **经验教训**：这一步留给自己的核心经验、避坑点或底层事实。',
-  '',
-  '## 三、其他必须保留的极重要信息',
-  '- 除上述内容外，你认为对后续开发或对话至关重要的任何信息（例如确立的硬性规则、未决事项、遗留问题、关键路径/标识符约定、不能破坏的不变量等），务必一并完整记录。',
-  '',
-  '---',
-].join('\n')
+export const EXP_TURN_SUMMARY_PROMPT = readTemplate('prompts/exp-turn-summary.md')
 
 export interface ExpTurnSummaryArgs {
   readonly turnIndex?: number

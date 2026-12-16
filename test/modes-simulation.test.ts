@@ -33,8 +33,6 @@ const RULES: SolverRules = {
   lod2PlusPrebakeTokens: 5_000,
   lod2PlusReplaceTokens: 8_000,
   emergencyCeilingRatio: 0.85,
-  tailTurns: 2,
-  tailMaxTokens: 50_000,
   turnSummaryThresholdTokens: 50_000,
 }
 
@@ -89,10 +87,9 @@ function simulate(pattern: Pattern, turns: number): SimulationResult {
       zoomHeat: 0,
       turn,
     })
-    const protectedTurns: Span[] = [
-      [(turn - 1) * 100, (turn - 1) * 100 + 9],
-      [turn * 100, turn * 100 + 9],
-    ]
+    // tailTurns/tailMaxTokens were removed: only the still-open current turn
+    // is protected; older closed turns are always quota candidates.
+    const protectedTurns: Span[] = [[turn * 100, turn * 100 + 9]]
     for (const block of blocks) {
       block.protected = overlaps(block.sourceSpans, protectedTurns)
     }

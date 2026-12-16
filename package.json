@@ -16,6 +16,7 @@
   },
   "files": [
     "dist",
+    "templates",
     "cordis.patch.yml",
     "README.md",
     "SPEC.md"

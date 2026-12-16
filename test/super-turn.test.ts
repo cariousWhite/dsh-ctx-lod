@@ -5,6 +5,8 @@ import { SessionGuard } from '../src/host/guard.js'
 import { Orchestrator } from '../src/host/orchestrator.js'
 import { TurnSummarizer } from '../src/host/turn-summarizer.js'
 import {
+  SEGMENT_SUMMARY_PROMPT,
+  TURN_SUMMARY_PROMPT,
   buildLod1BrickView,
   restoredLod1Bricks,
   restoredTurnSegments,
@@ -102,8 +104,6 @@ const RULES_BRANCH_A = {
   lod2PlusPrebakeTokens: 1_000_000,
   lod2PlusReplaceTokens: 1_000_000,
   emergencyCeilingRatio: 0.85,
-  tailTurns: 0,
-  tailMaxTokens: 50_000,
   turnSummaryThresholdTokens: 100,
 }
 
@@ -173,7 +173,6 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       guard,
       logger: harness.ctx.logger,
       brickSource: summarizer,
-      tailTurns: 0,
       solverRules: RULES_BRANCH_A,
     })
     orchestrator.attach(harness.ctx)
@@ -189,6 +188,10 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       expect((fake.calls[0]?.options?.messages as any[]).some(message =>
         JSON.stringify(message).includes('SUPER_USER_INPUT_MARKER'))).toBe(true)
       expect(fake.calls[0]?.options?.purpose).toBe('ctxlod-turn-summary')
+      const segmentPrompt = (fake.calls[0]?.options?.messages as any[]).at(-1)?.content[0].text as string
+      expect(segmentPrompt).toBe(SEGMENT_SUMMARY_PROMPT)
+      expect(segmentPrompt).toContain('当前断点状态（必写）')
+      expect(segmentPrompt).not.toBe(TURN_SUMMARY_PROMPT)
 
       // Push the still-open turn past M0 while Segment_A is still baking.
       const step3 = appendStep(session, 1, 3, 'R'.repeat(1000), 'STEP_THREE_WORK')
@@ -274,7 +277,6 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       guard,
       logger: harness.ctx.logger,
       brickSource: summarizer,
-      tailTurns: 0,
       solverRules: { ...RULES_BRANCH_B, lod0ReplaceTokens: 500 },
     })
     orchestrator.attach(harness.ctx)
@@ -319,6 +321,8 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
     const prompt = (incrementalOptions?.messages as any[])[(incrementalOptions?.messages as any[]).length - 1]
       .content[0].text as string
     expect(prompt).toContain('seq > ' + String(segmentEndSeq))
+    expect(prompt.startsWith(TURN_SUMMARY_PROMPT + '\n\n')).toBe(true)
+    expect(prompt).toContain('分支 B 增量尾段补烤')
     expect(prompt).not.toBe('')
     expect(incrementalOptions?.purpose).toBe('ctxlod-turn-summary')
     expect((incrementalOptions?.messages as any[]).some(message =>
@@ -378,7 +382,6 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
         guard: restoredGuard,
         logger: harness.ctx.logger,
         brickSource: restoredSummarizer,
-        tailTurns: 0,
         solverRules: { ...RULES_BRANCH_A, lod0ReplaceTokens: 500 },
       })
       restoredOrchestrator.attach(harness.ctx)

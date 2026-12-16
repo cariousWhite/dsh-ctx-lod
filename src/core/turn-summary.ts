@@ -21,44 +21,25 @@ import { normalizeSourceSpans } from './spans.js'
 import { estimateTokens } from './tokens.js'
 import { stripSubagentSettlement } from './transcript.js'
 import { parseToolArgs } from './tools-anchor.js'
+import { readTemplate, renderTemplate } from './text-templates.js'
 
 export const DEFAULT_NON_BODY_SUMMARY_THRESHOLD = 50_000
 
-export const TURN_SUMMARY_PROMPT = [
-  '[系统内部归档任务——非用户新需求]',
-  '请立即对你刚刚完成的这一轮工作，写一份详尽的中文 Markdown 复盘记录，以便后续上下文压缩后依然完整掌握本轮全部关键细节。',
-  '',
-  '严格纪律：',
-  '1. 严禁调用任何工具，严禁继续修改代码或执行命令，只输出这份 Markdown 复盘文档。',
-  '2. 不要复述用户的原始需求，也不要复述你已经写在最终回复正文里的内容（二者均已原样保留在 LOD1 中）；请专注记录藏在工具调用、推理和排查过程中的中间细节。',
-  '3. 去重原则：同一条事实、路径、配置、报错或结论全文只写一次，禁止跨章节重复。',
-  '4. 严禁缩写、泛化或改写任何精确标识符（如文件名、函数/类型名、服务/模型/路由名、配置项、报错码、commit hash 等）。',
-  '5. 固定三节结构：`## 一、本轮工作总览与阶段划分` → `## 二、分步骤详细经过`（每步写清目标动作、工具与对象、遇到的问题、尝试的方案、最终解决方案与验证、经验教训）→ `## 三、其他必须保留的极重要信息`（硬规则、不变量、未决事项等）。',
-  '',
-  '请严格按以下三节结构详尽展开：',
-  '',
-  '## 一、本轮工作总览与阶段划分',
-  '- 说明你为了完成本轮任务，整体规划并执行了哪几个主要阶段或步骤。',
-  '',
-  '## 二、分步骤详细经过',
-  '对每一个主要步骤，分别写清楚：',
-  '- **步骤目标与动作**：这一步要做什么，实际做了什么。',
-  '- **使用的工具与涉及对象**：调用了哪些关键工具，读写或修改了哪些具体文件或接口。',
-  '- **遇到的问题**：排查或验证中遇到了什么具体报错、冲突、评审问题或边界坑。',
-  '- **尝试与测试的方案**：先后测试或对比了哪些方案，结果如何。',
-  '- **最终解决方案与验证**：最后采纳了什么方案，为什么这样改，如何验证。',
-  '- **经验教训**：这一步留给自己的核心经验、避坑点或底层事实。',
-  '',
-  '## 三、其他必须保留的极重要信息',
-  '- 除上述内容外，对后续开发或对话至关重要的任何信息（例如确立的硬性规则、未决事项、遗留问题、关键路径或标识符约定、不能破坏的不变量等），务必一并完整记录。',
-].join('\n')
+export const TURN_SUMMARY_PROMPT = readTemplate('prompts/turn-summary.md')
+
+/** Mid-turn Segment_A/B... prompt: continuing work, not a finished turn. */
+export const SEGMENT_SUMMARY_PROMPT = readTemplate('prompts/segment-summary.md')
+
+const INCREMENTAL_TAIL_SUFFIX_TEMPLATE = readTemplate('prompts/incremental-tail-suffix.md')
+const TURN_SUMMARY_ATTACH_TEMPLATE = readTemplate('formats/turn-summary.txt')
 
 /** Prompt for branch-B incremental tail closure: only steps after segmentEndSeq. */
 export function buildIncrementalTurnSummaryPrompt(segmentEndSeq: number, turnEndSeq: number): string {
-  return TURN_SUMMARY_PROMPT
-    + '\n\n【分支 B 增量尾段补烤】前段已经由 Segment_A 复盘并冻结。本次只复盘 seq > '
-    + String(segmentEndSeq) + ' 且 <= ' + String(turnEndSeq)
-    + ' 的新增步骤（绝不重复前段任何内容）；请直接输出只覆盖该尾段的补充 Markdown 复盘，随后会与 Segment_A 按原顺序拼接。'
+  return TURN_SUMMARY_PROMPT + '\n\n' + renderTemplate(
+    INCREMENTAL_TAIL_SUFFIX_TEMPLATE,
+    { segmentEndSeq, turnEndSeq },
+    'prompts/incremental-tail-suffix.md',
+  )
 }
 
 export interface TurnTokenCounts {
@@ -295,10 +276,15 @@ export function attachTurnSummaryToLod1Text(
   const closing = '\n</lod1>'
   if (!cardText.endsWith(closing)) throw new Error('LOD1 card text has no closing </lod1> line')
   const summary = escapeTurnSummaryText(markdown)
+  const wrapped = renderTemplate(
+    TURN_SUMMARY_ATTACH_TEMPLATE,
+    { startSeq, endSeq, markdown: summary },
+    'formats/turn-summary.txt',
+  )
   return cardText.slice(0, -closing.length)
-    + '\n<turn-summary seq="' + String(startSeq) + '..' + String(endSeq) + '">\n'
-    + summary
-    + '\n</turn-summary>\n</lod1>'
+    + '\n'
+    + wrapped
+    + '\n</lod1>'
 }
 
 const TURN_SUMMARY_STATUSES: ReadonlySet<string> = new Set(['not-needed', 'pending', 'ready', 'failed'])

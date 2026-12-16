@@ -81,6 +81,7 @@ describe('Cordis host entry', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
     expect(pkg.engines.dsh).toBe('^0.3.0-rc.2')
     expect(pkg.dsh.bundle.patch).toBe('./cordis.patch.yml')
+    expect(pkg.files).toContain('templates')
     const patch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
     expect(patch).toContain('- id: ctxlod')
     expect(patch).toContain("name: 'dsh-ctx-lod'")
@@ -135,8 +136,6 @@ describe('Cordis host entry', () => {
       lod2PlusReplaceTokens: 50_000,
       turnSummaryThresholdTokens: 50_000,
       emergencyCeilingRatio: 0.85,
-      tailMaxTokens: 50_000,
-      tailTurns: 2,
     })).not.toThrow()
     accepted.ctx.dispose()
     for (const config of [
@@ -149,7 +148,8 @@ describe('Cordis host entry', () => {
       { lod1ReplaceTokens: -1 },
       { lod2PlusPrebakeTokens: Number.NaN },
       { emergencyCeilingRatio: 1.2 },
-      { tailMaxTokens: 0 },
+      { tailMaxTokens: 50_000 },
+      { tailTurns: 2 },
     ]) {
       const rejected = createPluginContext()
       expect(() => apply(rejected.ctx, config as never)).toThrow(RangeError)

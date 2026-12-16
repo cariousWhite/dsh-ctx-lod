@@ -101,6 +101,8 @@
   - 严格纪律：① 严禁调工具/改代码，只输出中文 Markdown；② 不复述用户原话，也**不复述最终回复正文已详述的内容**，专注藏在工具与推理中的中间细节；③ **去重原则**：同一事实/路径/报错/结论全文只写一次，禁止跨章节重复；④ 严禁缩写或改写精确标识符；
   - 三节结构：`## 一、本轮工作总览与阶段划分` → `## 二、分步骤详细经过`（目标动作、工具对象、遇到的问题、尝试的方案、最终方案与验证、经验教训）→ `## 三、其他必须保留的极重要信息`；
   - 若为分支 B 增量尾段补烤，提示词明确限定仅复盘 `seq > segmentEndSeq` 之后的新增步骤，绝不重复前段；
+  - 普通 `turn/end` 使用 `templates/prompts/turn-summary.md`，单轮中途 `step/end` 的 Segment 使用 `templates/prompts/segment-summary.md`（追加“当前断点状态（必写）”并要求写清下一步）；
+  - 提示词与 LOD1/LOD2+ 卡片格式全部持久化为 `templates/` 下的 UTF-8 文本模板，修改后重启生效，无需重新构建；
   - 确定性包裹在 `<turn-summary seq="start..end">...</turn-summary>` 附挂进对应 LOD1 卡片（转义内部 `</lod1>` 与 `</turn-summary>`，准确计入 `cardTokens`）。
 
 ### 4.2 LOD 2 / LOD 3+ 内容规格（三通道 + 常数级轻量指针外壳 ~200~400 token）
@@ -128,8 +130,9 @@
     lod2PlusReplaceTokens: 50_000       # LOD2 及以上每层独立替换线（k >= 2 统一）
     turnSummaryThresholdTokens: 50_000  # 常规轮次（及分支B尾段）触发趁热自总结的非正文阈值
     emergencyCeilingRatio: 0.85         # 全局物理防爆应急底线（不做小窗口配额缩放）
-    tailMaxTokens: 50_000               # LOD0 替换天然保留约 M0 - P0 = 5万新鲜原文热尾（配合保护当前开放步骤/Fork简报）
     enableExpTools: false               # 实验工具默认关闭且不进 configHash
+
+`tailTurns` / `tailMaxTokens` 已废弃并移出配置；最近闭合轮不再额外 Pin，5 万热尾完全由 `M0 - P0` 与前缀截断自然产生。开放轮、Fork 首轮、`[From-Agent]` 轮与 `zoomHeat >= 2` 的保护仍保留。
 
 *(后续如需扩展“缓存命中优先 / 精度优先 / 性能优先”三模式滑块，只需在配置层为上述各层阈值提供预设组，底层工厂、侧车与投影引擎零改动。)*
 

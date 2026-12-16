@@ -532,8 +532,6 @@ describe('Orchestrator + factory timing state machine', () => {
       lod2PlusPrebakeTokens: 1_000_000,
       lod2PlusReplaceTokens: 1_000_000,
       emergencyCeilingRatio: 0.2,
-      tailTurns: 0,
-      tailMaxTokens: 20_000,
       turnSummaryThresholdTokens: 100,
     }
     const summarizer = new TurnSummarizer({ llm: fake as any }, {
@@ -550,8 +548,6 @@ describe('Orchestrator + factory timing state machine', () => {
       guard,
       logger: harness.ctx.logger,
       brickSource: summarizer,
-      tailTurns: 0,
-      tailMaxTokens: 20_000,
       solverRules: rules,
     })
     orchestrator.attach(harness.ctx)
@@ -609,8 +605,6 @@ describe('Orchestrator + factory timing state machine', () => {
       lod2PlusPrebakeTokens: 1_000_000,
       lod2PlusReplaceTokens: 1_000_000,
       emergencyCeilingRatio: 0.2,
-      tailTurns: 0,
-      tailMaxTokens: 20_000,
       turnSummaryThresholdTokens: 100,
     }
     const summarizer = new TurnSummarizer({ llm: fake as any }, {
@@ -626,8 +620,6 @@ describe('Orchestrator + factory timing state machine', () => {
       guard,
       logger: harness.ctx.logger,
       brickSource: summarizer,
-      tailTurns: 0,
-      tailMaxTokens: 20_000,
       solverRules: rules,
     })
     orchestrator.attach(harness.ctx)
