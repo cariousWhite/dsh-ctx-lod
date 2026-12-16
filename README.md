@@ -20,7 +20,7 @@ Clean-room LOD context management plugin for DeepSeek Harness (`0.3.0-rc.2`).
 - `lod2.ts`: pure LOD1→LOD2 and recursive LOD2→LOD3+ input construction; strict directives/summary JSON parsing with fence/truncation handling; deterministic code-generated coverage (spans, `parent_cards` coordinates, image pointers deduped by earliest seq, skill/file index); boundary-tag escaping; frozen semantic header; 85% compression gate.
 - `baker.ts`: silent `ctx.llm.prepareCall` → `prepared.stream` → `BlockAssembler` auxiliary calls with declared `ctxlod-lod2` purpose (no `sessionId`, no `tools`), adapter-whitelisted lowest reasoning effort, canonical single-flight, one-active-call-per-session FIFO, abort on session disposal/plugin unload, bounded exponential retry with provider retry-after and key cooling, and in-memory fallback when sidecar persistence fails.
 - `plugin:ctxlod/artifact`: validated, content-hashed `ignorable: true` sidecar records persisted after the bake gate. Restart/fork projection restores them into `availableArtifacts` and filters any artifact whose parent folds have already been consumed.
-- `templates/`: persistent UTF-8 text files for turn-summary / Segment prompts, LOD2+ prompts and LOD1/LOD2+ card formats; edit and restart DSH, no rebuild needed. See `templates/README.md`.
+- `templates/`: persistent UTF-8 text files for the single unified 4-case self-summary template and its slots, LOD2+ prompts and LOD1/LOD2+ card formats; edit and restart DSH, no rebuild needed. See `templates/README.md`.
 
 ## Progressive LOD drill-down
 

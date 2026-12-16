@@ -100,8 +100,9 @@
   - 实测 485k 单轮达成 **99.90% 缓存命中、44.8s、0 违规调工具**；
   - 严格纪律：① 严禁调工具/改代码，只输出中文 Markdown；② 不复述用户原话，也**不复述最终回复正文已详述的内容**，专注藏在工具与推理中的中间细节；③ **去重原则**：同一事实/路径/报错/结论全文只写一次，禁止跨章节重复；④ 严禁缩写或改写精确标识符；
   - 三节结构：`## 一、本轮工作总览与阶段划分` → `## 二、分步骤详细经过`（目标动作、工具对象、遇到的问题、尝试的方案、最终方案与验证、经验教训）→ `## 三、其他必须保留的极重要信息`；
-  - 若为分支 B 增量尾段补烤，提示词明确限定仅复盘 `seq > segmentEndSeq` 之后的新增步骤，绝不重复前段；
-  - 普通 `turn/end` 使用 `templates/prompts/turn-summary.md`，单轮中途 `step/end` 的 Segment 使用 `templates/prompts/segment-summary.md`（追加“当前断点状态（必写）”并要求写清下一步）；
+  - 若为分支 B 增量尾段补烤，使用统一主模板的 `hasPrev=true / isTurnEnd=true` 场景，仅复盘前段截止锚点之后的新增步骤，绝不重复前段；
+  - 所有自总结共用唯一主模板 `templates/prompts/self-summary.md`，按 `hasPrev` / `isTurnEnd` 两个布尔开关机械拼接四种场景（普通整轮、`Segment_A`、`Segment_B/C…` 中间过渡段、`Tail` 尾段）；
+  - `Segment_B/C…` 与 `Tail` 通过确定性锚点块引用前段最后动作与前段摘要断点，且 `plugin:ctxlod/turn-segment` 以稠密日志区间 `[segmentStartSeq..segmentEndSeq]` 记录，后段 `segmentStartSeq = 前段 segmentEndSeq + 1`（`Segment_A` 为 `userSeq + 1`），零空洞、零重叠；
   - 提示词与 LOD1/LOD2+ 卡片格式全部持久化为 `templates/` 下的 UTF-8 文本模板，修改后重启生效，无需重新构建；
   - 确定性包裹在 `<turn-summary seq="start..end">...</turn-summary>` 附挂进对应 LOD1 卡片（转义内部 `</lod1>` 与 `</turn-summary>`，准确计入 `cardTokens`）。
 

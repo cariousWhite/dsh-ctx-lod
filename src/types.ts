@@ -177,9 +177,17 @@ export interface TurnSegmentRecord {
   readonly turnStartSeq: number
   /** Closed step/end log seq whose surface replay produced this segment prefix. */
   readonly boundarySeq: number
-  /** First surface node after the active turn's [User#seq] input is skipped. */
+  /**
+   * Dense log-seq range of this segment. Segment_A starts at userSeq+1; every
+   * later Segment_B/C... starts at the previous segment's segmentEndSeq+1.
+   */
   readonly segmentStartSeq: number
   readonly segmentEndSeq: number
+  /** First/last surface node seq actually folded into the frozen card. */
+  readonly surfaceStartSeq?: number
+  readonly surfaceEndSeq?: number
+  /** Explicit continuity link: equals the previous segment's segmentEndSeq. */
+  readonly previousSegmentEndSeq?: number
   readonly coveredMinSeq: number
   readonly coveredMaxSeq: number
   /** Effective frozen card text (mechanical while pending, with summary when ready). */

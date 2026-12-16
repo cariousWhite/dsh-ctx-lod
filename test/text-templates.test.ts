@@ -2,7 +2,10 @@ import { describe, expect, it } from 'vitest'
 import {
   SEGMENT_SUMMARY_PROMPT,
   TURN_SUMMARY_PROMPT,
-  buildIncrementalTurnSummaryPrompt,
+  buildPreviousSegmentAnchor,
+  buildSelfSummaryPrompt,
+  describeLastSegmentAction,
+  extractPreviousSummaryAnchor,
 } from '../src/core/turn-summary.js'
 import { readTemplate, renderTemplate, templateFilePath } from '../src/core/text-templates.js'
 import { renderLod1Card } from '../src/core/lod1.js'
@@ -10,38 +13,101 @@ import { renderLod2Artifact } from '../src/core/lod2.js'
 import { planFoldSpan } from '../src/core/spans.js'
 import { textBlock, userEvent } from './fixtures.js'
 
-describe('persistent text templates', () => {
-  it('loads the finalized 1A and 1B prompts from UTF-8 template files', () => {
-    expect(TURN_SUMMARY_PROMPT).toBe(readTemplate('prompts/turn-summary.md'))
-    expect(SEGMENT_SUMMARY_PROMPT).toBe(readTemplate('prompts/segment-summary.md'))
-    expect(TURN_SUMMARY_PROMPT).toContain('供后续上下文压缩后你依然完整掌握本轮全部前因后果')
-    expect(TURN_SUMMARY_PROMPT).toContain('若某项结论或操作指南已在最终回复中详述，只需一句话点名')
-    expect(TURN_SUMMARY_PROMPT).toContain('不要凭空编造未出现在上下文中的 seq 编号')
-    expect(TURN_SUMMARY_PROMPT).toContain('不限字数')
-    expect(TURN_SUMMARY_PROMPT).toContain('不要写“无”')
-    expect(SEGMENT_SUMMARY_PROMPT).toContain('当前这一轮工作尚未结束')
-    expect(SEGMENT_SUMMARY_PROMPT).toContain('## 一、前半段工作总览与阶段划分')
-    expect(SEGMENT_SUMMARY_PROMPT).toContain('## 三、其他必须保留的极重要信息与断点状态')
-    expect(SEGMENT_SUMMARY_PROMPT).toContain('**当前断点状态（必写）**')
-    expect(SEGMENT_SUMMARY_PROMPT).not.toBe(TURN_SUMMARY_PROMPT)
+const ANCHOR = {
+  lastSegmentOps: 'write src/feature.ts (ok)',
+  lastSegmentSummaryAnchor: '已覆盖章节：工作总览 / 新增步骤 / 断点\n- **当前断点状态**：已写到第 3 步，下一步跑回归。',
+}
+
+describe('persistent unified self-summary template', () => {
+  it('builds all four switch combinations from one main template', () => {
+    const noneEnded = buildSelfSummaryPrompt({ hasPrev: false, isTurnEnd: true })
+    const noneOpen = buildSelfSummaryPrompt({ hasPrev: false, isTurnEnd: false })
+    const prevOpen = buildSelfSummaryPrompt({ hasPrev: true, isTurnEnd: false, previousAnchor: ANCHOR })
+    const prevEnded = buildSelfSummaryPrompt({ hasPrev: true, isTurnEnd: true, previousAnchor: ANCHOR })
+
+    expect(TURN_SUMMARY_PROMPT).toBe(noneEnded)
+    expect(SEGMENT_SUMMARY_PROMPT).toBe(noneOpen)
+    for (const prompt of [noneEnded, noneOpen, prevOpen, prevEnded]) {
+      expect(prompt).not.toContain('{{')
+      expect(prompt).toContain('严格纪律：')
+      expect(prompt).toContain('1. 严禁调用任何工具，严禁继续修改代码或执行命令，只输出这份 Markdown 复盘文档。')
+      expect(prompt).toContain('3. 去重原则：同一条事实、路径、配置、报错或结论全文只写一次，禁止跨章节重复罗列。')
+      expect(prompt).toContain('5. 不限字数，以还原关键技术细节与因果脉络为准')
+      expect(prompt).toContain('- **步骤目标与动作**：这一步要做什么，实际做了什么。')
+    }
+    expect(noneEnded).toContain('请立即对你刚刚完成的这一轮工作')
+    expect(noneEnded).toContain('## 工作总览与阶段划分')
+    expect(noneEnded).toContain('## 分步骤详细经过')
+    expect(noneEnded).toContain('## 其他必须保留的极重要信息')
+    expect(noneEnded).not.toContain('当前断点状态')
+    expect(noneEnded).not.toContain('前段复盘截止锚点')
+
+    expect(noneOpen).toContain('当前这一轮工作尚未结束，但已执行了大量步骤')
+    expect(noneOpen).toContain('## 工作总览与阶段划分')
+    expect(noneOpen).toContain('## 其他必须保留的极重要信息与断点状态')
+    expect(noneOpen).toContain('**当前断点状态**')
+    expect(noneOpen).not.toContain('前段复盘截止锚点')
+
+    for (const prompt of [prevOpen, prevEnded]) {
+      expect(prompt).toContain('前段复盘截止锚点（严禁重复复盘此锚点及之前的内容）')
+      expect(prompt).toContain('- 前段最后执行的动作：write src/feature.ts (ok)')
+      expect(prompt).toContain('已覆盖章节：工作总览 / 新增步骤 / 断点')
+      expect(prompt).toContain('## 新增步骤详细经过')
+      expect(prompt).not.toContain('## 工作总览与阶段划分')
+      expect(prompt).toContain('严禁重复前段已写过的步骤、发现、报错或规则')
+    }
+    expect(prevOpen).toContain('当前这一轮工作尚未结束，且前段步骤已经过复盘并冻结')
+    expect(prevOpen).toContain('当前处于什么验证或排查状态')
+    expect(prevOpen).not.toContain('不要复述最终回复正文里的内容')
+    expect(prevEnded).toContain('本轮工作现已结束，前段步骤已经过复盘并冻结')
+    expect(prevEnded).toContain('不要复述最终回复正文里的内容')
+    expect(prevEnded).toContain('## 其他必须保留的极重要信息')
+    expect(prevEnded).not.toContain('## 其他必须保留的极重要信息与断点状态')
+    expect(prevEnded).toContain('对前段断点的最终解决情况')
+
+    expect(() => buildSelfSummaryPrompt({ hasPrev: true, isTurnEnd: false })).toThrow(/requires previousAnchor/)
   })
 
-  it('renders incremental tail prompts and rejects missing placeholders or path escape', () => {
-    const suffix = readTemplate('prompts/incremental-tail-suffix.md')
-    expect(suffix).toContain('{{segmentEndSeq}}')
-    expect(suffix).toContain('{{turnEndSeq}}')
-    const prompt = buildIncrementalTurnSummaryPrompt(1234, 5678)
-    expect(prompt.startsWith(TURN_SUMMARY_PROMPT + '\n\n')).toBe(true)
-    expect(prompt).toContain('seq > 1234 且 <= 5678')
-    expect(prompt).not.toContain('{{')
+  it('extracts a deterministic previous anchor and last action without model help', () => {
+    const summary = [
+      '## 一、工作总览与阶段划分',
+      '- 完成 A。',
+      '## 二、新增步骤详细经过',
+      '- 细节。',
+      '## 三、其他必须保留的极重要信息与断点状态',
+      '- **当前断点状态**：已完成步骤 A，下一步执行 B。',
+      '- 其他规则：保留 0.85。',
+    ].join('\n')
+    const anchor = extractPreviousSummaryAnchor(summary)
+    expect(anchor).toContain('已覆盖章节：一、工作总览与阶段划分 / 二、新增步骤详细经过 / 三、其他必须保留的极重要信息与断点状态')
+    expect(anchor).toContain('**当前断点状态**：已完成步骤 A，下一步执行 B。')
+    expect(anchor).not.toContain('完成 A。')
+    expect(extractPreviousSummaryAnchor(undefined)).toContain('前段摘要文本不可用')
+
+    const events: any[] = []
+    events[10] = userEvent(10, 'task')
+    events[11] = {
+      seq: 11, time: 0, type: 'tool/call',
+      data: { turn: 1, step: 1, callId: 'c1', name: 'write', arguments: JSON.stringify({ description: 'update feature', file_path: 'src/feature.ts' }) },
+    }
+    events[12] = {
+      seq: 12, time: 0, type: 'assistant/message',
+      data: { message: { role: 'assistant', content: [textBlock('progress: next verify')], source: { kind: 'model', provider: 'p', model: 'm' } } },
+    }
+    expect(describeLastSegmentAction(events, { coveredMinSeq: 10, coveredMaxSeq: 12 })).toContain('assistant 输出：progress: next verify')
+    expect(describeLastSegmentAction(events, { coveredMinSeq: 10, coveredMaxSeq: 11 })).toContain('write')
+    const full = buildPreviousSegmentAnchor(events, { coveredMinSeq: 10, coveredMaxSeq: 12, summaryMarkdown: summary })
+    expect(full.lastSegmentOps).toContain('progress: next verify')
+    expect(full.lastSegmentSummaryAnchor).toContain('当前断点状态')
+  })
+
+  it('rejects missing placeholders or template path escape and renders LOD formats without unresolved slots', () => {
     expect(() => renderTemplate('x {{missing}}', {})).toThrow(/missing a value/)
     expect(renderTemplate('{{a}}-{{b}}', { a: 'A', b: 'B' })).toBe('A-B')
-    // Values are single-pass: a replacement is never interpreted as a placeholder.
     expect(renderTemplate('{{a}}', { a: '{{b}}', b: 'nope' })).toBe('{{b}}')
     expect(() => templateFilePath('../outside.txt')).toThrow(/invalid template path/)
-  })
+    expect(readTemplate('prompts/self-summary.md')).toContain('{{scopeOpening}}')
 
-  it('renders LOD1 and LOD2+ cards without unresolved placeholders from editable format files', () => {
     const events: any[] = [
       userEvent(0, 'template test body ' + 'detail '.repeat(400)),
     ]

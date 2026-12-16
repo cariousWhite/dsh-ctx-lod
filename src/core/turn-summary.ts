@@ -20,26 +20,161 @@ import {
 import { normalizeSourceSpans } from './spans.js'
 import { estimateTokens } from './tokens.js'
 import { stripSubagentSettlement } from './transcript.js'
-import { parseToolArgs } from './tools-anchor.js'
+import { parseToolArgs, signatureOf } from './tools-anchor.js'
 import { readTemplate, renderTemplate } from './text-templates.js'
 
 export const DEFAULT_NON_BODY_SUMMARY_THRESHOLD = 50_000
 
-export const TURN_SUMMARY_PROMPT = readTemplate('prompts/turn-summary.md')
-
-/** Mid-turn Segment_A/B... prompt: continuing work, not a finished turn. */
-export const SEGMENT_SUMMARY_PROMPT = readTemplate('prompts/segment-summary.md')
-
-const INCREMENTAL_TAIL_SUFFIX_TEMPLATE = readTemplate('prompts/incremental-tail-suffix.md')
+const SELF_SUMMARY_TEMPLATE = readTemplate('prompts/self-summary.md')
+const SELF_SUMMARY_ANCHOR_TEMPLATE = readTemplate('prompts/self-summary-anchor.md')
+const SELF_SUMMARY_SLOT_DIR = 'prompts/self-summary-slots/'
 const TURN_SUMMARY_ATTACH_TEMPLATE = readTemplate('formats/turn-summary.txt')
+const selfSummarySlotCache = new Map<string, string>()
 
-/** Prompt for branch-B incremental tail closure: only steps after segmentEndSeq. */
-export function buildIncrementalTurnSummaryPrompt(segmentEndSeq: number, turnEndSeq: number): string {
-  return TURN_SUMMARY_PROMPT + '\n\n' + renderTemplate(
-    INCREMENTAL_TAIL_SUFFIX_TEMPLATE,
-    { segmentEndSeq, turnEndSeq },
-    'prompts/incremental-tail-suffix.md',
+function selfSummarySlot(name: string): string {
+  let value = selfSummarySlotCache.get(name)
+  if (value === undefined) {
+    value = readTemplate(SELF_SUMMARY_SLOT_DIR + name)
+    selfSummarySlotCache.set(name, value)
+  }
+  return value
+}
+
+export interface PreviousSegmentAnchor {
+  readonly lastSegmentOps: string
+  readonly lastSegmentSummaryAnchor: string
+}
+
+export interface SelfSummaryPromptInput {
+  /** True for Segment_B/C... and for the branch-B tail after a previous segment. */
+  readonly hasPrev: boolean
+  /** True for regular turn-end summaries and branch-B incremental tail summaries. */
+  readonly isTurnEnd: boolean
+  /** Required when hasPrev is true; ignored otherwise. */
+  readonly previousAnchor?: PreviousSegmentAnchor
+}
+
+/**
+ * One unified self-summary template for all 4 cases:
+ * (no prev | has prev) x (turn still open | turn ended).
+ */
+export function buildSelfSummaryPrompt(input: SelfSummaryPromptInput): string {
+  const caseKey = input.hasPrev
+    ? (input.isTurnEnd ? 'prev-ended' : 'prev-open')
+    : (input.isTurnEnd ? 'none-ended' : 'none-open')
+  let previousAnchorBlock = ''
+  if (input.hasPrev) {
+    if (input.previousAnchor === undefined) {
+      throw new Error('dsh-ctx-lod: buildSelfSummaryPrompt requires previousAnchor when hasPrev is true')
+    }
+    previousAnchorBlock = renderTemplate(
+      SELF_SUMMARY_ANCHOR_TEMPLATE,
+      {
+        lastSegmentOps: input.previousAnchor.lastSegmentOps,
+        lastSegmentSummaryAnchor: input.previousAnchor.lastSegmentSummaryAnchor,
+      },
+      'prompts/self-summary-anchor.md',
+    ) + '\n'
+  }
+  const overviewSection = input.hasPrev ? '' : selfSummarySlot('overview-none.md') + '\n'
+  const closingHeading = selfSummarySlot(
+    input.isTurnEnd ? 'closing-heading-ended.txt' : 'closing-heading-open.txt',
   )
+  const closingInstructions = selfSummarySlot(
+    input.isTurnEnd ? 'closing-ended.md' : 'closing-open.md',
+  )
+  return renderTemplate(SELF_SUMMARY_TEMPLATE, {
+    scopeOpening: selfSummarySlot('scope-' + caseKey + '.md'),
+    previousAnchorBlock,
+    noRepeatRule: selfSummarySlot('no-repeat-' + caseKey + '.md'),
+    overviewSection,
+    stepsHeading: selfSummarySlot(input.hasPrev ? 'steps-prev.txt' : 'steps-none.txt'),
+    closingHeading,
+    closingInstructions,
+  }, 'prompts/self-summary.md')
+}
+
+/** Compatibility aliases generated from the single unified template (no duplicated body). */
+export const TURN_SUMMARY_PROMPT = buildSelfSummaryPrompt({ hasPrev: false, isTurnEnd: true })
+export const SEGMENT_SUMMARY_PROMPT = buildSelfSummaryPrompt({ hasPrev: false, isTurnEnd: false })
+
+/** Extract a compact deterministic anchor from a previous segment's Markdown. */
+export function extractPreviousSummaryAnchor(summaryMarkdown: string | undefined): string {
+  if (summaryMarkdown === undefined || summaryMarkdown.trim().length === 0) {
+    return '（前段摘要文本不可用；请依据已冻结的前段卡片与最后执行动作继续，不要重复前段）'
+  }
+  const normalized = summaryMarkdown.replace(/\r\n/g, '\n').trim()
+  const lines = normalized.split('\n')
+  const headings = lines
+    .filter(line => /^##\s+/.test(line))
+    .map(line => line.replace(/^##\s+/, '').trim())
+    .filter(title => title.length > 0)
+  let anchor = ''
+  const breakpointIndex = lines.findIndex(line => line.includes('当前断点状态'))
+  if (breakpointIndex >= 0) {
+    let endIndex = breakpointIndex + 1
+    while (endIndex < lines.length) {
+      const line = lines[endIndex] as string
+      if (line.trim().length === 0 || /^##\s+/.test(line) || /^-\s+/.test(line)) break
+      endIndex += 1
+    }
+    anchor = lines.slice(breakpointIndex, endIndex).join('\n').trim()
+  }
+  if (anchor.length === 0) {
+    let lastHeading = -1
+    for (let index = lines.length - 1; index >= 0; index -= 1) {
+      if (/^##\s+/.test(lines[index] as string)) { lastHeading = index; break }
+    }
+    anchor = (lastHeading >= 0 ? lines.slice(lastHeading).join('\n') : normalized).trim()
+  }
+  const MAX_ANCHOR_CHARS = 3000
+  if (anchor.length > MAX_ANCHOR_CHARS) anchor = anchor.slice(0, MAX_ANCHOR_CHARS) + '…'
+  return '已覆盖章节：' + (headings.length > 0 ? headings.join(' / ') : '（无章节标题）') + '\n' + anchor
+}
+
+/** Deterministic "last action" anchor from a previous segment's covered events. */
+export function describeLastSegmentAction(
+  events: readonly SessionEvent[],
+  record: Pick<TurnSegmentRecord, 'coveredMinSeq' | 'coveredMaxSeq'>,
+): string {
+  const first = Math.max(0, Math.trunc(record.coveredMinSeq))
+  const last = Math.min(events.length - 1, Math.trunc(record.coveredMaxSeq))
+  for (let seq = last; seq >= first; seq -= 1) {
+    const event = events[seq]
+    if (event === undefined) continue
+    if (event.type === 'tool/call' || (event.type as string) === 'tool/ptc-dispatch-start') {
+      const data = event.data as unknown
+      if (!isRecord(data)) continue
+      const name = typeof data.name === 'string' && data.name.length > 0 ? data.name : 'tool'
+      const signature = signatureOf(name, data.arguments)
+      if (signature.trim().length > 0) return signature
+    }
+    if (event.type === 'assistant/message') {
+      const data = event.data as unknown
+      if (!isRecord(data) || !isRecord(data.message) || !Array.isArray(data.message.content)) continue
+      const text = data.message.content
+        .filter((block): block is Record<string, unknown> => isRecord(block) && block.type === 'text' && typeof block.text === 'string')
+        .map(block => String(block.text))
+        .join('\n')
+        .replace(/\s+/g, ' ')
+        .trim()
+      if (text.length > 0) {
+        const clipped = text.length > 180 ? text.slice(0, 180) + '…' : text
+        return 'assistant 输出：' + clipped
+      }
+    }
+  }
+  return '（无可用动作记录）'
+}
+
+export function buildPreviousSegmentAnchor(
+  events: readonly SessionEvent[],
+  previous: Pick<TurnSegmentRecord, 'coveredMinSeq' | 'coveredMaxSeq' | 'summaryMarkdown'>,
+): PreviousSegmentAnchor {
+  return {
+    lastSegmentOps: describeLastSegmentAction(events, previous),
+    lastSegmentSummaryAnchor: extractPreviousSummaryAnchor(previous.summaryMarkdown),
+  }
 }
 
 export interface TurnTokenCounts {
@@ -433,6 +568,14 @@ export function parseTurnSegmentRecord(value: unknown): TurnSegmentRecord | unde
     || !nonNegativeInteger(value.coveredMinSeq) || !nonNegativeInteger(value.coveredMaxSeq)) return undefined
   if (value.turnStartSeq > value.segmentStartSeq || value.segmentStartSeq > value.segmentEndSeq) return undefined
   if (value.coveredMinSeq > value.coveredMaxSeq || value.boundarySeq < value.segmentEndSeq) return undefined
+  if (value.coveredMinSeq < value.segmentStartSeq || value.coveredMaxSeq > value.segmentEndSeq) return undefined
+  if (value.surfaceStartSeq !== undefined && !nonNegativeInteger(value.surfaceStartSeq)) return undefined
+  if (value.surfaceEndSeq !== undefined && !nonNegativeInteger(value.surfaceEndSeq)) return undefined
+  if (value.previousSegmentEndSeq !== undefined && !nonNegativeInteger(value.previousSegmentEndSeq)) return undefined
+  const surfaceStartSeq = value.surfaceStartSeq === undefined ? value.segmentStartSeq : value.surfaceStartSeq
+  const surfaceEndSeq = value.surfaceEndSeq === undefined ? value.segmentEndSeq : value.surfaceEndSeq
+  if (surfaceStartSeq > surfaceEndSeq || surfaceStartSeq < value.segmentStartSeq || surfaceEndSeq > value.segmentEndSeq) return undefined
+  if (value.previousSegmentEndSeq !== undefined && value.previousSegmentEndSeq >= value.segmentStartSeq) return undefined
   if (value.status !== 'pending' && value.status !== 'ready' && value.status !== 'failed') return undefined
   if (typeof value.text !== 'string' || value.text.trim().length === 0) return undefined
   if (typeof value.contentHash !== 'string' || value.contentHash !== sha256Text(value.text)) return undefined
@@ -478,6 +621,9 @@ export function parseTurnSegmentRecord(value: unknown): TurnSegmentRecord | unde
     boundarySeq: value.boundarySeq,
     segmentStartSeq: value.segmentStartSeq,
     segmentEndSeq: value.segmentEndSeq,
+    surfaceStartSeq,
+    surfaceEndSeq,
+    ...(value.previousSegmentEndSeq === undefined ? {} : { previousSegmentEndSeq: value.previousSegmentEndSeq }),
     coveredMinSeq: value.coveredMinSeq,
     coveredMaxSeq: value.coveredMaxSeq,
     text: value.text,

@@ -17,11 +17,10 @@ import { rawEventText, renderLod1Card } from '../core/lod1.js'
 import { estimateTokens } from '../core/tokens.js'
 import {
   DEFAULT_NON_BODY_SUMMARY_THRESHOLD,
-  SEGMENT_SUMMARY_PROMPT,
-  TURN_SUMMARY_PROMPT,
   attachTurnSummaryToLod1Text,
-  buildIncrementalTurnSummaryPrompt,
   buildLod1BrickView,
+  buildPreviousSegmentAnchor,
+  buildSelfSummaryPrompt,
   measureTurnNonBodyTokens,
   parseTurnSegmentRecord,
   parseTurnSummaryRecord,
@@ -421,8 +420,13 @@ export class TurnSummarizer implements Lod1BrickSource {
       schemaVersion: 1,
       turnStartSeq: open.startSeq,
       boundarySeq: endSeq,
-      segmentStartSeq: surfaceNodes[plan.startIndex] as number,
-      segmentEndSeq: surfaceNodes[plan.endIndex] as number,
+      // Dense, gap-free log range: Segment_A starts at userSeq+1; Segment_B/C
+      // starts at the previous segment's segmentEndSeq+1.
+      segmentStartSeq: previousBoundary + 1,
+      segmentEndSeq: endSeq,
+      surfaceStartSeq: surfaceNodes[plan.startIndex] as number,
+      surfaceEndSeq: surfaceNodes[plan.endIndex] as number,
+      ...(latest === undefined ? {} : { previousSegmentEndSeq: latest.record.segmentEndSeq }),
       coveredMinSeq: plan.coveredMinSeq,
       coveredMaxSeq: plan.coveredMaxSeq,
       text: card.text,
@@ -615,14 +619,16 @@ export class TurnSummarizer implements Lod1BrickSource {
     state.bricks.set(turnKey(range.startSeq, range.endSeq), brick)
 
     try {
-      this.ensurePendingSegmentJob(state, session, lastSegment)
-      if (lastSegment.completion !== undefined) {
-        await lastSegment.completion
+      for (const segment of segments) this.ensurePendingSegmentJob(state, session, segment)
+      for (const segment of segments) {
+        if (segment.completion !== undefined) await segment.completion
       }
       if (this.disposed) return
-      const segmentMarkdown = lastSegment.record.status === 'ready'
-        ? lastSegment.record.summaryMarkdown
-        : undefined
+      // Preserve every frozen segment summary in timeline order (Segment_A,
+      // Segment_B, Segment_C...) before appending the final tail closure.
+      const segmentMarkdowns = segments
+        .map(segment => segment.record.status === 'ready' ? segment.record.summaryMarkdown : undefined)
+        .filter((markdown): markdown is string => markdown !== undefined && markdown.trim().length > 0)
       const finalAssistant = lastAssistantSeq(events, range.startSeq, range.endSeq)
       const tailStart = lastSegment.record.segmentEndSeq + 1
       const tailEnd = finalAssistant !== null && finalAssistant > lastSegment.record.segmentEndSeq
@@ -635,12 +641,17 @@ export class TurnSummarizer implements Lod1BrickSource {
       let tailRoute: TurnSummaryRecord['route']
       if (tailMeasurement.nonBodyTokens > this.thresholdTokens) {
         const controller = new AbortController()
+        const tailPrompt = buildSelfSummaryPrompt({
+          hasPrev: true,
+          isTurnEnd: true,
+          previousAnchor: buildPreviousSegmentAnchor(events, lastSegment.record),
+        })
         const result = await runHotPrefixSummary({
           llm: this.llm,
           events,
           endSeq: range.endSeq,
           projections: this.projections(),
-          prompt: buildIncrementalTurnSummaryPrompt(lastSegment.record.segmentEndSeq, range.endSeq),
+          prompt: tailPrompt,
           purpose: 'ctxlod-turn-summary',
           signal: controller.signal,
           now: this.now,
@@ -653,7 +664,7 @@ export class TurnSummarizer implements Lod1BrickSource {
         if (result.route !== undefined) tailRoute = { provider: result.route.provider, model: result.route.model }
       }
       const combined = validateTurnSummaryMarkdown(
-        [segmentMarkdown, tailMarkdown].filter((part): part is string => part !== undefined).join('\n\n'),
+        [...segmentMarkdowns, ...(tailMarkdown === undefined ? [] : [tailMarkdown])].join('\n\n'),
       )
       if (combined === undefined) throw new Error('super-turn closure has no summary Markdown')
       const usage = tailUsage ?? lastSegment.record.usage
@@ -736,12 +747,14 @@ export class TurnSummarizer implements Lod1BrickSource {
       if (record.status !== 'ready' || record.summaryMarkdown === undefined) continue
       if (!isTurnOpen(events, record.turnStartSeq)) continue
       if (segmentApplied(events, surface, record)) continue
-      if (!surface.includes(record.segmentStartSeq) || !surface.includes(record.segmentEndSeq)) continue
+      const surfaceStart = record.surfaceStartSeq ?? record.coveredMinSeq
+      const surfaceEnd = record.surfaceEndSeq ?? record.coveredMaxSeq
+      if (!surface.includes(surfaceStart) || !surface.includes(surfaceEnd)) continue
       result.push({
         key: segmentKey(record.turnStartSeq, record.segmentStartSeq, record.segmentEndSeq),
         turnStartSeq: record.turnStartSeq,
-        startSeq: record.segmentStartSeq,
-        endSeq: record.segmentEndSeq,
+        startSeq: surfaceStart,
+        endSeq: surfaceEnd,
         sourceSpans: record.sourceSpans,
         text: record.text,
         rawTokens: record.rawTokens,
@@ -847,7 +860,7 @@ export class TurnSummarizer implements Lod1BrickSource {
       events,
       endSeq: job.brick.record.turnEndSeq,
       projections: this.projections(),
-      prompt: TURN_SUMMARY_PROMPT,
+      prompt: buildSelfSummaryPrompt({ hasPrev: false, isTurnEnd: true }),
       purpose: 'ctxlod-turn-summary',
       signal,
       now: this.now,
@@ -888,12 +901,24 @@ export class TurnSummarizer implements Lod1BrickSource {
     const record = job.record
     const events = await job.session.readEvents()
     signal.throwIfAborted()
+    const previous = restoredTurnSegments(events)
+      .filter(segment => segment.turnStartSeq === record.turnStartSeq
+        && segment.segmentEndSeq < record.segmentStartSeq)
+      .sort((a, b) => a.segmentEndSeq - b.segmentEndSeq)
+      .at(-1)
+    const prompt = buildSelfSummaryPrompt({
+      hasPrev: previous !== undefined,
+      isTurnEnd: false,
+      ...(previous === undefined ? {} : {
+        previousAnchor: buildPreviousSegmentAnchor(events, previous),
+      }),
+    })
     const result = await runHotPrefixSummary({
       llm: this.llm,
       events,
       endSeq: record.boundarySeq,
       projections: this.projections(),
-      prompt: SEGMENT_SUMMARY_PROMPT,
+      prompt,
       purpose: 'ctxlod-turn-summary',
       signal,
       now: this.now,

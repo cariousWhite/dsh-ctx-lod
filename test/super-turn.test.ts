@@ -190,7 +190,8 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       expect(fake.calls[0]?.options?.purpose).toBe('ctxlod-turn-summary')
       const segmentPrompt = (fake.calls[0]?.options?.messages as any[]).at(-1)?.content[0].text as string
       expect(segmentPrompt).toBe(SEGMENT_SUMMARY_PROMPT)
-      expect(segmentPrompt).toContain('当前断点状态（必写）')
+      expect(segmentPrompt).toContain('**当前断点状态**')
+      expect(segmentPrompt).toContain('当前这一轮工作尚未结束')
       expect(segmentPrompt).not.toBe(TURN_SUMMARY_PROMPT)
 
       // Push the still-open turn past M0 while Segment_A is still baking.
@@ -222,6 +223,126 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       expect(sha256Json(restored.session.deriveMessages())).toBe(hash)
       expect(fake.calls).toHaveLength(1)
       expect(card.data.source.hasTurnSummary).toBe(true)
+    } finally {
+      orchestrator.dispose()
+      summarizer.dispose()
+    }
+  })
+
+  it('chains Segment_A -> Segment_B with dense endSeq+1 ranges and closes Tail with all summaries in order', async () => {
+    const { session, guard } = await managed('super-multi-segment')
+    const segA = '## 一、本轮工作总览与阶段划分\nSEGMENT_A_MARKDOWN\n## 三、其他必须保留的极重要信息与断点状态\n- **当前断点状态**：A_DONE_NEXT_B'
+    const segB = '## 一、前半段工作总览与阶段划分\nSEGMENT_B_MARKDOWN\n## 三、其他必须保留的极重要信息与断点状态\n- **当前断点状态**：B_DONE_NEXT_TAIL'
+    const tail = '## 二、分步骤详细经过\nTAIL_MARKDOWN_MULTI'
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* (index: number) {
+        const markdown = [segA, segB, tail][index] ?? tail
+        for (const chunk of successChunks(markdown)) yield chunk
+      },
+    })
+    const harness = createHarness(fake, 10_000)
+    const summarizer = new TurnSummarizer({ llm: fake }, {
+      guard,
+      configHash: 'cfg',
+      logger: harness.ctx.logger,
+      thresholdTokens: 100,
+      lod0PrebakeTokens: 400,
+      maxRetries: 0,
+    })
+    const orchestrator = new Orchestrator(harness.ctx, {
+      configHash: 'cfg',
+      guard,
+      logger: harness.ctx.logger,
+      brickSource: summarizer,
+      solverRules: RULES_BRANCH_A,
+    })
+    orchestrator.attach(harness.ctx)
+    try {
+      session.append('turn/start', { turn: 1 } as any)
+      const user = appendUserMessage(session, 'SUPER_USER_INPUT_MARKER')
+      appendHeader(session)
+      const step1 = appendStep(session, 1, 1, 'R'.repeat(1000), 'STEP_ONE_WORK')
+      const step2 = appendStep(session, 1, 2, 'R'.repeat(1000), 'STEP_TWO_WORK')
+      const ev2 = await session.readEvents()
+      await summarizer.handleStepEnd(session, ev2[step2.endSeq] as any)
+      await waitFor(async () => restoredTurnSegments(await session.readEvents()).some(seg => seg.status === 'ready'))
+      expect(fake.calls).toHaveLength(1)
+
+      // Apply Segment_A at M0.
+      const step3 = appendStep(session, 1, 3, 'R'.repeat(1000), 'STEP_THREE_WORK')
+      await harness.preStep(session)
+      let events = await session.readEvents()
+      expect(events.filter(event => event.data?.source?.kind === 'ctxlod-lod1')).toHaveLength(1)
+      let segments = restoredTurnSegments(events)
+      const a = segments[0]!
+      expect(a.segmentStartSeq).toBe(Number(user.seq) + 1)
+      expect(a.segmentEndSeq).toBe(step2.endSeq)
+      expect(a.boundarySeq).toBe(step2.endSeq)
+      expect(a.previousSegmentEndSeq).toBeUndefined()
+      expect(a.surfaceStartSeq).toBe(step1.assistantSeq)
+      expect(a.surfaceEndSeq).toBe(step2.assistantSeq)
+
+      // Append step 4: the tail after Segment_A crosses P0 again -> Segment_B.
+      const step4 = appendStep(session, 1, 4, 'R'.repeat(1000), 'STEP_FOUR_WORK')
+      const ev4 = await session.readEvents()
+      await summarizer.handleStepEnd(session, ev4[step4.endSeq] as any)
+      await waitFor(() => fake.calls.length === 2)
+      await waitFor(async () => restoredTurnSegments(await session.readEvents()).some(seg =>
+        seg.segmentEndSeq === step4.endSeq && seg.status === 'ready'))
+      events = await session.readEvents()
+      segments = restoredTurnSegments(events)
+      const b = segments.find(seg => seg.segmentEndSeq === step4.endSeq)!
+      expect(b.segmentStartSeq).toBe(a.segmentEndSeq + 1)
+      expect(b.segmentEndSeq).toBe(step4.endSeq)
+      expect(b.previousSegmentEndSeq).toBe(a.segmentEndSeq)
+      expect(b.boundarySeq).toBe(step4.endSeq)
+      expect(b.surfaceStartSeq).toBe(step3.assistantSeq)
+      expect(b.surfaceEndSeq).toBe(step4.assistantSeq)
+      const bPrompt = (fake.calls[1]?.options?.messages as any[]).at(-1)?.content[0].text as string
+      expect(bPrompt).toContain('前段复盘截止锚点')
+      expect(bPrompt).toContain('当前这一轮工作尚未结束，且前段步骤已经过复盘并冻结')
+      expect(bPrompt).toContain('## 新增步骤详细经过')
+      expect(bPrompt).toContain('A_DONE_NEXT_B')
+      expect(bPrompt).toContain('前段最后执行的动作：assistant 输出：STEP_TWO_WORK')
+      expect(bPrompt).not.toContain('## 工作总览与阶段划分')
+
+      // Apply Segment_B at M0, then close the turn with a heavy tail.
+      const step5 = appendStep(session, 1, 5, 'R'.repeat(1000), 'STEP_FIVE_WORK')
+      await harness.preStep(session)
+      const cards = (await session.readEvents()).filter(event => event.data?.source?.kind === 'ctxlod-lod1')
+      expect(cards).toHaveLength(2)
+      const finalAssistant = appendAssistantMessage(session, 'FINAL_REPLY_MULTI')
+      const turnEnd = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } } as any)
+      await summarizer.handleTurnEnd(session, turnEnd)
+      expect(fake.calls).toHaveLength(3)
+      const tailPrompt = (fake.calls[2]?.options?.messages as any[]).at(-1)?.content[0].text as string
+      expect(tailPrompt).toContain('前段复盘截止锚点')
+      expect(tailPrompt).toContain('本轮工作现已结束，前段步骤已经过复盘并冻结')
+      expect(tailPrompt).toContain('B_DONE_NEXT_TAIL')
+      expect(tailPrompt).toContain('前段最后执行的动作：assistant 输出：STEP_FOUR_WORK')
+      expect(tailPrompt).toContain('不要复述最终回复正文里的内容')
+
+      events = await session.readEvents()
+      segments = restoredTurnSegments(events)
+      expect(segments.map(seg => seg.segmentStartSeq)).toEqual([Number(user.seq) + 1, a.segmentEndSeq + 1])
+      for (let index = 1; index < segments.length; index += 1) {
+        expect(segments[index]!.segmentStartSeq).toBe(segments[index - 1]!.segmentEndSeq + 1)
+        expect(segments[index]!.previousSegmentEndSeq).toBe(segments[index - 1]!.segmentEndSeq)
+      }
+      const summary = [...restoredTurnSummaries(events).values()][0]!
+      expect(summary.summaryMarkdown).toBe([segA, segB, tail].join('\n\n'))
+      expect(summary.turnStartSeq).toBe(1)
+      expect(summary.turnEndSeq).toBe(Number(turnEnd.seq))
+      expect(summary.summaryMarkdown.indexOf('SEGMENT_A_MARKDOWN')).toBeLessThan(
+        summary.summaryMarkdown.indexOf('SEGMENT_B_MARKDOWN'))
+      expect(summary.summaryMarkdown.indexOf('SEGMENT_B_MARKDOWN')).toBeLessThan(
+        summary.summaryMarkdown.indexOf('TAIL_MARKDOWN_MULTI'))
+      expect(Number(finalAssistant.seq)).toBeGreaterThan(step5.assistantSeq)
+      expect(turnEnd.seq).toBeGreaterThan(0)
+      // Frozen bytes still replay identically after restart/fork.
+      const hash = sha256Json(session.deriveMessages())
+      expect(sha256Json(restoreRealSession('super-multi-segment', events).session.deriveMessages())).toBe(hash)
     } finally {
       orchestrator.dispose()
       summarizer.dispose()
@@ -301,7 +422,7 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
     }
   })
 
-  it('closes a heavy tail (>50k) with one incremental hot-prefix call for seq > segmentEnd only and combines summaries in order', async () => {
+  it('closes a heavy tail (>50k) with one unified hasPrev+isTurnEnd call and combines all summaries in order', async () => {
     const { session, guard } = await managed('super-branch-b-heavy')
     const fake = createFakeLlm({
       efforts: [],
@@ -320,9 +441,12 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
     const incrementalOptions = fake.calls[1]?.options
     const prompt = (incrementalOptions?.messages as any[])[(incrementalOptions?.messages as any[]).length - 1]
       .content[0].text as string
-    expect(prompt).toContain('seq > ' + String(segmentEndSeq))
-    expect(prompt.startsWith(TURN_SUMMARY_PROMPT + '\n\n')).toBe(true)
-    expect(prompt).toContain('分支 B 增量尾段补烤')
+    expect(prompt).toContain('前段复盘截止锚点')
+    expect(prompt).toContain('前段最后执行的动作：')
+    expect(prompt).toContain('前段已覆盖的章节与断点状态：')
+    expect(prompt).toContain('本轮工作现已结束，前段步骤已经过复盘并冻结')
+    expect(prompt).toContain('不要复述最终回复正文里的内容')
+    expect(prompt).not.toContain('{{')
     expect(prompt).not.toBe('')
     expect(incrementalOptions?.purpose).toBe('ctxlod-turn-summary')
     expect((incrementalOptions?.messages as any[]).some(message =>
