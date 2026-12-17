@@ -1,17 +1,61 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { estimateTokens } from '../src/core/tokens.js'
 import { restoredLod1Bricks, restoredTurnSummaries } from '../src/core/turn-summary.js'
 import { SessionGuard } from '../src/host/guard.js'
 import { TurnSummarizer } from '../src/host/turn-summarizer.js'
+import { Orchestrator } from '../src/host/orchestrator.js'
+import { executeRecall } from '../src/host/recall.js'
+import { ownFoldSourceOf } from '../src/core/spans.js'
 import { Lod2Baker, restoredLodArtifacts } from '../src/host/baker.js'
 import {
   appendAssistantMessage, appendUserMessage, createRealSession, reasoningBlock, restoreRealSession, textBlock,
 } from './fixtures.js'
 import {
   artifactEvents, createFakeLlm, deferred, makePrebakeRequest, managedLod1Session, markdownAnswer,
-  successChunks, successPlan, waitFor,
+  successChunks, successPlan, waitFor, sha256Json,
 } from './baker-helpers.js'
+
+function createForkHarness(contextWindow = 5_000_000): {
+  ctx: any
+  preStep: (session: Session) => Promise<void>
+} {
+  const listeners = new Map<string, Function[]>()
+  const resolveModelInfo = vi.fn(async () => ({ context: { contextWindow } }))
+  const ctx: any = {
+    logger: { warn() {} },
+    llm: { resolveModelInfo },
+    on(event: string, listener: Function) {
+      const list = listeners.get(event) ?? []
+      list.push(listener)
+      listeners.set(event, list)
+      return () => {
+        const current = listeners.get(event) ?? []
+        const index = current.indexOf(listener)
+        if (index >= 0) current.splice(index, 1)
+      }
+    },
+  }
+  const preStep = async (session: Session): Promise<void> => {
+    for (const listener of [...(listeners.get('agent/pre-step') ?? [])]) {
+      let nextCalled = false
+      await listener(
+        {
+          agent: { session }, messages: [], turn: 1, step: 1, signal: new AbortController().signal,
+          modelSelection: { provider: 'test-provider', model: 'test-model' },
+        },
+        async () => { nextCalled = true; return { kind: 'enter', messages: [] } },
+      )
+      expect(nextCalled).toBe(true)
+    }
+  }
+  return { ctx, preStep }
+}
+
+/** CJK filler is token-dense, keeping a 200k+ surface test compact. */
+function han(tokens: number): string {
+  return '汉'.repeat(Math.ceil(tokens / 0.65))
+}
 
 function appendCompletedTurn(session: Session, turn: number, heavy: boolean, marker: string): number {
   session.append('turn/start', { turn } as any)
@@ -27,6 +71,21 @@ function appendCompletedTurn(session: Session, turn: number, heavy: boolean, mar
     ? [reasoningBlock('R'.repeat(6000)), textBlock('WORK_' + marker)]
     : textBlock('WORK_' + marker))
   appendAssistantMessage(session, 'FINAL_' + marker)
+  return Number(session.append('turn/end', { turn, reason: { kind: 'completed' } } as any).seq)
+}
+
+function appendHugeCompletedTurn(session: Session, turn: number, marker: string): number {
+  session.append('turn/start', { turn } as any)
+  appendUserMessage(session, 'HUGE_QUESTION_' + marker)
+  session.append('request/header', {
+    header: {
+      config: { provider: 'test-provider', model: 'test-model' },
+      tools: [{ name: 'probe', description: 'probe', parameters: { type: 'object', properties: {} } }],
+    },
+    reason: 'initial',
+  } as any)
+  appendAssistantMessage(session, [reasoningBlock(han(70_000)), textBlock('HUGE_WORK_' + marker)])
+  appendAssistantMessage(session, 'HUGE_FINAL_' + marker)
   return Number(session.append('turn/end', { turn, reason: { kind: 'completed' } } as any).seq)
 }
 
@@ -242,6 +301,96 @@ describe('zero-rebake Fork sidecar inheritance', () => {
     } finally {
       gate.resolve()
       baker.dispose()
+    }
+  })
+
+  it('commits inherited and new fork bricks as L1-1..3 on the first 200k+ fold, keeps brick keys stable, and restores byte-identically', async () => {
+    const { session: parent, guard } = await managedParent('fork-formal-parent')
+    const end1 = appendHugeCompletedTurn(parent, 1, 'PARENT')
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* (index: number) {
+        yield* successChunks('## 工作总览\nFORK_SUMMARY_' + String(index))
+      },
+    })
+    const parentSummarizer = new TurnSummarizer({ llm: fake as any }, {
+      guard, configHash: 'cfg', logger: { warn() {} }, thresholdTokens: 50_000, maxRetries: 0,
+    })
+    await parentSummarizer.handleTurnEnd(parent, (await parent.readEvents())[end1] as any)
+    await waitFor(async () => restoredTurnSummaries(await parent.readEvents()).size === 1)
+    expect(fake.calls).toHaveLength(1)
+    const parentEvents = await parent.readEvents()
+    const inherited = restoredLod1Bricks(parentEvents)[0]!
+    const inheritedId = 'brick:' + String(inherited.turnStartSeq) + '-' + String(inherited.turnEndSeq)
+    expect(inherited.cardId).toBeUndefined()
+    expect((await executeRecall(parent, { id: inheritedId })).text).toContain('FORK_SUMMARY_0')
+
+    const cut = Number(parent.seq)
+    const prefix = await parent.readEvents()
+    const childId = 'fork-formal-child'
+    const child = restoreRealSession(childId, prefix, true, cut).session
+    expect(await guard.classify(child)).toBe('managed')
+    const lookup = {
+      resolveSession: (id: string) => id === String(parent.id) ? parent : id === childId ? child : undefined,
+      listSessions: () => [parent, child],
+    }
+    const childSummarizer = new TurnSummarizer({ llm: fake as any }, {
+      guard, configHash: 'cfg', logger: { warn() {} }, thresholdTokens: 50_000, maxRetries: 0, forkLookup: lookup,
+    })
+    const harness = createForkHarness()
+    const orchestrator = new Orchestrator(harness.ctx, {
+      configHash: 'cfg', guard, logger: harness.ctx.logger, brickSource: childSummarizer,
+    })
+    try {
+      await childSummarizer.prepare(child)
+      const inheritedView = childSummarizer.list(child, await child.readEvents())[0]!
+      expect(inheritedView.hasTurnSummary).toBe(true)
+      expect(inheritedView.effectiveText).toContain('FORK_SUMMARY_0')
+      expect((await executeRecall(child, { id: inheritedId })).text).toContain('FORK_SUMMARY_0')
+
+      for (const turn of [2, 3]) {
+        const end = appendHugeCompletedTurn(child, turn, 'CHILD' + String(turn))
+        await childSummarizer.handleTurnEnd(child, (await child.readEvents())[end] as any)
+        await waitFor(async () => restoredTurnSummaries(await child.readEvents()).size === turn)
+      }
+      expect(fake.calls).toHaveLength(3)
+      const beforeCommit = await child.readEvents()
+      expect(restoredLod1Bricks(beforeCommit)).toHaveLength(3)
+      expect(restoredLod1Bricks(beforeCommit).every(record => record.cardId === undefined)).toBe(true)
+      expect(beforeCommit.filter(event => ownFoldSourceOf(event)?.kind === 'ctxlod-lod1')).toHaveLength(0)
+      const listBefore = await executeRecall(child, { list: true })
+      expect(listBefore.archives?.filter(item => item.kind === 'background')).toHaveLength(3)
+      expect(listBefore.archives?.filter(item => item.kind === 'background').every(item => item.summaryStatus === 'ready')).toBe(true)
+
+      child.append('turn/start', { turn: 4 } as any)
+      orchestrator.attach(harness.ctx)
+      await harness.preStep(child)
+      const afterCommit = await child.readEvents()
+      const surfaceFoldEvents = child.surface.nodes
+        .map(seq => afterCommit[Number(seq)])
+        .filter(event => event !== undefined && ownFoldSourceOf(event)?.kind === 'ctxlod-lod1') as any[]
+      expect(surfaceFoldEvents).toHaveLength(3)
+      expect(surfaceFoldEvents.map(event => ownFoldSourceOf(event)!.cardId)).toEqual(['L1-1', 'L1-2', 'L1-3'])
+      const starts = surfaceFoldEvents.map(event => ownFoldSourceOf(event)!.coveredMinSeq)
+      expect(starts).toEqual([...starts].sort((a, b) => a - b))
+      const texts = surfaceFoldEvents.map(event => event.data.content[0].text as string)
+      expect(texts[0]).toContain('FORK_SUMMARY_0')
+      expect(texts[1]).toContain('FORK_SUMMARY_1')
+      expect(texts[2]).toContain('FORK_SUMMARY_2')
+      expect(restoredTurnSummaries(afterCommit).size).toBe(3)
+
+      const listAfter = await executeRecall(child, { list: true })
+      expect(listAfter.archives?.filter(item => item.kind === 'background')).toHaveLength(0)
+      expect(listAfter.archives?.filter(item => item.kind === 'committed').map(item => item.id)).toEqual(['L1-1', 'L1-2', 'L1-3'])
+      expect((await executeRecall(child, { id: inheritedId })).text).toContain('FORK_SUMMARY_0')
+
+      const hash = sha256Json(child.deriveMessages())
+      const restored = restoreRealSession(childId, afterCommit).session
+      expect(sha256Json(restored.deriveMessages())).toBe(hash)
+    } finally {
+      orchestrator.dispose()
+      childSummarizer.dispose()
+      parentSummarizer.dispose()
     }
   })
 })

@@ -44,7 +44,7 @@ export interface Config {
   readonly lod2PlusPrebakeTokens?: number
   /** Per-layer replacement line for LOD2 and above (default 50_000). */
   readonly lod2PlusReplaceTokens?: number
-  /** nonBodyTokens threshold for hot-prefix per-turn self-summary (default 50_000). */
+  /** nonBodyTokens threshold for hot-prefix per-turn self-summary (default 80_000). */
   readonly turnSummaryThresholdTokens?: number
   /** Window fraction accepted as the physical emergency ceiling (default 0.85). */
   readonly emergencyCeilingRatio?: number

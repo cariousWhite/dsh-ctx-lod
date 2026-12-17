@@ -15,7 +15,15 @@ import type {
 import { eventsForRenderSpans, ownFoldSourceOf, type FoldSpanPlan } from './spans.js'
 import { buildTranscript, type TranscriptBuild } from './transcript.js'
 import { estimateTokens } from './tokens.js'
-import { attachTurnSummaryToLod1Text, validateTurnSummaryMarkdown } from './turn-summary.js'
+import {
+  attachTurnSummaryToLod1Text,
+  buildLod1BrickView,
+  restoredLod1Bricks,
+  restoredTurnSummaryEntries,
+  restoredTurnSummaries,
+  turnKey,
+  validateTurnSummaryMarkdown,
+} from './turn-summary.js'
 import { readTemplate, renderTemplate } from './text-templates.js'
 import { buildMediaRegistry, nextCardId, normalizeCardId } from './card-meta.js'
 import { collectLod1Anchors } from './lod2.js'
@@ -158,6 +166,88 @@ export function escapeLodMarkers(text: string): string {
   return text.replace(/<(\/?)(lod[1-9]\d*)([^>]*)>/gi, '&lt;$1$2$3&gt;')
 }
 
+/** Minimum exact old-archive bytes that qualify for lossless reference dedupe. */
+export const EMBEDDED_ARCHIVE_DEDUPE_MIN_CHARS = 800
+
+interface ArchivedTextCorpusEntry {
+  readonly text: string
+  readonly placeholder: string
+}
+
+function minMaxOfSpans(spans: readonly (readonly [number, number])[], fallbackStart: number, fallbackEnd: number): [number, number] {
+  let min = Number.POSITIVE_INFINITY
+  let max = Number.NEGATIVE_INFINITY
+  for (const span of spans) {
+    if (!Array.isArray(span) || span.length < 2) continue
+    const start = Number(span[0])
+    const end = Number(span[1])
+    if (!Number.isFinite(start) || !Number.isFinite(end)) continue
+    min = Math.min(min, Math.min(start, end))
+    max = Math.max(max, Math.max(start, end))
+  }
+  return Number.isFinite(min) && Number.isFinite(max) ? [min, max] : [fallbackStart, fallbackEnd]
+}
+
+function archivePlaceholder(range: [number, number], locator: string): string {
+  return '（此处引用了已归档记录 [seq ' + String(range[0]) + '-' + String(range[1])
+    + ']，已去重省略；需查看引用原文可用 ' + locator + '）'
+}
+
+/**
+ * Build a corpus only from records strictly older than the rendered turn.
+ * Ordinary prose and external documents are never compared fuzzily: only an
+ * exact, long (>=800 chars) paste of a known own archive/summary is replaced.
+ */
+function priorArchiveCorpus(events: readonly SessionEvent[], beforeSeq: number): ArchivedTextCorpusEntry[] {
+  const prefix = events.filter(event => Number(event.seq) < beforeSeq)
+  const summaries = restoredTurnSummaries(prefix)
+  const byText = new Map<string, ArchivedTextCorpusEntry>()
+  const add = (text: string, range: [number, number], locator: string): void => {
+    if (text.length < EMBEDDED_ARCHIVE_DEDUPE_MIN_CHARS) return
+    if (byText.has(text)) return
+    byText.set(text, { text, placeholder: archivePlaceholder(range, locator) })
+  }
+  for (const event of prefix) {
+    const source = ownFoldSourceOf(event)
+    if (source === undefined || source.kind === 'ctxlod-segment') continue
+    const range: [number, number] = [source.coveredMinSeq, source.coveredMaxSeq]
+    const locator = source.cardId !== undefined
+      ? 'ctx_recall(id="' + source.cardId + '")'
+      : 'ctx_recall(seq="' + String(event.seq) + '")'
+    add(rawEventText(event), range, locator)
+  }
+  for (const record of restoredLod1Bricks(prefix)) {
+    const range = minMaxOfSpans(record.sourceSpans, record.turnStartSeq, record.turnEndSeq)
+    const locator = 'ctx_recall(id="brick:' + String(record.turnStartSeq) + '-' + String(record.turnEndSeq) + '")'
+    add(record.text, range, locator)
+    const view = buildLod1BrickView(record, summaries.get(turnKey(record.turnStartSeq, record.turnEndSeq)))
+    add(view.effectiveText, range, locator)
+  }
+  for (const entry of restoredTurnSummaryEntries(prefix)) {
+    add(entry.record.summaryMarkdown, [entry.record.turnStartSeq, entry.record.turnEndSeq], 'ctx_recall(seq="' + String(entry.eventSeq) + '")')
+  }
+  return [...byText.values()].sort((a, b) => b.text.length - a.text.length)
+}
+
+/** Replace exact long pastes of older own archives with a tiny retrieval reference. */
+export function dedupeEmbeddedArchiveText(body: string, events: readonly SessionEvent[], beforeSeq: number): string {
+  let out = body
+  for (const entry of priorArchiveCorpus(events, beforeSeq)) {
+    if (out.includes(entry.text)) out = out.split(entry.text).join(entry.placeholder)
+  }
+  return out
+}
+
+/** Quote boundary-looking lines inside message bodies so only the wrapper is a top-level card. */
+export function escapeNestedArchiveBoundaries(body: string): string {
+  return body.split('\n').map(line => {
+    if (/^\s*>/.test(line)) return line
+    if (/^\s*LOD\d+级(?:阶段)?归档，id：/.test(line)) return '> ' + line
+    if (/^\s*---\s*$/.test(line)) return '> ' + line
+    return line
+  }).join('\n')
+}
+
 export function renderLod1Card(input: Lod1RenderInput): Lod1RenderResult {
   const selected = eventsForRenderSpans(input.events, input.plan.renderSpans)
     // Dense raw spans can numerically step over an own interim-segment event
@@ -178,7 +268,13 @@ export function renderLod1Card(input: Lod1RenderInput): Lod1RenderResult {
   const registry = buildMediaRegistry(input.events)
   const transcript = buildTranscript(selected, { mediaRegistry: registry })
   const range = String(input.plan.coveredMinSeq) + '-' + String(input.plan.coveredMaxSeq)
-  const body = transcript.lines.length > 0 ? escapeLodMarkers(transcript.lines.join('\n')) : ''
+  let body = transcript.lines.length > 0 ? transcript.lines.join('\n') : ''
+  if (body.length > 0) {
+    const beforeSeq = selected.length > 0 ? Number(selected[0]!.seq) : Number.POSITIVE_INFINITY
+    body = dedupeEmbeddedArchiveText(body, input.events, beforeSeq)
+    body = escapeNestedArchiveBoundaries(body)
+    body = escapeLodMarkers(body)
+  }
   const mechanicalText = renderTemplate(
     stage ? LOD1_SEGMENT_TEMPLATE : LOD1_CARD_TEMPLATE,
     {

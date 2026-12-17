@@ -1,7 +1,8 @@
 /**
  * Deterministic LOD1 transcript builder. Renders pure native Markdown while
  * preserving human/assistant/subagent and outbound prompt bodies verbatim.
- * Mechanical tool activity is summarized in one trailing operation index.
+ * Mechanical tool activity is summarized in chronological operation-index
+ * blocks, so a mid-turn user message keeps its true before/after position.
  */
 
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
@@ -356,8 +357,19 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
     if (deferredIndexLines.length > 0) indexLines.push(...deferredIndexLines.splice(0))
   }
 
+  const emitIndexOps = (): void => {
+    if (indexLines.length === 0) return
+    if (lines.length > 0) lines.push('')
+    lines.push('**操作索引**：')
+    lines.push(...indexLines)
+    indexLines.length = 0
+  }
+
   const pushLabeled = (label: string, text: string, flush = true): void => {
-    if (flush) flushIndexOps()
+    if (flush) {
+      flushIndexOps()
+      emitIndexOps()
+    }
     if (lines.length > 0) lines.push('')
     lines.push(text.length > 0 ? label + '\n' + text : label)
   }
@@ -369,6 +381,7 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
     rawArguments: unknown,
     explicitReadOnly?: boolean,
     nested = false,
+    rootCallId?: string,
   ): void => {
     const name = typeof rawName === 'string' && rawName.length > 0 ? rawName : 'tool'
     const callId = typeof rawCallId === 'string' && rawCallId.length > 0 ? rawCallId : undefined
@@ -415,6 +428,7 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
     anchors.observeCall({
       seq,
       ...(callId === undefined ? {} : { callId }),
+      ...(rootCallId === undefined ? {} : { rootCallId }),
       name,
       arguments: argumentsText,
       ...(explicitReadOnly === undefined ? {} : { readOnly: explicitReadOnly }),
@@ -550,7 +564,15 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
     if ((type as string) === 'tool/ptc-dispatch-start') {
       const data = event.data as unknown
       if (!isRecord(data)) continue
-      handleToolCall(seq, data.name, data.subCallId, data.arguments, declaredReadOnly(data), true)
+      handleToolCall(
+        seq,
+        data.name,
+        data.subCallId,
+        data.arguments,
+        declaredReadOnly(data),
+        true,
+        typeof data.rootCallId === 'string' ? data.rootCallId : undefined,
+      )
       continue
     }
 
@@ -577,10 +599,6 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
 
   flushIndexOps()
   indexLines.push(...anchors.finish().lines)
-  if (indexLines.length > 0) {
-    if (lines.length > 0) lines.push('')
-    lines.push('**操作索引**：')
-    lines.push(...indexLines)
-  }
+  emitIndexOps()
   return { lines, images, mediaRefs, metrics }
 }

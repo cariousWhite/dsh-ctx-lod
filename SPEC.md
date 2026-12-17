@@ -33,7 +33,7 @@
 ## 2. 以“轮”为主骨架的时间线完整性 + 「一轮严格唯一 LOD1」不变量
 
 > **持久不变量（v3.1）**：一轮完整问答无论多大（45 万、100 万 token），最终永远只有且仅有 **1 块正式 LOD1**（`kind: 'ctxlod-lod1'`，按会话严格单调 `L1-1`、`L1-2`、`L1-3`…）。
-> 单轮运行中途因超过 15 万/20 万而临时替换上屏的，只是**中途过程减压段 `ctxlod-segment`**：不消耗 `L1-N` 编号（内部标号 `S1-1`、`S1-2`…），也不是独立的 LOD1 层卡片（LOD1 配额审计中与轮内 raw 合成整轮后计为 LOD0）。轮末 `turn/end` 收口后归档时，把该轮 `[User] + 所有 ctxlod-segment + 剩余 raw + [Assistant]` 一次性原子收束为唯一那块正式 `L1-N`（正文按时间顺序：`用户提问 → **本轮工作复盘 · 阶段 1**： → **本轮工作复盘 · 阶段 2**： → **尾段收口**： → 助手最终回复 → **操作索引**：`）。
+> 单轮运行中途因超过 15 万/20 万而临时替换上屏的，只是**中途过程减压段 `ctxlod-segment`**：不消耗 `L1-N` 编号（内部标号 `S1-1`、`S1-2`…），也不是独立的 LOD1 层卡片（LOD1 配额审计中与轮内 raw 合成整轮后计为 LOD0）。轮末 `turn/end` 收口后归档时，把该轮 `[User] + 所有 ctxlod-segment + 剩余 raw + [Assistant]` 一次性原子收束为唯一那块正式 `L1-N`（正文按时间顺序：`用户提问 → **本轮工作复盘 · 阶段 1**： → **本轮工作复盘 · 阶段 2**： → **尾段收口**： → 按消息边界交错的 **操作索引** 块 → 助手最终回复`）。
 
 为了**同时**解决“多轮常规对话零成本保原文”与“单轮狂跑几十万 token 中途撑爆”，同时绝不破坏时间线（绝不让 `[模型输出1]` 和 `[用户输入2]` 与砖块位置打架），LOD0 层严格遵循以下两态闭环：
 
@@ -42,7 +42,7 @@
 
 ### 2.2 常规轮次（轮自身未跨过中转阈值，永不产生中途段）
 * `turn/end` 结束时，后台立刻为该轮生成并持久化 1 块独立机械 LOD1 积木（`plugin:ctxlod/lod1-brick`）；
-* 若该轮自身 `nonBodyTokens > 50,000`（可配置 `turnSummaryThresholdTokens`），立刻在 `turn/end` 后台异步发起 1 次**同前缀趁热自总结**（吃满 99.9% KV Cache），完成后落盘 `plugin:ctxlod/turn-summary` 并附挂进该轮 LOD1 砖；
+* 若该轮自身 `nonBodyTokens > 80,000`（可配置 `turnSummaryThresholdTokens`），立刻在 `turn/end` 后台异步发起 1 次**同前缀趁热自总结**（吃满 99.9% KV Cache），完成后落盘 `plugin:ctxlod/turn-summary` 并附挂进该轮 LOD1 砖；
 * 前台此时**不替换**；直到后续多轮累积使 Surface 上 `LOD0` 总量跨过 $M_0 = 200,000$ 时，在 `agent/pre-step` 把最左端累积至 `~150,000` 的**完整闭合轮次**一次性原子替换成它们对应的 LOD1 砖，天然保留右侧最近 ~5 万新鲜原文轮次！
 
 ### 2.3 超级单轮：临时 `ctxlod-segment` 与唯一正式 `LOD1` 最终合一
@@ -61,8 +61,8 @@
 * 效果：自身未超 15 万/20 万的普通轮次（哪怕整个会话因未归档老轮次早已 >20 万）**物理上绝不会被切出微小中途段**。
 
 **C. `turn/end` 收口与唯一正式 LOD1 合成**
-* 收口最后一个段之后的剩余尾段：尾段 `nonBodyTokens > turnSummaryThresholdTokens (50,000)` → 增量趁热自总结；`<= 50,000` → 0 成本纯机械收口（随完整机械正文保留）。
-* 将本轮所有 `ctxlod-segment` 摘要按时间顺序拼入该轮唯一一份完整 LOD1 砖：`[用户提问] → **本轮工作复盘 · 阶段 1**： → **本轮工作复盘 · 阶段 2**： → **尾段收口**（若有）： → [助手最终回复] → **操作索引**：`。砖记录本身即最终文本（`summaryEmbedded`），`L1-N` 由会话日志严格单调分配。
+* 收口最后一个段之后的剩余尾段：尾段 `nonBodyTokens > turnSummaryThresholdTokens (80,000)` → 增量趁热自总结；`<= 80,000` → 0 成本纯机械收口（随完整机械正文保留）。
+* 将本轮所有 `ctxlod-segment` 摘要按时间顺序拼入该轮唯一一份完整 LOD1 砖：`[用户提问] → **本轮工作复盘 · 阶段 1**： → **本轮工作复盘 · 阶段 2**： → **尾段收口**（若有）： → 按时间边界交错的 **操作索引** 块 → [助手最终回复]`。砖记录本身即最终文本（`summaryEmbedded`），`L1-N` 由会话日志严格单调分配。
 * 前台此时依然不替换，直到后续 `agent/pre-step` 的全局 LOD0 撞上 M0，才由 `commitLod1Fold()` 把该闭合轮次整轮原子替换为唯一 `L1-N`（`sourceEventSeqs` 含 `[User]` 与全部 `ctxlod-segment` 节点，`sourceSpans` 记录全部甲层原始区间）。
 * 旧版 `ctxlod-lod1` + `stage: 'in-turn-segment'` 仅作为旧日志兼容按临时段识别；新产生的临时段一律为 `kind: 'ctxlod-segment'`，无 `cardId`，不消耗 `L1-N` 编号。
 
@@ -88,7 +88,7 @@
 3. **非单调表面、工具配对与 PTC 兼容**：
    * 严禁对跨 `replace` 的表面区间直接跑 `for (seq = startSeq..endSeq)`，必须按 `surface.nodes` 分离 `sourceSpans`（覆盖统计）与 `renderSpans`（渲染顺序），异构 replace 保持不透明。
    * `tool/call` 不在表面节点中；`tool/result` 配对 ID 在 `data.message.toolCallId`（回退 `data.message.source.callId`）；报错以宿主 `isError` 为准。
-   * **PTC 内部工具分发**：真实事件结构为 `tool/ptc-dispatch-start`（`rootCallId / parentCallId / subCallId / name / arguments`）与 `tool/ptc-dispatch`（外加 `isError`、`content`），已纳入非正文统计、正文提取（内层 `send_message` 等）与操作锚点。
+   * **PTC 内部工具分发**：真实事件结构为 `tool/ptc-dispatch-start`（`rootCallId / parentCallId / subCallId / name / arguments`）与 `tool/ptc-dispatch`（外加 `isError`、`content`）。它们是日志级执行轨迹，不进入 `deriveMessages()`；其输出已包含在外层 `run_code` 的 `tool/result` 中，故仍用于正文提取（内层 `send_message` 等）与操作锚点，但**不再计入 `nonBodyTokens`**。该指标只统计模型可见的 `reasoning` + 外层 `tool/call` + 外层 `tool/result`（另含子代理往返），避免双重计费。
 4. **钩子、用量与静默后台 LLM 调用**：
    * `agent/pre-step` 为唯一合法表面修改点；`turn/end` 与 `step/end` 经 `session/event` 订阅（回调时日志与表面均已提交）。
    * `assistant/message.data.usage` 中 `inputTokens`、`cacheReadTokens`、`cacheWriteTokens` **三者严格不相交**，`billedInput = 三者之和`，`cacheHitRate = cacheRead / (input + cacheRead)`，`billedCacheRatio = cacheRead / billedInput`。
@@ -107,9 +107,10 @@
   - 常规回合头两行固定为 `LOD1级归档，id：L1-n` 与 `原始步骤seq范围：a-b`；
   - 单轮中途临时段 `ctxlod-segment` 第一行为 `LOD1级阶段归档，id：S1-1（不含开头用户提问）`，第二行同上；其 `source.kind` 为 `ctxlod-segment`，无 `cardId`，`segmentId` 仅作内部标号，不消耗 `L1-N`。
 * **全量正文与自然角色标签（绝不截断超长粘贴与外发代理提示词）**：使用 `**用户**：`、`**助手回复**：`、`**子代理 (name)**：`、`**父代理 (name)**：`、`**发往子代理 (name)**：`、`**发往代理 (name)**：`、`**定时任务 (title)**：`、`**上下文 (kind)**：`；周期提醒剔除，非提醒类上下文保留锚点。
-* **可选趁热自总结**：常规回合标题固定 `**本轮工作复盘**：`，直接展开 Markdown，放在本轮用户提问与助手回复之间。中途临时段就绪后用阶段复盘正文替换机械正文并保留 `**操作索引**：`；`turn/end` 最终合一时，把该轮所有阶段摘要按序写成 `**本轮工作复盘 · 阶段 1**：`、`**本轮工作复盘 · 阶段 2**：`…（尾段 `**尾段收口**：`），一次性嵌入唯一正式 LOD1（`summaryEmbedded`）的唯一 `**操作索引**：` 之前。
+* **可选趁热自总结**：常规回合标题固定 `**本轮工作复盘**：`，直接展开 Markdown，放在本轮用户提问与助手回复之间。自总结模板要求按阶段和结果聚合、显著压缩：只保留关键目标、实质改动、踩坑/失败、最终结论、未决项与精确标识符，禁止把零碎只读查询、重复探测和常规文件读取逐条写成流水账；不设硬字符截断帽。中途临时段就绪后用阶段复盘正文替换机械正文；`turn/end` 最终合一时，把该轮所有阶段摘要按序写成 `**本轮工作复盘 · 阶段 1**：`、`**本轮工作复盘 · 阶段 2**：`…（尾段 `**尾段收口**：`），置于第一个按时间位置输出的操作索引块之前。
 * **媒体短编号与内联**：会话内按首次出现顺序分配 `M-1`、`M-2`…（`attachmentId` 去重保留最早 `seq` 与编号）；正文中的图片内联写为 `（附图片 [M-1]）`，工具有结果图片在索引中以 `- 媒体：[M-1]（image/png）` 标注。
-* **操作索引**：全文唯一的 `**操作索引**：` 尾部汇总；`- 动作：` 保留通用字段筛选（意图：`description/desc/purpose/intent/summary/reason/title/label`；标的：`path/file_path/filePath/file/target/url/query/pattern/command/cmd`），同资源合并取最后 outcome，单行 ≤240 字符；`- 已读：` 仅列只读去重文件，只读 `read` 等绝不重复进入 `动作`；`skill`/非提醒类 `developer` 锚点与工具失败亦列此处。
+* **操作索引**：不再是全文末尾唯一块；`buildTranscript` 在每次遇到新的人类/助手顶层标签前，把当前累计的锚点作为独立 `**操作索引**：` 块接到时间线中，因此“用户1 → 操作 → 用户2 → 操作 → 最终回复”的顺序可直接读出。`- 动作：` 保留通用字段筛选（意图：`description/desc/purpose/intent/summary/reason/title/label`；标的：`path/file_path/filePath/file/target/url/query/pattern/command/cmd`），同资源合并取最后 outcome 并累计失败次数，单行 ≤240 字符；同一 flush 段内相同签名可跨空档聚合。`- 已读：` 仅列只读去重；只读 `read`、`grep`、`ctx_recall` 等绝不进入 `动作`。描述以 List/Inspect/Check/Scan/Filter/Find/Read/View/Search（或中文 检查/查看/列出/扫描/统计）开头的 `run_code`，仅当其所有嵌套 PTC 子调用均为只读时，合并为一条带“N 次只读子调用”的 `已读`。每轮最多 20 条不同动作原文，超出以 `- 其余 N 条常规查询已省略` 明示。`skill`/非提醒类 `developer` 锚点及工具失败仍保留。
+* **递归引用安全**：渲染正文前，以本回合首个源事件为界，只用严格更早的既有 `lod1-brick`、正式 `ctxlod-lod*` 与 `turn-summary` 构筑精确匹配库；长度 ≥800 字符的逐字粘贴整段替换为极简引用占位（包含范围与 `ctx_recall` 定位）。不做模糊相似替换，普通正文与外部文档原文保留。任何消息正文中形如 `LOD\d+级(阶段)?归档，id：` 或独立 `---` 的行在行首加 `> ` 引用前缀，保证顶层归档卡头唯一；`<lodN>` 标签仍按原规则转义。
 
 ### 4.2 LOD 2 / LOD 3+ 归档（纯 Markdown 分节 + 结构化元数据）
 * **纯原生 Markdown 外壳**：第一行 `LOD{k}级归档，id：L{k}-n`；第二行动态列出直接下级直到 LOD1 的短编号范围与原始步骤范围（例如 `下级LOD2范围：L2-1 - L2-3，下级LOD1范围：L1-1 - L1-10，原始步骤seq范围：100-300`）；正文直接呈现 `### 刚性约定与约束`、`### 阶段总览与用户诉求`、`### 分阶段推进脉络`、`### 未决事项与遗留问题`（仅“无”时省略该节）；仅当有媒体/文件/技能时追加 `### 归档索引`（`- 媒体：[M-1]（image/png）`、`- 关键文件：...`、`- 技能：...`）；以 `---` 收尾。不再输出 `<directives>/<summary>/<coverage>`、`parent_cards` 或 JSON 覆盖块。
@@ -119,10 +120,12 @@
 
 ### 4.3 短编号下钻 / 媒体直达 / 关键词搜索（`ctx_recall`）
 * **零全局 System Prompt 注入**：`index.ts` 不再注册任何 `ctx.systemPrompt.section()`；未折叠会话与原生 DSH 完全一致，零干扰、零降智。全部查阅指南仅保留在 `ctx_recall` 的中性 `description`（仅当上下文出现归档且确需核对时按需使用）。
-* **参数与互斥**：`id` / `query` / `seq` 至少提供其一；`id` 大小写不敏感（`L1-3`、`L2-1`、`L3-1`、`M-1`）；`query` 为大小写不敏感字面子串（≤64 字符）；`seq` 保留单点/区间/列表；`offset`/`limit`/`grep`/`include` 及三重硬钳制（20 事件 / 16KB / 4 真图，绝不静默截断）。
+* **参数与互斥**：`id` / `query` / `seq` / `turn` / `list: true` 按说明组合，不能与互斥选择器混用；`id` 大小写不敏感（`L1-3`、`L2-1`、`L3-1`、`M-1`、`brick:<turnStartSeq>-<turnEndSeq>`、`turn:<n>`）；`query` 为大小写不敏感字面子串（≤64 字符）；`seq` 保留单点/区间/列表；`offset`/`limit`/`grep`/`include` 及三重硬钳制（20 事件 / 16KB / 4 真图，绝不静默截断）。
+* **后台砖显式盘点与取回**：`ctx_recall({ list: true })` 同时列出已上屏正式归档与未提交后台砖；正式 `L1-N`/高阶层卡报告 `committed/onScreen=true`，未提交砖用稳定非正式键 `brick:<turnStartSeq>-<turnEndSeq>` 并报告 `committed/onScreen=false`、`turn`、`turnSeq`、`seqRange` 与 `summaryStatus`。状态必须从最新 `turn-summary` 记录和 `buildLod1BrickView` 实时推导，不能照读 brick 创建时的 `pending` 字段。已被正式卡覆盖的 brick 不再列为后台项。`id="brick:..."` / `id="turn:N"` / `turn: N` 返回完整有效 LOD1（ready 摘要合并，pending 返回机械砖并标注状态），可用 `offset` 以字符分页。语法合法但查无此卡返回结构化 `code: not_found`；目标回合已有未上屏砖而请求正式 `L1-N` 返回 `code: not_committed` 并给出 `brick:` 入口与实时状态。`ctx_recall` 描述首句的克制约束——“上下文未出现归档时无需调用”——必须保留。
+* **LOD1 操作交错显示**：正式/后台砖的正文中，操作索引出现在每次用户/助手顶层消息边界之前，而非统一堆在末尾；中途第二个用户提问的呈现为 `用户1 → 操作块 → 用户2 → 操作块 → 助手最终回复`。
 * **归档逐级下钻**：`id="L3-1"` 按 `parentFoldSeqs` 直接读取并返回所有直接下级 LOD2 卡片；`id="L2-1"` 同理返回直接下级 LOD1 卡片（16KB 分页，支持 `offset`/`limit`）；`id="L1-3"` 读取其 `sourceSpans` 覆盖的原始日志事件（工具配对、真图、20 条/16KB/4 图分页与 `nextSeq` 续读），关联迟到 `turn-summary` 时附带提示。所有模式向 `onRecalled` 上报 `sourceSpans` 更新 `zoomHeat`。
 * **媒体直达**：`id="M-1"` 从历史事件与卡片 `mediaRefs` 定位最早来源 `seq`/`attachmentId`，直接返回真实多模态 `{ type: 'image', attachment }` 块与简要来源头。
-* **关键词检索**：仅 `query` 扫描全会话原始日志（跳过归档摘要卡本身，默认正文/工具调用/结果/图片占位，不含 reasoning，除非显式 `include`）；`id + query` 仅扫描该归档 `sourceSpans` 覆盖范围；每条命中给出 `seq`、事件类型、所属归档 `cardId`（若已折叠）与约 300 字符上下文窗口；受 `limit` 最多 20 条与 16KB 页上限，`offset` 为跳过命中数、`nextOffset` 续页。
+* **关键词检索**：仅 `query` 扫描会话日志（默认正文/工具调用/结果/图片占位，不含 reasoning，除非显式 `include`）；默认排除 `system/message`（工具表说明）、`request/header`、整个历史 `ctx_recall` 调用树（含外层 `run_code` 的调用与结果回声）；`id + query` 只扫描指定正式归档或后台砖的 `sourceSpans` 覆盖范围。同一 `seq` 只保留最优 1 条命中；排序优先级为 用户正文 → 正式归档 → 助手正文 → 有效工具结果 → `developer` → `tool/call`。每条命中给出 `seq`、事件类型、所属归档 `cardId`（若已折叠）与约 300 字符上下文窗口；受 `limit` 最多 20 条与 16KB 页上限，`offset` 为排序去重后命中数、`nextOffset` 续页。
 * **精确原文回读**：`seq` 模式保留区间/列表、单 `seq` `grep`/`offset`、窗口化 `tool/call ↔ tool/result` 配对、真图水合、历史卡片识别（同时兼容旧格式与缺少 `cardId` 的旧 `data.source`）与迟到自总结区间包含/相交匹配。`readFoldCoverage` 与 `ctx_recall` 同样识别 `ctxlod-segment`（`level: 'lod1'`、`stage: 'in-turn-segment'`）：其 `sourceSpans` 覆盖的原始事件仍标记为该临时段折叠，超级单轮中途查阅原文不失灵。
 
 ---
@@ -135,7 +138,7 @@
     lod1ReplaceTokens: 100_000          # LOD1 中模前台替换线
     lod2PlusPrebakeTokens: 35_000       # LOD2 及以上每层独立预烤线（k >= 2 统一）
     lod2PlusReplaceTokens: 50_000       # LOD2 及以上每层独立替换线（k >= 2 统一）
-    turnSummaryThresholdTokens: 50_000  # 常规轮次（及超级轮尾段）触发趁热自总结的非正文阈值
+    turnSummaryThresholdTokens: 80_000  # 常规轮次（及超级轮尾段）触发趁热自总结的非正文阈值（严格大于）
     minSegmentRawTokens: 50_000          # TurnSummarizerOptions：待切新临时段原始 token 下限（默认 50k）
     emergencyCeilingRatio: 0.85         # 全局物理防爆应急底线（不做小窗口配额缩放）
     enableExpTools: false               # 实验工具默认关闭且不进 configHash
@@ -159,7 +162,7 @@
    * 将 `lod2.ts` 与 `recall.ts` 关联迟到 `turn-summary` 的精确 `turnKey` 匹配改为**区间包含/相交匹配**；清理 `exp-turn-summary.ts` 残留无用导入。
 2. **对齐 SPEC v3.0 的分层独立配额与单轮中途 `15万 / 20万` 机制**：
    * `solver.ts` 升级为 **3 组独立层级配额**（`LOD0: 150k/200k`、`LOD1: 75k/100k`、`LOD2+ 每层独立: 35k/50k`，移除小窗口自动缩放，保留 `85%` 全局防爆底线）+ 同级最左凑满 $P_k$ 截断规则（零跨层抢占）；
-   * `turn-summarizer.ts` / `orchestrator.ts` 补齐 **单轮中途 `step/end` 跨过 15 万跳过 `[用户输入]` 预烤段砖** → 冲过 20 万在 `agent/pre-step` 替换中段（`[用户输入] → [段砖] → [近期步骤]`） → 15 万~20 万间结束则按尾段非正文是否 `> 50k` 分别以增量自总结或纯机械收口在 `[模型输出]` 前的完整闭环；
+   * `turn-summarizer.ts` / `orchestrator.ts` 补齐 **单轮中途 `step/end` 跨过 15 万跳过 `[用户输入]` 预烤段砖** → 冲过 20 万在 `agent/pre-step` 替换中段（`[用户输入] → [段砖] → [近期步骤]`） → 15 万~20 万间结束则按尾段非正文是否 `> 80k` 分别以增量自总结或纯机械收口在 `[模型输出]` 前的完整闭环；
    * 核查 `lod2.ts` 的纯 Markdown 分节与结构化 `data.source` 元数据，确保范围头、归档索引和递归下钻不依赖正文解析或底层步骤详账。
 3. **全量验证、安全构建与提交**：
    * 补齐上述全部新规则的单元测试与真实 `Session` 集成测试（含重启/Fork 还原、`deriveMessages()` 逐字节 `sha256` 一致）；

@@ -20,7 +20,11 @@ import {
   toolCallEvent,
   toolResultEvent,
   userEvent,
+  event,
 } from './fixtures.js'
+import { estimateTokens } from '../src/core/tokens.js'
+import { sha256Text } from '../src/core/turn-summary.js'
+import { LOD1_BRICK_RECORD_TYPE, TURN_SUMMARY_RECORD_TYPE, type Lod1BrickRecord } from '../src/types.js'
 
 function sessionWith(count: number, fill = 'filler'): FakeSession {
   const events = Array.from({ length: count }, (_, seq) => userEvent(seq, fill + ' ' + String(seq)))
@@ -623,7 +627,10 @@ describe('historical LOD cards and short-id drill-down', () => {
     const rawSuffix = await executeRecall(session as any, { seq: String(rawPage.nextSeq) })
     expect(rawSuffix.text).toContain('ORIGINAL_GAMMA')
 
-    await expect(executeRecall(session as any, { id: 'L2-9' })).rejects.toThrow(ToolArgsError)
+    const missing = await executeRecall(session as any, { id: 'L2-9' })
+    expect(missing.code).toBe('not_found')
+    expect(missing.message).toContain('L2-9')
+    expect(missing.text).toContain('[not_found]')
     await expect(executeRecall(session as any, { id: 'L1-1', grep: 'ORIGINAL' })).rejects.toThrow(ToolArgsError)
   })
 
@@ -669,21 +676,21 @@ describe('ctx_recall query search', () => {
     return session
   }
 
-  it('searches the whole raw log case-insensitively, reports seq/type/archive and ignores summary cards as hits', async () => {
+  it('searches the whole raw log case-insensitively, ranks prose/archive above tool-call echoes, and reports ownership', async () => {
     const session = queryFixture()
     const result = await executeRecall(session as any, { query: 'needle' })
-    expect(result.events.map(item => item.seq)).toEqual([0, 1, 2, 4])
+    expect(result.events.map(item => item.seq)).toEqual([0, 4, 5, 1, 2])
     expect(result.truncated).toBe(false)
     expect(result.images).toEqual([])
     expect(result.text).toContain('[1] seq=0 | type=user/message | archive=L1-1 (lod1)')
-    expect(result.text).toContain('[2] seq=1 | type=assistant/message | archive=L1-1 (lod1)')
-    expect(result.text).toContain('[3] seq=2 | type=tool/call')
-    expect(result.text).toContain('[4] seq=4 | type=user/message')
+    expect(result.text).toContain('[2] seq=4 | type=user/message')
+    expect(result.text).toContain('[3] seq=5 | type=user/message')
+    expect(result.text).toContain('[4] seq=1 | type=assistant/message | archive=L1-1 (lod1)')
+    expect(result.text).toContain('[5] seq=2 | type=tool/call')
     expect(result.text).toContain('【Needle】')
     expect(result.text).toContain('【NEEDLE】')
     expect(result.text).toContain('【needle】')
-    expect(result.text).not.toContain('seq=5')
-    expect(result.text).not.toContain('【needle too】')
+    expect(result.text).toContain('mentions【needle】too')
     expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, result)).toEqual([])
   })
 
@@ -701,8 +708,8 @@ describe('ctx_recall query search', () => {
 
     const fixture = queryFixture()
     const textOnly = await executeRecall(fixture as any, { query: 'needle', include: ['text'] })
-    expect(textOnly.events.map(item => item.seq)).toEqual([0, 1, 4])
-    expect(textOnly.text).not.toContain('[3] seq=2')
+    expect(textOnly.events.map(item => item.seq)).toEqual([0, 4, 5, 1])
+    expect(textOnly.text).not.toContain('seq=2 | type=tool/call')
   })
 
   it('restricts query to the raw coverage of an archive id and paginates hits with offset/nextOffset', async () => {
@@ -722,22 +729,166 @@ describe('ctx_recall query search', () => {
     expect(first.text).toContain('ctx_recall(query="needle", offset=1, limit=1')
     expect(first.events.map(item => item.seq)).toEqual([0])
     const second = await executeRecall(session as any, { query: 'needle', limit: 1, offset: first.nextOffset })
-    expect(second.text).toContain('[2] seq=1')
+    expect(second.text).toContain('[2] seq=4')
     expect(second.text).not.toContain('[1] seq=0')
-    expect(second.events.map(item => item.seq)).toEqual([1])
+    expect(second.events.map(item => item.seq)).toEqual([4])
     const scopedPage = await executeRecall(session as any, { id: 'L1-1', query: 'needle', limit: 1 })
     expect(scopedPage.text).toContain('ctx_recall(query="needle", id="L1-1", offset=1, limit=1')
   })
 
   it('rejects missing/conflicting selectors and overlong literal queries', async () => {
     const session = queryFixture()
-    await expect(executeRecall(session as any, {})).rejects.toThrow(/provide one of seq, id, or query/)
+    await expect(executeRecall(session as any, {})).rejects.toThrow(/provide one of seq, id, query, turn, or list=true/)
     await expect(executeRecall(session as any, { seq: '0', query: 'x' })).rejects.toThrow(/cannot be combined/)
     await expect(executeRecall(session as any, { seq: '0', id: 'L1-1' })).rejects.toThrow(/cannot be combined/)
     await expect(executeRecall(session as any, { query: 'x', grep: 'x' })).rejects.toThrow(/grep only applies to seq mode/)
+    await expect(executeRecall(session as any, { turn: 1, grep: 'x' })).rejects.toThrow(/grep only applies to seq mode/)
     await expect(executeRecall(session as any, { query: 'x'.repeat(65) })).rejects.toThrow(/at most 64/)
     await expect(executeRecall(session as any, { query: '' })).rejects.toThrow(ToolArgsError)
     await expect(executeRecall(session as any, { id: 'Z-1' })).rejects.toThrow(/id must be an archive id/)
-    await expect(executeRecall(session as any, { id: 'L2-1', query: 'needle' })).rejects.toThrow(/archive id L2-1 was not found/)
+    const missingScoped = await executeRecall(session as any, { id: 'L2-1', query: 'needle' })
+    expect(missingScoped.code).toBe('not_found')
+    expect(missingScoped.message).toContain('L2-1')
+  })
+})
+
+describe('ctx_recall background brick inventory and lookup', () => {
+  function makeBrick(overrides: Partial<Lod1BrickRecord> = {}): Lod1BrickRecord {
+    const text = [
+      'LOD1级归档，id：未分配',
+      '原始步骤seq范围：1-2',
+      '',
+      '**用户**：',
+      'BACKGROUND_USER_BODY',
+      '',
+      '**助手回复**：',
+      'BACKGROUND_ASSISTANT_BODY',
+      '',
+      '---',
+    ].join('\n')
+    const base: Lod1BrickRecord = {
+      schemaVersion: 1,
+      turnStartSeq: 0,
+      turnEndSeq: 3,
+      lastAssistantSeq: 2,
+      nonBodyTokens: 90_000,
+      cardTokens: estimateTokens(text),
+      rawTokens: 100_000,
+      needsTurnSummary: true,
+      turnSummaryStatus: 'pending',
+      contentHash: sha256Text(text),
+      text,
+      sourceSpans: [[1, 2]],
+      configHash: 'cfg',
+    }
+    return { ...base, ...overrides }
+  }
+
+  function backgroundEvents(withSummary: boolean): any[] {
+    const brick = makeBrick()
+    const events: any[] = [
+      event(0, 'turn/start', { turn: 1 }),
+      userEvent(1, 'BACKGROUND_USER_BODY'),
+      assistantEvent(2, 'BACKGROUND_ASSISTANT_BODY'),
+      event(3, 'turn/end', { turn: 1, reason: { kind: 'completed' } }),
+      event(4, LOD1_BRICK_RECORD_TYPE, brick, { ignorable: true }),
+    ]
+    if (withSummary) {
+      const summaryMarkdown = '## 工作总览\nBACKGROUND_SUMMARY_MARKER'
+      events.push(event(5, TURN_SUMMARY_RECORD_TYPE, {
+        schemaVersion: 1,
+        turnStartSeq: 0,
+        turnEndSeq: 3,
+        summaryMarkdown,
+        contentHash: sha256Text(summaryMarkdown),
+        selfSummaryTokens: estimateTokens(summaryMarkdown),
+        nonBodyTokens: 90_000,
+      }, { ignorable: true }))
+    }
+    return events
+  }
+
+  it('lists an uncommitted brick with real-time ready status and retrieves the merged effective LOD1', async () => {
+    const session = new FakeSession('background-ready', backgroundEvents(true))
+    const listed = await executeRecall(session as any, { list: true })
+    expect(listed.archives).toHaveLength(1)
+    expect(listed.archives![0]).toMatchObject({
+      id: 'brick:0-3', kind: 'background', level: 1, committed: false, onScreen: false,
+      turn: 1, seqStart: 1, seqEnd: 2, summaryStatus: 'ready',
+    })
+    expect(listed.text).toContain('id=brick:0-3')
+    expect(listed.text).toContain('summaryStatus=ready')
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, listed)).toEqual([])
+
+    for (const args of [{ id: 'brick:0-3' }, { id: 'turn:1' }, { turn: 1 }]) {
+      const got = await executeRecall(session as any, args)
+      expect(got.text).toContain('id="brick:0-3"')
+      expect(got.text).toContain('summaryStatus=ready')
+      expect(got.text).toContain('**本轮工作复盘**：')
+      expect(got.text).toContain('BACKGROUND_SUMMARY_MARKER')
+      expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, got)).toEqual([])
+    }
+    const scoped = await executeRecall(session as any, { id: 'brick:0-3', query: 'BACKGROUND_USER_BODY' })
+    expect(scoped.events[0]?.seq).toBe(1)
+    expect(scoped.text).not.toContain('BACKGROUND_SUMMARY_MARKER')
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, scoped)).toEqual([])
+  })
+
+  it('returns a pending mechanical brick and structured not_committed/not_found outcomes', async () => {
+    const session = new FakeSession('background-pending', backgroundEvents(false))
+    const listed = await executeRecall(session as any, { list: true })
+    expect(listed.archives![0]).toMatchObject({ id: 'brick:0-3', summaryStatus: 'pending' })
+    const pending = await executeRecall(session as any, { id: 'brick:0-3' })
+    expect(pending.text).toContain('summaryStatus=pending')
+    expect(pending.text).toContain('BACKGROUND_ASSISTANT_BODY')
+    expect(pending.text).not.toContain('**本轮工作复盘**：')
+
+    const notCommitted = await executeRecall(session as any, { id: 'L1-1' })
+    expect(notCommitted.code).toBe('not_committed')
+    expect(notCommitted.message).toContain('brick:0-3')
+    expect(notCommitted.message).toContain('summaryStatus=pending')
+    expect(notCommitted.text).toContain('[not_committed]')
+
+    const missingBrick = await executeRecall(session as any, { id: 'brick:99-100' })
+    expect(missingBrick.code).toBe('not_found')
+    expect(missingBrick.events).toEqual([])
+    const missingTurn = await executeRecall(session as any, { turn: 99 })
+    expect(missingTurn.code).toBe('not_found')
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, notCommitted)).toEqual([])
+  })
+
+  it('lists a committed archive instead of its absorbed background brick', async () => {
+    const events = backgroundEvents(true)
+    events.push(foldEvent(6, 'ctxlod-lod1', [[1, 2]], 'LOD1级归档，id：L1-1\n原始步骤seq范围：1-2\nCOMMITTED_BODY', 'L1-1'))
+    const session = new FakeSession('background-committed', events)
+    const listed = await executeRecall(session as any, { list: true })
+    expect(listed.archives).toHaveLength(1)
+    expect(listed.archives![0]).toMatchObject({ id: 'L1-1', kind: 'committed', committed: true, onScreen: true, summaryStatus: 'ready' })
+    expect(listed.text).not.toContain('id=brick:0-3')
+  })
+})
+
+describe('ctx_recall query denoise', () => {
+  it('excludes system/tool descriptions and every historical ctx_recall call-tree echo, keeps one best hit per seq', async () => {
+    const noisy = 'LOD1级归档'
+    const events = [
+      event(0, 'system/message', { message: { role: 'system', content: [textBlock(noisy + ' tool schema description')] } }),
+      toolCallEvent(1, 'run_code', { description: 'Search archive', code: 'await tools.ctx_recall({ query: "' + noisy + '" })' }, 'root'),
+      event(2, 'tool/ptc-dispatch-start', { rootCallId: 'root', parentCallId: 'root', subCallId: 'root:ptc:1', name: 'ctx_recall', arguments: { query: noisy } }),
+      event(3, 'tool/ptc-dispatch', { rootCallId: 'root', parentCallId: 'root', subCallId: 'root:ptc:1', name: 'ctx_recall', isError: false, content: [textBlock('ctx_recall page ' + noisy)] }),
+      toolResultEvent(4, 'root', 'outer echo ' + noisy + ' ctx_recall page'),
+      userEvent(5, noisy + ' user prose ' + noisy),
+      assistantEvent(6, 'assistant prose ' + noisy),
+    ]
+    const session = new FakeSession('query-denoise', events)
+    const result = await executeRecall(session as any, { query: noisy })
+    expect(result.events.map(item => item.seq)).toEqual([5, 6])
+    expect(result.text).not.toContain('seq=0 |')
+    expect(result.text).not.toContain('seq=1 |')
+    expect(result.text).not.toContain('seq=2 |')
+    expect(result.text).not.toContain('seq=3 |')
+    expect(result.text).not.toContain('seq=4 |')
+    expect(result.text.match(/^\[\d+\] seq=5 \|/gm)).toHaveLength(1)
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, result)).toEqual([])
   })
 })

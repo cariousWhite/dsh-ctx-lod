@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { ToolAnchorBuilder, signatureOf } from '../src/core/tools-anchor.js'
+import { MAX_ACTION_LINES_PER_TURN, ToolAnchorBuilder, signatureOf } from '../src/core/tools-anchor.js'
 
 describe('signatureOf', () => {
   it('never returns undefined and prioritizes description plus target/command hint', () => {
@@ -38,7 +38,7 @@ describe('ToolAnchorBuilder', () => {
     b.observeCall({ seq: 14, callId: 'a3', name: 'edit', arguments: JSON.stringify({ ...a, description: 'third' }) })
     b.observeResult({ seq: 15, callId: 'a3', isError: false })
     const lines = b.flushOps()
-    expect(lines).toEqual(['- 动作：edit a.ts (×3) (ok)'])
+    expect(lines).toEqual(['- 动作：edit a.ts (×3；失败 1 次) (ok)'])
     expect(lines[0]).not.toContain('first')
     expect(b.flushOps()).toEqual([])
   })
@@ -50,7 +50,7 @@ describe('ToolAnchorBuilder', () => {
     b.observeCall({ seq: 3, callId: 'c2', name: 'edit', arguments: JSON.stringify({ file_path: 'a.ts' }) })
     b.observeResult({ seq: 4, callId: 'c2', isError: true })
     const finished = b.finish()
-    expect(finished.lines).toEqual(['- 动作：edit a.ts (×2) (fail)'])
+    expect(finished.lines).toEqual(['- 动作：edit a.ts (×2；失败 1 次) (fail)'])
     expect(finished.lines[0]!.length).toBeLessThanOrEqual(240)
   })
 
@@ -97,6 +97,41 @@ describe('ToolAnchorBuilder', () => {
     expect(finished.lines.some(line => line.startsWith('- 动作：'))).toBe(true)
   })
 
+  it('folds a read-only run_code wrapper and all read-only nested dispatches into one 已读 summary', () => {
+    const b = new ToolAnchorBuilder()
+    b.observeCall({
+      seq: 1, callId: 'root', name: 'run_code',
+      arguments: JSON.stringify({ description: 'Inspect project files', code: '...' }),
+    })
+    b.observeCall({ seq: 2, callId: 'root:ptc:1', rootCallId: 'root', name: 'read', arguments: JSON.stringify({ file_path: 'src/a.ts' }) })
+    b.observeCall({ seq: 3, callId: 'root:ptc:2', rootCallId: 'root', name: 'grep', arguments: JSON.stringify({ pattern: 'needle', path: 'src' }) })
+    b.observeCall({ seq: 4, callId: 'root:ptc:3', rootCallId: 'root', name: 'ctx_recall', arguments: JSON.stringify({ query: 'needle' }) })
+    b.observeResult({ seq: 5, callId: 'root', isError: false })
+    const finished = b.finish()
+    expect(finished.lines).toEqual(['- 已读：run_code: Inspect project files（3 次只读子调用）'])
+    expect(finished.lines.some(line => line.startsWith('- 动作：'))).toBe(false)
+    expect(finished.rawReads).toBe(4)
+  })
+
+  it('does not hide a wrapper when any nested dispatch is a write', () => {
+    const b = new ToolAnchorBuilder()
+    b.observeCall({ seq: 1, callId: 'root', name: 'run_code', arguments: JSON.stringify({ description: 'Check and update', code: '...' }) })
+    b.observeCall({ seq: 2, callId: 'root:ptc:1', rootCallId: 'root', name: 'read', arguments: JSON.stringify({ file_path: 'src/a.ts' }) })
+    b.observeCall({ seq: 3, callId: 'root:ptc:2', rootCallId: 'root', name: 'edit', arguments: JSON.stringify({ file_path: 'src/a.ts', description: 'change a' }) })
+    const finished = b.finish()
+    expect(finished.lines.some(line => line.startsWith('- 动作：run_code'))).toBe(true)
+    expect(finished.lines.some(line => line.startsWith('- 动作：edit'))).toBe(true)
+  })
+
+  it('does not collapse a run_code wrapper when a nested message tool makes it non-read-only', () => {
+    const b = new ToolAnchorBuilder()
+    b.observeCall({ seq: 1, callId: 'root', name: 'run_code', arguments: JSON.stringify({ description: 'Search teammates', code: '...' }) })
+    b.observeCall({ seq: 2, callId: 'root:ptc:1', rootCallId: 'root', name: 'send_message', arguments: JSON.stringify({ agent: 'worker', message: 'go' }) })
+    const finished = b.finish()
+    expect(finished.lines.some(line => line.startsWith('- 动作：run_code'))).toBe(true)
+    expect(finished.lines.some(line => line.startsWith('- 已读：run_code'))).toBe(false)
+  })
+
   it('treats team_task_* as write/unknown 动作 bullets, never 已读 entries', () => {
     const b = new ToolAnchorBuilder()
     b.observeCall({ seq: 7, name: 'team_task_update', arguments: JSON.stringify({ task_id: 't1', action: 'claim', description: 'claim review' }) })
@@ -106,20 +141,21 @@ describe('ToolAnchorBuilder', () => {
     expect(finished.lines.some(line => line.startsWith('- 已读：'))).toBe(false)
   })
 
-  it('emits one <=240-char bullet per grouped action without losing operations', () => {
+  it('caps distinct action bullets per turn and reports the omitted remainder', () => {
     const b = new ToolAnchorBuilder()
     for (let seq = 1; seq <= 40; seq += 1) {
       b.observeCall({ seq, name: 'edit', arguments: JSON.stringify({ file_path: 'src/file-' + String(seq) + '.ts', description: 'a fairly long description for line capping' }) })
     }
-    const lines = b.flushOps()
-    expect(lines.length).toBe(40)
-    for (const line of lines) {
+    const lines = b.finish().lines
+    expect(lines.length).toBe(MAX_ACTION_LINES_PER_TURN + 1)
+    expect(lines.at(-1)).toBe('- 其余 20 条常规查询已省略')
+    for (const line of lines.slice(0, -1)) {
       expect(line.length).toBeLessThanOrEqual(240)
       expect(line.startsWith('- 动作：')).toBe(true)
     }
     const joined = lines.join('\n')
     expect(joined).not.toContain(' more')
-    for (let seq = 1; seq <= 40; seq += 1) expect(joined).toContain('[file-' + String(seq) + '.ts]')
+    for (let seq = 1; seq <= MAX_ACTION_LINES_PER_TURN; seq += 1) expect(joined).toContain('[file-' + String(seq) + '.ts]')
   })
 
   it('omits message-preserved tools and skill from the mechanical index', () => {

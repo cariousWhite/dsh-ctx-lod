@@ -32,8 +32,8 @@ describe('persistent unified self-summary template', () => {
       expect(prompt).toContain('严格纪律：')
       expect(prompt).toContain('1. 严禁调用任何工具，严禁继续修改代码或执行命令，只输出这份 Markdown 复盘文档。')
       expect(prompt).toContain('3. 去重原则：同一条事实、路径、配置、报错或结论全文只写一次，禁止跨章节重复罗列。')
-      expect(prompt).toContain('5. 不限字数，以还原关键技术细节与因果脉络为准')
-      expect(prompt).toContain('- **步骤目标与动作**：这一步要做什么，实际做了什么。')
+      expect(prompt).toContain('5. 不设硬性字数上限，但必须按阶段与结果聚合')
+      expect(prompt).toContain('- **阶段目标与结果**：这一阶段要达成什么，最终得到什么可验证结果。')
     }
     expect(noneEnded).toContain('请立即对你刚刚完成的这一轮工作')
     expect(noneEnded).toContain('## 工作总览与阶段划分')

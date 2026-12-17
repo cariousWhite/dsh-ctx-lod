@@ -24,7 +24,7 @@ import { parseToolArgs, signatureOf } from './tools-anchor.js'
 import { readTemplate, renderTemplate } from './text-templates.js'
 import { normalizeCardId, normalizeFileRefs, normalizeMediaRefs, normalizeSkillRefs } from './card-meta.js'
 
-export const DEFAULT_NON_BODY_SUMMARY_THRESHOLD = 50_000
+export const DEFAULT_NON_BODY_SUMMARY_THRESHOLD = 80_000
 
 const SELF_SUMMARY_TEMPLATE = readTemplate('prompts/self-summary.md')
 const SELF_SUMMARY_ANCHOR_TEMPLATE = readTemplate('prompts/self-summary-anchor.md')
@@ -262,11 +262,13 @@ function nestedMessageBlocks(event: SessionEvent): readonly unknown[] {
 
 /**
  * Deterministic work-process non-body token measurement for one turn. Only
- * reasoning, tool calls (direct and PTC dispatch starts) and tool results
- * (direct results and PTC dispatches) count. system/message, developer/message
- * and host-injected context notices (runtime-context, skill-catalog,
- * time-context, ptc-mode, user-approval, ...) are never counted, so they can
- * never push a light turn over the self-summary threshold.
+ * model-visible non-body material counts: reasoning, outer `tool/call`
+ * arguments and outer `tool/result` payloads. `tool/ptc-dispatch-start` and
+ * `tool/ptc-dispatch` are log-only (they do not project through
+ * `deriveMessages()`); their arguments/outputs are already represented by the
+ * enclosing outer call and result, so counting them would double-charge the
+ * threshold. system/message, developer/message and host-injected context
+ * notices are never counted either.
  */
 export function measureTurnNonBodyTokens(
   events: readonly SessionEvent[],
@@ -339,12 +341,9 @@ export function measureTurnNonBodyTokens(
       continue
     }
     if ((event.type as string) === 'tool/ptc-dispatch') {
-      const data = (event as unknown as { data: unknown }).data
-      const blocks = isRecord(data) && Array.isArray(data.content) ? data.content : []
-      const metrics = blockMetrics(blocks)
-      toolResultTokens += metrics.textTokens
-      addMetrics(metrics)
-      counts.toolResultEvents += 1
+      // Log-only inner dispatch: never projected into model context and already
+      // echoed by the enclosing run_code tool/result. Keep a diagnostic count,
+      // but do not charge its payload again.
       counts.ptcDispatches += 1
       continue
     }
@@ -352,13 +351,15 @@ export function measureTurnNonBodyTokens(
     // work produced by this turn; they never contribute to nonBodyTokens.
     if (event.type === 'system/message' || event.type === 'developer/message') continue
     const eventType = event.type as string
-    if (eventType === 'tool/call' || eventType === 'tool/ptc-dispatch-start') {
+    if (eventType === 'tool/ptc-dispatch-start') {
+      // Same rationale as tool/ptc-dispatch above: count for diagnostics only.
+      counts.ptcDispatchStarts += 1
+      continue
+    }
+    if (eventType === 'tool/call') {
       const data = (event as unknown as { data: unknown }).data
       if (!isRecord(data)) continue
       counts.toolCallEvents += 1
-      if (eventType === 'tool/ptc-dispatch-start') {
-        counts.ptcDispatchStarts += 1
-      }
       const name = typeof data.name === 'string' && data.name.length > 0 ? data.name : 'tool'
       const rawArgs = typeof data.arguments === 'string'
         ? data.arguments
@@ -375,8 +376,9 @@ export function measureTurnNonBodyTokens(
   }
   const totalTokens = userTextTokens + assistantTextTokens + subagentRoundTripTokens
     + reasoningTokens + toolCallTokens + toolResultTokens
-  // Strict work-process definition: reasoning + tool/call + tool/result
-  // (+ subagent tool round-trips) and nothing from host-injected context.
+  // Strict model-visible definition: reasoning + outer tool/call + outer
+  // tool/result (+ subagent round-trips) and nothing from log-only PTC events
+  // or host-injected context.
   const nonBodyTokens = subagentRoundTripTokens + reasoningTokens + toolCallTokens + toolResultTokens
   return {
     userTextTokens,

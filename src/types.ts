@@ -364,6 +364,28 @@ export interface RecallEventMeta {
   readonly card?: RecallCardInfo
 }
 
+/** One discoverable archive: committed on the model-visible surface, or a background brick. */
+export interface RecallArchiveItem {
+  /** `L1-1`, `L2-1`, ... for committed cards; `brick:<turnStartSeq>-<turnEndSeq>` for background bricks. */
+  readonly id: string
+  readonly kind: 'committed' | 'background'
+  readonly level: number
+  readonly committed: boolean
+  readonly onScreen: boolean
+  /** Turn number when it can be derived from `turn/start`. */
+  readonly turn?: number
+  /** Inclusive turn boundary seqs for a per-turn brick. */
+  readonly turnStartSeq?: number
+  readonly turnEndSeq?: number
+  /** Inclusive raw source coverage; min/max of sourceSpans. */
+  readonly seqStart: number
+  readonly seqEnd: number
+  readonly sourceSpans: [number, number][]
+  readonly summaryStatus: TurnSummaryStatus
+  /** Persisted event seq of a committed archive or the latest brick record. */
+  readonly eventSeq?: number
+}
+
 export interface RecallResult {
   status: 'live' | 'folded'
   folded?: FoldedInfo
@@ -374,6 +396,11 @@ export interface RecallResult {
   events: RecallEventMeta[]
   images: RecallImage[]
   text: string
+  /** Structured non-throwing lookup outcome; omitted on successful recalls. */
+  code?: 'not_found' | 'not_committed'
+  message?: string
+  /** Present for list mode: every discoverable committed archive and background brick. */
+  archives?: RecallArchiveItem[]
 }
 
 export interface RecallArgs {
@@ -384,6 +411,10 @@ export interface RecallArgs {
   limit?: number
   grep?: string
   include?: RecallInclude[]
+  /** Explicit inventory of committed archives plus uncommitted background bricks. */
+  list?: boolean
+  /** Locate a background brick by its human turn number (1-based). */
+  turn?: number
 }
 
 declare module '@deepseek-ai/dsh-llm' {

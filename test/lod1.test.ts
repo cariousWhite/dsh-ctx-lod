@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import { renderLod1Card, escapeLodMarkers, rawTokensForEvents, rawEventText } from '../src/core/lod1.js'
+import {
+  renderLod1Card,
+  escapeLodMarkers,
+  rawTokensForEvents,
+  rawEventText,
+  dedupeEmbeddedArchiveText,
+  escapeNestedArchiveBoundaries,
+} from '../src/core/lod1.js'
+import { sha256Text } from '../src/core/turn-summary.js'
+import { LOD1_BRICK_RECORD_TYPE } from '../src/types.js'
 import { eventsForSpans, planFoldSpan } from '../src/core/spans.js'
 import { estimateTokens } from '../src/core/tokens.js'
 import {
@@ -129,5 +138,109 @@ describe('renderLod1Card', () => {
     expect(at('**用户**：\nbody 5')).toBeGreaterThan(at('**上下文 (compact-checkpoint)**：'))
     expect(card.text).not.toContain('body 2')
     expect(card.text).not.toContain('body 4')
+  })
+})
+
+describe('LOD1 embedded archive safety', () => {
+  function oldArchiveText(marker: string): string {
+    return [
+      'LOD1级归档，id：未分配',
+      '原始步骤seq范围：0-1',
+      '',
+      '**用户**：',
+      'old user ' + marker,
+      '',
+      '**助手回复**：',
+      'old reply ' + 'X'.repeat(900),
+      '',
+      '---',
+    ].join('\n')
+  }
+
+  function oldBrickEvent(seq: number, text: string, start = 0, end = 1): any {
+    return event(seq, LOD1_BRICK_RECORD_TYPE, {
+      schemaVersion: 1,
+      turnStartSeq: start,
+      turnEndSeq: end,
+      lastAssistantSeq: end - 1,
+      nonBodyTokens: 90_000,
+      cardTokens: estimateTokens(text),
+      rawTokens: 100_000,
+      needsTurnSummary: true,
+      turnSummaryStatus: 'pending',
+      contentHash: sha256Text(text),
+      text,
+      sourceSpans: [[start, end - 1]],
+      configHash: 'cfg',
+    }, { ignorable: true })
+  }
+
+  it('replaces an exact long pasted old brick with a retrieval placeholder and leaves prose intact', () => {
+    const oldText = oldArchiveText('OLD_ROUND_MARKER')
+    const events = [oldBrickEvent(0, oldText)]
+    const body = 'BEFORE\n' + oldText + '\nAFTER'
+    const deduped = dedupeEmbeddedArchiveText(body, events as any, 1)
+    expect(deduped).toContain('BEFORE')
+    expect(deduped).toContain('AFTER')
+    expect(deduped).not.toContain('OLD_ROUND_MARKER')
+    expect(deduped).not.toContain('X'.repeat(200))
+    expect(deduped).toContain('已去重省略')
+    expect(deduped).toContain('ctx_recall(id="brick:0-1")')
+  })
+
+  it('does not fuzz ordinary prose, foreign documents, or a short quote of a header', () => {
+    const oldText = oldArchiveText('OLD_ROUND_MARKER')
+    const events = [oldBrickEvent(0, oldText)]
+    const foreign = 'LOD1级归档，id：external-doc\n' + 'Y'.repeat(1200)
+    expect(dedupeEmbeddedArchiveText(foreign, events as any, 1)).toBe(foreign)
+    const shortQuote = 'LOD1级归档，id：未分配\n只有标题的短引用'
+    expect(dedupeEmbeddedArchiveText(shortQuote, events as any, 1)).toBe(shortQuote)
+  })
+
+  it('quotes boundary-looking headers and standalone rules inside message bodies', () => {
+    const body = 'before\nLOD2级阶段归档，id：L2-9\n---\nafter\n> LOD1级归档，id：already-quoted'
+    const escaped = escapeNestedArchiveBoundaries(body)
+    expect(escaped).toContain('> LOD2级阶段归档，id：L2-9')
+    expect(escaped).toContain('> ---')
+    expect(escaped).toContain('> LOD1级归档，id：already-quoted')
+    expect(escaped.split('\n').filter(line => /^LOD\d+级(?:阶段)?归档，id：/.test(line))).toEqual([])
+  })
+
+  it('a new LOD1 that quotes a prior brick does not recursively embed the old archive', () => {
+    const oldText = oldArchiveText('OLD_ROUND_MARKER')
+    const events: any[] = [
+      oldBrickEvent(0, oldText),
+      userEvent(1, 'quote this old archive:\n' + oldText),
+      assistantEvent(2, 'I will quote it:\n' + oldText),
+    ]
+    const plan = planFoldSpan({ events, surfaceNodes: [1, 2] }, 0, 1)
+    const card = renderLod1Card({ events, plan, configHash: 'cfg' })
+    expect(card.text).toContain('已去重省略')
+    expect(card.text).not.toContain('OLD_ROUND_MARKER')
+    expect(card.text).not.toContain('X'.repeat(200))
+    expect(card.text.split('\n').filter(line => /^LOD1级归档，id：/.test(line))).toHaveLength(1)
+    expect(card.text.length).toBeLessThan(oldText.length)
+  })
+
+  it('keeps three mutually quoting rounds bounded with only one unquoted top-level header', () => {
+    const events: any[] = []
+    let previousText: string | undefined
+    let firstLength = 0
+    let nextSeq = 0
+    for (let round = 1; round <= 3; round += 1) {
+      const baseSeq = nextSeq
+      events.push(userEvent(nextSeq++, 'ROUND ' + String(round) + ' USER ' + 'U'.repeat(900)))
+      events.push(assistantEvent(nextSeq++, 'ROUND ' + String(round) + ' ASSISTANT\n'
+        + (previousText === undefined ? 'first answer ' : 'quoting previous archive:\n' + previousText)
+        + '\n' + 'A'.repeat(900)))
+      const plan = planFoldSpan({ events, surfaceNodes: [baseSeq, baseSeq + 1] }, 0, 1)
+      const card = renderLod1Card({ events, plan, configHash: 'cfg' })
+      expect(card.text.split('\n').filter(line => /^LOD1级归档，id：/.test(line))).toHaveLength(1)
+      expect(card.text.length).toBeLessThan(5000)
+      if (round === 1) firstLength = card.text.length
+      else expect(card.text.length).toBeLessThan(firstLength + 500)
+      previousText = card.text
+      events.push(oldBrickEvent(nextSeq++, card.text, baseSeq, baseSeq + 2))
+    }
   })
 })

@@ -359,7 +359,7 @@ describe('per-turn brick factory and hot-prefix turn summaries', () => {
     expect(parseTurnSummaryRecord({ ...summary, selfSummaryTokens: 1 })).toBeUndefined()
   })
 
-  it('counts PTC internal dispatches in non-body tokens and transcript anchors', async () => {
+  it('keeps PTC dispatches as transcript anchors but excludes them from non-body tokens', async () => {
     const events: any[] = [
       { seq: 0, time: 0, type: 'user/message', data: { id: 'u', role: 'user', content: [textBlock('go')], source: { kind: 'user' } } },
       { seq: 1, time: 0, type: 'tool/call', data: { turn: 1, step: 1, callId: 'root', name: 'run_code', arguments: '{"description":"batch"}' } },
@@ -385,15 +385,15 @@ describe('per-turn brick factory and hot-prefix turn summaries', () => {
           arguments: { agent: 'worker', message: 'FULL_PTC_PROMPT' }, isError: true, content: [textBlock('FAILED')],
         },
       },
-      { seq: 6, time: 0, type: 'tool/result', data: { turn: 1, step: 1, message: { id: 'tr', role: 'tool', content: [textBlock('OUTER_OUTPUT')], source: { kind: 'tool', callId: 'root' }, toolCallId: 'root' } } },
+      { seq: 6, time: 0, type: 'tool/result', data: { turn: 1, step: 1, message: { id: 'tr', role: 'tool', content: [textBlock('OUTER_OUTPUT READ_OUTPUT_BODY FAILED')], source: { kind: 'tool', callId: 'root' }, toolCallId: 'root' } } },
     ]
     const measured = measureTurnNonBodyTokens(events as any, 0, 6)
     expect(measured.counts.ptcDispatchStarts).toBe(2)
     expect(measured.counts.ptcDispatches).toBe(2)
-    expect(measured.counts.toolCallEvents).toBe(3)
-    expect(measured.counts.toolResultEvents).toBe(3)
-    expect(measured.toolCallTokens).toBeGreaterThan(0)
-    expect(measured.toolResultTokens).toBeGreaterThan(0)
+    expect(measured.counts.toolCallEvents).toBe(1)
+    expect(measured.counts.toolResultEvents).toBe(1)
+    expect(measured.toolCallTokens).toBe(estimateTokens('run_code\n{"description":"batch"}'))
+    expect(measured.toolResultTokens).toBe(estimateTokens('OUTER_OUTPUT READ_OUTPUT_BODY FAILED'))
     expect(measured.nonBodyTokens).toBe(
       measured.subagentRoundTripTokens + measured.reasoningTokens + measured.toolCallTokens
       + measured.toolResultTokens + measured.otherTokens,

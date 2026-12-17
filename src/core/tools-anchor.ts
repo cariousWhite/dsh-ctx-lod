@@ -9,6 +9,8 @@ export type ToolOutcome = 'pending' | 'ok' | 'fail'
 export interface ToolCallObservation {
   readonly seq: number
   readonly callId?: string
+  /** Root enclosing call for a nested PTC dispatch (undefined for a root call). */
+  readonly rootCallId?: string
   readonly name: string
   readonly arguments: string
   /** Explicit tool metadata wins over the universal read-only verb inference. */
@@ -28,6 +30,8 @@ export interface ToolAnchorFinish {
 }
 
 const MAX_OPS_LINE_CHARS = 240
+/** Hard cap on distinct mechanical action bullets per turn; overflow is counted, never silently dropped. */
+export const MAX_ACTION_LINES_PER_TURN = 20
 
 /** Tools whose prompts are represented as first-class To-* transcript entries. */
 export const MESSAGE_TOOLS: ReadonlySet<string> = new Set(['subagent', 'subagent_fork', 'send_message', 'schedule_create'])
@@ -48,6 +52,11 @@ export const READ_ONLY_VERB_PREFIXES = ['read', 'get', 'list', 'search', 'find',
 /** Action-like fields whose list_/get_/read_ value marks a query as read-only. */
 const READ_ONLY_ACTION_FIELDS = ['action', 'op', 'operation', 'method', 'verb'] as const
 const READ_ONLY_ACTION_VALUE = /^(?:list|get|read)(?:$|[_-]|[A-Z])/
+/** Explicitly known read-only domain tools whose names do not start with a generic read verb. */
+const READ_ONLY_TOOL_NAMES: ReadonlySet<string> = new Set(['ctx_recall', 'ctx_exp_turn_summary'])
+/** A generic executor description that promises only exploration, never a write. */
+const READ_ONLY_EXPLORATION_DESCRIPTION = /^(?:list|inspect|check|scan|filter|find|read|view|search)(?:$|[\s:：\-—_(（])/i
+const READ_ONLY_EXPLORATION_DESCRIPTION_ZH = /^(?:检查|查看|列出|扫描|统计)/
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -119,8 +128,16 @@ export function isReadOnlyToolName(name: string): boolean {
     .replace(/[^A-Za-z0-9]+/g, ' ')
     .trim()
     .toLowerCase()
+  if (READ_ONLY_TOOL_NAMES.has(name.trim().toLowerCase())) return true
   const head = normalized.split(' ')[0] ?? ''
   return (READ_ONLY_VERB_PREFIXES as readonly string[]).includes(head)
+}
+
+/** True when a generic executor's description explicitly promises read-only exploration. */
+export function isReadOnlyExplorationDescription(description: string | undefined): boolean {
+  if (description === undefined) return false
+  const trimmed = description.trim()
+  return READ_ONLY_EXPLORATION_DESCRIPTION.test(trimmed) || READ_ONLY_EXPLORATION_DESCRIPTION_ZH.test(trimmed)
 }
 
 /** True when explicit action-like arguments (action/op/method) name a list_/get_/read_ query. */
@@ -255,6 +272,9 @@ interface PendingOp {
   readonly signature: string
   readonly mergeKey?: string
   readonly fileBase?: string
+  readonly rootCallId?: string
+  /** Present when this root call's description promises read-only exploration. */
+  readonly exploration?: string
   outcome: ToolOutcome
 }
 
@@ -267,15 +287,21 @@ interface GroupedOp {
   lastSeq: number
   count: number
   outcome: ToolOutcome
+  failedCount: number
 }
 
 function opGroupText(group: GroupedOp): string {
   const outcome = group.outcome === 'pending' ? ' (pending)' : group.outcome === 'fail' ? ' (fail)' : ' (ok)'
   if (group.count <= 1) return group.signature + outcome
   const count = String(group.count)
-  if (group.fileBase !== undefined) return group.fileBase + ' (×' + count + ')' + outcome
+  const mixedFailures = group.failedCount > 0 && group.failedCount < group.count
+  const failed = mixedFailures ? '；失败 ' + String(group.failedCount) + ' 次' : ''
+  if (group.fileBase !== undefined) return group.fileBase + ' (×' + count + failed + ')' + outcome
+  if (mixedFailures && group.outcome === 'fail') {
+    return group.signature + ' (共 ' + count + ' 次；失败 ' + String(group.failedCount) + ' 次；最终失败)'
+  }
   const word = group.outcome === 'pending' ? 'pending' : group.outcome === 'fail' ? 'fail' : 'ok'
-  return group.signature + ' (' + word + ' ×' + count + ')'
+  return group.signature + ' (' + word + ' ×' + count + failed + ')'
 }
 
 function makeOpsLines(groups: readonly GroupedOp[]): string[] {
@@ -293,18 +319,47 @@ export class ToolAnchorBuilder {
   private readonly pendingByCallId = new Map<string, PendingOp>()
   private readonly activeReads = new Map<string, { seq: number; filePath?: string; display: string }>()
   private rawReads = 0
+  private actionLinesEmitted = 0
+  private omittedActionCount = 0
+  private readonly nestedTotal = new Map<string, number>()
+  private readonly nestedReadOnly = new Map<string, number>()
+  private readonly nestedNonReadOnly = new Map<string, number>()
+  private readonly nestedReadKeys = new Map<string, string[]>()
   private finished = false
 
   observeCall(observation: ToolCallObservation): void {
-    if (MESSAGE_TOOLS.has(observation.name) || observation.name === 'skill') return
     const args = parseToolArgs(observation.arguments)
+    const nestedRoot = observation.rootCallId
+    if (nestedRoot !== undefined) {
+      this.nestedTotal.set(nestedRoot, (this.nestedTotal.get(nestedRoot) ?? 0) + 1)
+    }
+    if (MESSAGE_TOOLS.has(observation.name) || observation.name === 'skill') {
+      // These are represented as dedicated transcript entries, not actions.
+      // A nested one is still evidence that an enclosing executor was not
+      // purely a read-only exploration.
+      if (nestedRoot !== undefined) {
+        this.nestedNonReadOnly.set(nestedRoot, (this.nestedNonReadOnly.get(nestedRoot) ?? 0) + 1)
+      }
+      return
+    }
     const readOnly = observation.readOnly
       ?? (isReadOnlyToolName(observation.name) || isReadOnlyActionArgs(args))
     if (readOnly) {
       this.rawReads += 1
+      if (nestedRoot !== undefined) {
+        this.nestedReadOnly.set(nestedRoot, (this.nestedReadOnly.get(nestedRoot) ?? 0) + 1)
+      }
       const read = readRecordOf(observation.name, args)
       this.activeReads.set(read.key, { seq: observation.seq, ...(read.filePath === undefined ? {} : { filePath: read.filePath }), display: read.display })
+      if (nestedRoot !== undefined) {
+        const keys = this.nestedReadKeys.get(nestedRoot) ?? []
+        keys.push(read.key)
+        this.nestedReadKeys.set(nestedRoot, keys)
+      }
       return
+    }
+    if (nestedRoot !== undefined) {
+      this.nestedNonReadOnly.set(nestedRoot, (this.nestedNonReadOnly.get(nestedRoot) ?? 0) + 1)
     }
 
     const writePaths = writePathsOf(args)
@@ -317,13 +372,16 @@ export class ToolAnchorBuilder {
 
     const mergePath = writePaths.length === 1 ? writePaths[0] : undefined
     const mergeKey = mergePath === undefined ? undefined : observation.name + '\u0000' + mergePath
+    const description = nonEmptyString(args.description)
     const op: PendingOp = {
       seq: observation.seq,
       ...(observation.callId === undefined ? {} : { callId: observation.callId }),
+      ...(nestedRoot === undefined ? {} : { rootCallId: nestedRoot }),
       tool: observation.name,
       signature: signatureOf(observation.name, args),
       ...(mergeKey === undefined ? {} : { mergeKey }),
       ...(mergePath === undefined ? {} : { fileBase: observation.name + ' ' + basenameOf(mergePath) }),
+      ...(isReadOnlyExplorationDescription(description) ? { exploration: description as string } : {}),
       outcome: 'pending',
     }
     this.pending.push(op)
@@ -339,24 +397,45 @@ export class ToolAnchorBuilder {
   /** Flush accumulated non-read actions as operation-index bullets. */
   flushOps(): string[] {
     if (this.pending.length === 0) return []
-    const groups: GroupedOp[] = []
+    // A generic executor whose description promises exploration AND whose
+    // nested PTC calls were all read-only is a read, not an action. It is
+    // promoted out of 动作 and represented once in 已读 with the nested count.
+    const convertedRoots = new Set<string>()
     for (const op of this.pending) {
-      const last = groups[groups.length - 1]
-      const sameFileMerge = (
-        last !== undefined && op.mergeKey !== undefined && last.mergeKey === op.mergeKey
-        && last.tool === op.tool && last.fileBase === op.fileBase
-      )
-      const sameAdjacent = (
-        last !== undefined && op.mergeKey === undefined && last.mergeKey === undefined
-        && last.tool === op.tool && last.signature === op.signature
-        && last.fileBase === op.fileBase && last.outcome === op.outcome
-      )
-      if (sameFileMerge || sameAdjacent) {
-        last.count += 1
-        if (sameFileMerge) last.outcome = op.outcome
-        last.lastSeq = op.seq
+      if (op.rootCallId !== undefined || op.callId === undefined || op.exploration === undefined) continue
+      const total = this.nestedTotal.get(op.callId) ?? 0
+      const nonReadOnly = this.nestedNonReadOnly.get(op.callId) ?? 0
+      if (total <= 0 || nonReadOnly > 0) continue
+      convertedRoots.add(op.callId)
+      this.rawReads += 1
+      const nested = this.nestedReadOnly.get(op.callId) ?? total
+      for (const key of this.nestedReadKeys.get(op.callId) ?? []) this.activeReads.delete(key)
+      const display = op.tool + ': ' + shorten(op.exploration, 120) + '（' + String(nested) + ' 次只读子调用）'
+      this.activeReads.set('exploration:' + op.callId, { seq: op.seq, display })
+    }
+    const remainingPending = convertedRoots.size === 0
+      ? this.pending
+      : this.pending.filter(op => op.callId === undefined || !convertedRoots.has(op.callId))
+    if (remainingPending.length === 0) {
+      this.pending = []
+      this.pendingByCallId.clear()
+      this.clearNestedCounters()
+      return []
+    }
+    const groups: GroupedOp[] = []
+    const byKey = new Map<string, GroupedOp>()
+    for (const op of remainingPending) {
+      const key = op.mergeKey !== undefined
+        ? 'file\u0000' + op.mergeKey
+        : 'sig\u0000' + op.tool + '\u0000' + op.signature + '\u0000' + (op.fileBase ?? '')
+      const existing = byKey.get(key)
+      if (existing !== undefined) {
+        existing.count += 1
+        existing.lastSeq = op.seq
+        existing.outcome = op.outcome
+        if (op.outcome === 'fail') existing.failedCount += 1
       } else {
-        groups.push({
+        const group: GroupedOp = {
           tool: op.tool,
           signature: op.signature,
           ...(op.mergeKey === undefined ? {} : { mergeKey: op.mergeKey }),
@@ -365,12 +444,27 @@ export class ToolAnchorBuilder {
           lastSeq: op.seq,
           count: 1,
           outcome: op.outcome,
-        })
+          failedCount: op.outcome === 'fail' ? 1 : 0,
+        }
+        byKey.set(key, group)
+        groups.push(group)
       }
     }
     this.pending = []
     this.pendingByCallId.clear()
-    return makeOpsLines(groups)
+    this.clearNestedCounters()
+    const room = Math.max(0, MAX_ACTION_LINES_PER_TURN - this.actionLinesEmitted)
+    const emitted = groups.slice(0, room)
+    this.actionLinesEmitted += emitted.length
+    this.omittedActionCount += groups.length - emitted.length
+    return makeOpsLines(emitted)
+  }
+
+  private clearNestedCounters(): void {
+    this.nestedTotal.clear()
+    this.nestedReadOnly.clear()
+    this.nestedNonReadOnly.clear()
+    this.nestedReadKeys.clear()
   }
 
   /** Force the final action flush and append deduped `- 已读：` bullets. */
@@ -378,6 +472,9 @@ export class ToolAnchorBuilder {
     if (this.finished) return { lines: [], rawReads: this.rawReads, retainedReads: this.activeReads.size }
     this.finished = true
     const lines = this.flushOps()
+    if (this.omittedActionCount > 0) {
+      lines.push('- 其余 ' + String(this.omittedActionCount) + ' 条常规查询已省略')
+    }
     const reads = [...this.activeReads.values()].sort((a, b) => a.seq - b.seq)
     for (const read of reads) {
       lines.push('- 已读：' + read.display)

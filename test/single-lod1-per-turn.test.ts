@@ -248,8 +248,8 @@ describe('one formal LOD1 per closed turn (interim ctxlod-segment final merger)'
         'STAGE2_RECAP_MARKER',
         '**尾段收口**：',
         'TAIL_RECAP_MARKER',
-        'FINAL_REPLY_MARKER',
         '**操作索引**：',
+        'FINAL_REPLY_MARKER',
       ]
       let cursor = -1
       for (const needle of ordered) {

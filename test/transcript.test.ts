@@ -124,7 +124,7 @@ describe('transcript: inline media, operation index and omissions', () => {
     expect(joined).not.toContain('ctx_recall(seq=')
   })
 
-  it('collects operations in one trailing 操作索引 with 动作 and 已读 bullets and chronological flush boundaries', () => {
+  it('emits 操作索引 at each chronological message boundary with 动作 and 已读 bullets', () => {
     const events = [
       userEvent(0, 'go'),
       toolCallEvent(1, 'edit', { file_path: 'src/a.ts', description: 'edit a' }, 'c1'),
@@ -136,15 +136,40 @@ describe('transcript: inline media, operation index and omissions', () => {
     ]
     const built = buildTranscript(events as any)
     const joined = built.lines.join('\n')
-    const index = joined.indexOf('**操作索引**：')
-    expect(index).toBeGreaterThan(joined.indexOf('**助手回复**：'))
-    expect(joined.slice(0, index)).not.toContain('- 动作：')
+    const firstIndex = joined.indexOf('**操作索引**：')
+    const lastIndex = joined.lastIndexOf('**操作索引**：')
+    expect(firstIndex).toBeGreaterThan(joined.indexOf('**用户**：'))
+    expect(firstIndex).toBeLessThan(joined.indexOf('**助手回复**：'))
+    expect(lastIndex).toBeGreaterThan(joined.indexOf('**助手回复**：'))
     expect(joined).toContain('- 动作：edit: edit a [a.ts] (ok)')
     expect(joined).toContain('- 动作：pwsh: run checks [npm] (fail)')
     expect(joined).toContain('- 已读：read src/a.ts')
     expect(joined).not.toContain('- 动作：read')
     expect(joined).not.toContain('<manifest')
     expect(joined).not.toContain('[ops seq=')
+  })
+
+  it('keeps a mid-turn second user message between its before/after operation blocks', () => {
+    const events = [
+      userEvent(0, 'FIRST_USER_INPUT'),
+      toolCallEvent(1, 'edit', { file_path: 'src/a.ts', description: 'edit after first' }, 'c1'),
+      toolResultEvent(2, 'c1', 'ok'),
+      userEvent(3, 'SECOND_USER_INPUT'),
+      toolCallEvent(4, 'pwsh', { description: 'check after second', command: 'npm test' }, 'c2'),
+      toolResultEvent(5, 'c2', 'ok'),
+      assistantEvent(6, 'FINAL_ASSISTANT_OUTPUT'),
+    ]
+    const joined = buildTranscript(events as any).lines.join('\n')
+    const firstUser = joined.indexOf('FIRST_USER_INPUT')
+    const firstOps = joined.indexOf('**操作索引**：')
+    const secondUser = joined.indexOf('SECOND_USER_INPUT')
+    const secondOps = joined.indexOf('**操作索引**：', firstOps + 1)
+    const finalReply = joined.indexOf('FINAL_ASSISTANT_OUTPUT')
+    expect(firstUser).toBeGreaterThanOrEqual(0)
+    expect(firstOps).toBeGreaterThan(firstUser)
+    expect(secondUser).toBeGreaterThan(firstOps)
+    expect(secondOps).toBeGreaterThan(secondUser)
+    expect(finalReply).toBeGreaterThan(secondOps)
   })
 
   it('reports omitted reasoning/tool args/tool output with the shared token estimator', () => {

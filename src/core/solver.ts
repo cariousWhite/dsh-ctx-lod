@@ -68,7 +68,7 @@ export interface SolverRules {
   readonly turnSummaryThresholdTokens: number
 }
 
-export const DEFAULT_TURN_SUMMARY_THRESHOLD_TOKENS = 50_000
+export const DEFAULT_TURN_SUMMARY_THRESHOLD_TOKENS = 80_000
 export const DEFAULT_EMERGENCY_CEILING_RATIO = 0.85
 
 export const DEFAULT_SOLVER_RULES: SolverRules = {
