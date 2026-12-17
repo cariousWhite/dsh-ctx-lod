@@ -419,4 +419,81 @@ describe('SPEC v3 per-layer independent-quota solver', () => {
       measureLod1: () => ({ cardTokens: 10, rawTokens: 400 }),
     })).toThrow(RangeError)
   })
+
+  it('coalesces [User] + interim segment + tail into one logical turn and matches its single whole-turn brick', () => {
+    const blocks = makeBlocks([
+      { kind: 'raw-turn', tokens: 300, turnStartSeq: 1, turnEndSeq: 9 },
+      { kind: 'artifact', level: 1, tokens: 100, foldSeq: 50, turnStartSeq: 1, turnEndSeq: 9 },
+      { kind: 'raw-turn', tokens: 400, turnStartSeq: 1, turnEndSeq: 9 },
+    ])
+    blocks[1] = { ...blocks[1]!, interim: true }
+    const brick = {
+      turnStartSeq: 1, turnEndSeq: 9, cardTokens: 50, rawTokens: 800,
+      sourceCardTokens: 50, sourceRawTokens: 800, text: 'whole-turn brick',
+      hasTurnSummary: true, turnSummaryStatus: 'ready' as const,
+    }
+    const decision = run(blocks, {
+      rules: { ...RULES, lod0PrebakeTokens: 1000, lod0ReplaceTokens: 700 },
+      availableLod1Bricks: [brick],
+      measure: () => { throw new Error('a whole-turn brick must be used verbatim') },
+    })
+    expect(decision.actions).toHaveLength(1)
+    expect(decision.actions[0]).toMatchObject({
+      kind: 'fold-raw-to-lod1',
+      startIndex: 0,
+      endIndex: 2,
+      targetLevel: 1,
+      lod1Brick: brick,
+    })
+    expect(decision.actions[0]!.sourceSpans).toEqual(normalizeSourceSpans(
+      blocks.flatMap(block => block.sourceSpans),
+    ))
+    // The interim segment is not an independent LOD1-layer card slot.
+    expect(decision.telemetry.layers.find(layer => layer.level === 0)?.tokens).toBe(800)
+    expect(decision.telemetry.layers.find(layer => layer.level === 1)).toBeUndefined()
+  })
+
+  it('allows an interim-containing closed turn to complete even when its final card is not smaller', () => {
+    const blocks = makeBlocks([
+      { kind: 'raw-turn', tokens: 200, turnStartSeq: 1, turnEndSeq: 9 },
+      { kind: 'artifact', level: 1, tokens: 100, foldSeq: 50, turnStartSeq: 1, turnEndSeq: 9 },
+    ])
+    blocks[1] = { ...blocks[1]!, interim: true }
+    const brick = {
+      turnStartSeq: 1, turnEndSeq: 9, cardTokens: 350, rawTokens: 300,
+      sourceCardTokens: 350, sourceRawTokens: 300, text: 'expand to finish',
+      hasTurnSummary: true, turnSummaryStatus: 'ready' as const,
+    }
+    const decision = run(blocks, {
+      rules: { ...RULES, lod0PrebakeTokens: 100, lod0ReplaceTokens: 300 },
+      availableLod1Bricks: [brick],
+    })
+    expect(decision.actions).toHaveLength(1)
+    expect(decision.actions[0]).toMatchObject({ startIndex: 0, endIndex: 1, lod1Brick: brick })
+  })
+
+  it('skips an unprofitable single block instead of stopping the whole scan chain', () => {
+    const blocks = makeBlocks([
+      { kind: 'raw-turn', tokens: 300, turnStartSeq: 1, turnEndSeq: 3 },
+      { kind: 'raw-turn', tokens: 300, turnStartSeq: 4, turnEndSeq: 6 },
+      { kind: 'raw-turn', tokens: 300, turnStartSeq: 7, turnEndSeq: 9 },
+    ])
+    const unprofitable = {
+      turnStartSeq: 1, turnEndSeq: 3, cardTokens: 400, rawTokens: 300,
+      sourceCardTokens: 400, sourceRawTokens: 300, text: 'grows the turn',
+      hasTurnSummary: false, turnSummaryStatus: 'ready' as const,
+    }
+    const profitable = {
+      turnStartSeq: 7, turnEndSeq: 9, cardTokens: 40, rawTokens: 300,
+      sourceCardTokens: 40, sourceRawTokens: 300, text: 'shrinks the turn',
+      hasTurnSummary: false, turnSummaryStatus: 'ready' as const,
+    }
+    const decision = run(blocks, {
+      rules: { ...RULES, lod0PrebakeTokens: 500, lod0ReplaceTokens: 500 },
+      availableLod1Bricks: [unprofitable, profitable],
+      measure: () => ({ cardTokens: 45, rawTokens: 300 }),
+    })
+    expect(decision.actions.map(action => action.startIndex)).toEqual([1, 2])
+    expect(decision.actions.every(action => action.startIndex !== 0)).toBe(true)
+  })
 })

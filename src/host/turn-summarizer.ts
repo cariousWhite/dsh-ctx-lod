@@ -32,6 +32,7 @@ import {
   turnKey,
   validateTurnSummaryMarkdown,
 } from '../core/turn-summary.js'
+import { attachRecapSectionsToLod1Text, formatLod1RecapSections, type Lod1RecapSection } from '../core/turn-summary.js'
 import {
   LOD1_BRICK_RECORD_TYPE,
   TURN_SEGMENT_RECORD_TYPE,
@@ -51,6 +52,8 @@ import { DEFAULT_SOLVER_RULES } from '../core/solver.js'
 export interface Lod1SegmentReplacement {
   readonly key: string
   readonly turnStartSeq: number
+  /** Internal interim segment label (`S1-1`); never an L1 ordinal. */
+  readonly segmentId?: string
   readonly startSeq: number
   readonly endSeq: number
   readonly sourceSpans: readonly (readonly [number, number])[]
@@ -77,6 +80,8 @@ export interface TurnSummarizerOptions {
   readonly thresholdTokens?: number
   /** LOD0 original-text pre-bake line (default 150_000) used by step/end segment detection. */
   readonly lod0PrebakeTokens?: number
+  /** Minimum original raw tokens a new interim segment must cover (default 50_000). */
+  readonly minSegmentRawTokens?: number
   readonly maxRetries?: number
   readonly retryBaseDelayMs?: number
   readonly retryMaxDelayMs?: number
@@ -86,11 +91,12 @@ export interface TurnSummarizerOptions {
 }
 
 export const DEFAULT_TURN_SUMMARY_MAX_RETRIES = 1
+export const DEFAULT_MIN_SEGMENT_RAW_TOKENS = 50_000
 const DEFAULT_RETRY_BASE_DELAY_MS = 2_000
 const DEFAULT_RETRY_MAX_DELAY_MS = 30_000
 
 interface MutableBrick {
-  readonly record: Lod1BrickRecord
+  record: Lod1BrickRecord
   status: TurnSummaryStatus
   summaryMarkdown?: string
   summaryRecord?: TurnSummaryRecord
@@ -195,6 +201,35 @@ function surfaceLod0Tokens(events: readonly SessionEvent[], surfaceNodes: readon
   return tokens
 }
 
+/**
+ * The open turn's own still-unfolded raw volume. Closed turns and applied
+ * interim segment cards are both excluded: only raw surface nodes strictly
+ * after this turn's `turn/start` count. This is the sole input to Rule B.
+ */
+function countOpenTurnUnfoldedRawTokens(
+  events: readonly SessionEvent[],
+  surfaceNodes: readonly number[],
+  turnStartSeq: number,
+): number {
+  let tokens = 0
+  for (const seq of surfaceNodes) {
+    if (seq <= turnStartSeq) continue
+    const event = events[seq]
+    if (event === undefined) continue
+    if (ownFoldSourceOf(event) !== undefined) continue
+    tokens += estimateTokens(rawEventText(event))
+  }
+  return tokens
+}
+
+function turnOrdinalAt(events: readonly SessionEvent[], turnStartSeq: number): number {
+  let ordinal = 0
+  for (let seq = 0; seq <= turnStartSeq && seq < events.length; seq += 1) {
+    if (events[seq]?.type === 'turn/start') ordinal += 1
+  }
+  return Math.max(1, ordinal)
+}
+
 function segmentApplied(
   events: readonly SessionEvent[],
   surfaceNodes: readonly number[],
@@ -231,6 +266,7 @@ export class TurnSummarizer implements Lod1BrickSource {
   private readonly getProjections: (() => readonly SessionMessageProjection[]) | undefined
   private readonly thresholdTokens: number
   private readonly lod0PrebakeTokens: number
+  private readonly minSegmentRawTokens: number
   private readonly maxRetries: number
   private readonly retryBaseDelayMs: number
   private readonly retryMaxDelayMs: number
@@ -253,6 +289,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     this.getProjections = options.getProjections
     this.thresholdTokens = options.thresholdTokens ?? DEFAULT_NON_BODY_SUMMARY_THRESHOLD
     this.lod0PrebakeTokens = options.lod0PrebakeTokens ?? DEFAULT_SOLVER_RULES.lod0PrebakeTokens
+    this.minSegmentRawTokens = options.minSegmentRawTokens ?? DEFAULT_MIN_SEGMENT_RAW_TOKENS
     this.maxRetries = options.maxRetries ?? DEFAULT_TURN_SUMMARY_MAX_RETRIES
     this.retryBaseDelayMs = options.retryBaseDelayMs ?? DEFAULT_RETRY_BASE_DELAY_MS
     this.retryMaxDelayMs = options.retryMaxDelayMs ?? DEFAULT_RETRY_MAX_DELAY_MS
@@ -264,6 +301,9 @@ export class TurnSummarizer implements Lod1BrickSource {
     }
     if (!finiteNonNegative(this.lod0PrebakeTokens) || this.lod0PrebakeTokens <= 0) {
       throw new RangeError('dsh-ctx-lod: lod0PrebakeTokens must be positive and finite')
+    }
+    if (!finiteNonNegative(this.minSegmentRawTokens) || this.minSegmentRawTokens < 0) {
+      throw new RangeError('dsh-ctx-lod: minSegmentRawTokens must be finite and non-negative')
     }
     if (!Number.isSafeInteger(this.maxRetries) || this.maxRetries < 0) {
       throw new RangeError('dsh-ctx-lod: turn summary maxRetries must be a non-negative integer')
@@ -386,9 +426,11 @@ export class TurnSummarizer implements Lod1BrickSource {
     this.mergePersisted(state, events)
     const surface = foldSurface(events.slice(0, endSeq + 1), this.projections())
     const surfaceNodes = surface.nodes.map(Number)
-    if (surfaceLod0Tokens(events, surfaceNodes) < this.lod0PrebakeTokens) return
     const userSeq = findTurnUserSeq(events, open.startSeq, endSeq)
     if (userSeq === undefined) return
+    // Rule B: only this open turn's own unfolded raw volume may trigger an
+    // interim segment. Older closed turns never lend their tokens here.
+    if (countOpenTurnUnfoldedRawTokens(events, surfaceNodes, open.startSeq) < this.lod0PrebakeTokens) return
     const segments = this.segmentsForTurn(state, open.startSeq).filter(segment => segment.record.status !== 'failed')
     const latest = segments[segments.length - 1]
     if (latest !== undefined) {
@@ -408,6 +450,15 @@ export class TurnSummarizer implements Lod1BrickSource {
       endIndex = index
     }
     if (startIndex < 0 || endIndex < startIndex) return
+    let candidateRawTokens = 0
+    for (let index = startIndex; index <= endIndex; index += 1) {
+      const nodeSeq = surfaceNodes[index] as number
+      const nodeEvent = events[nodeSeq]
+      if (nodeEvent === undefined || ownFoldSourceOf(nodeEvent) !== undefined) continue
+      candidateRawTokens += estimateTokens(rawEventText(nodeEvent))
+    }
+    // A tiny leftover after the previous segment is never sliced again.
+    if (candidateRawTokens < this.minSegmentRawTokens) return
     let plan
     try {
       plan = planFoldSpan({ events, surfaceNodes: surfaceNodes.slice(0, endIndex + 1) }, startIndex, endIndex)
@@ -418,11 +469,20 @@ export class TurnSummarizer implements Lod1BrickSource {
     if (plan.coveredMinSeq <= previousBoundary) return
     const userIndex = surfaceNodes.indexOf(userSeq)
     if (userIndex >= 0 && plan.startIndex <= userIndex) return
-    const card = renderLod1Card({ events, plan, configHash: this.configHash, stage: 'in-turn-segment' })
+    const segmentId = 'S' + String(turnOrdinalAt(events, open.startSeq)) + '-' + String(segments.length + 1)
+    const card = renderLod1Card({
+      events,
+      plan,
+      configHash: this.configHash,
+      stage: 'in-turn-segment',
+      segmentId,
+      turnStartSeq: open.startSeq,
+    })
     const measurement = measureTurnNonBodyTokens(events, plan.coveredMinSeq, plan.coveredMaxSeq)
     const record: TurnSegmentRecord = {
       schemaVersion: 1,
       turnStartSeq: open.startSeq,
+      segmentId,
       boundarySeq: endSeq,
       // Dense, gap-free log range: Segment_A starts at userSeq+1; Segment_B/C
       // starts at the previous segment's segmentEndSeq+1.
@@ -442,7 +502,7 @@ export class TurnSummarizer implements Lod1BrickSource {
       status: 'pending',
       sourceSpans: normalizeSourceSpans(card.source.sourceSpans).map(span => [span[0], span[1]] as [number, number]),
       configHash: this.configHash,
-      ...(card.source.cardId === undefined ? {} : { cardId: card.source.cardId }),
+      ...(card.source.kind === 'ctxlod-segment' ? {} : { cardId: card.source.cardId }),
       mediaRefs: card.source.mediaRefs ?? [],
       skills: card.source.skills ?? [],
       files: card.source.files ?? [],
@@ -536,7 +596,9 @@ export class TurnSummarizer implements Lod1BrickSource {
         text: card.text,
         sourceSpans: normalizeSourceSpans(card.source.sourceSpans).map(span => [span[0], span[1]] as [number, number]),
         configHash: this.configHash,
-        ...(card.source.cardId === undefined ? {} : { cardId: card.source.cardId }),
+        ...(card.source.kind === 'ctxlod-segment' || card.source.cardId === undefined
+          ? {}
+          : { cardId: card.source.cardId }),
         mediaRefs: card.source.mediaRefs ?? [],
         skills: card.source.skills ?? [],
         files: card.source.files ?? [],
@@ -604,6 +666,8 @@ export class TurnSummarizer implements Lod1BrickSource {
     }
     const plan = planFoldSpan({ events, surfaceNodes }, startIndex, endIndex)
     const card = renderLod1Card({ events, plan, configHash: this.configHash })
+    if (card.source.kind === 'ctxlod-segment') throw new Error('super-turn closure requires a formal LOD1 render')
+    const source = card.source
     const measurement = measureTurnNonBodyTokens(events, range.startSeq, range.endSeq)
     const record: Lod1BrickRecord = {
       schemaVersion: 1,
@@ -611,18 +675,18 @@ export class TurnSummarizer implements Lod1BrickSource {
       turnEndSeq: range.endSeq,
       lastAssistantSeq: lastAssistantSeq(events, range.startSeq, range.endSeq),
       nonBodyTokens: measurement.nonBodyTokens,
-      cardTokens: card.source.cardTokens,
-      rawTokens: card.source.rawTokens,
+      cardTokens: source.cardTokens,
+      rawTokens: source.rawTokens,
       needsTurnSummary: true,
       turnSummaryStatus: 'pending',
       contentHash: sha256Text(card.text),
       text: card.text,
-      sourceSpans: normalizeSourceSpans(card.source.sourceSpans).map(span => [span[0], span[1]] as [number, number]),
+      sourceSpans: normalizeSourceSpans(source.sourceSpans).map(span => [span[0], span[1]] as [number, number]),
       configHash: this.configHash,
-      ...(card.source.cardId === undefined ? {} : { cardId: card.source.cardId }),
-      mediaRefs: card.source.mediaRefs ?? [],
-      skills: card.source.skills ?? [],
-      files: card.source.files ?? [],
+      ...(source.cardId === undefined ? {} : { cardId: source.cardId }),
+      mediaRefs: source.mediaRefs ?? [],
+      skills: source.skills ?? [],
+      files: source.files ?? [],
     }
     try {
       await safeAppendLodRecord(session, LOD1_BRICK_RECORD_TYPE, record, this.appendRecord)
@@ -634,17 +698,25 @@ export class TurnSummarizer implements Lod1BrickSource {
     const brick: MutableBrick = { record, status: 'pending' }
     state.bricks.set(turnKey(range.startSeq, range.endSeq), brick)
 
+    let finalized = false
     try {
       for (const segment of segments) this.ensurePendingSegmentJob(state, session, segment)
       for (const segment of segments) {
         if (segment.completion !== undefined) await segment.completion
       }
       if (this.disposed) return
-      // Preserve every frozen segment summary in timeline order (Segment_A,
-      // Segment_B, Segment_C...) before appending the final tail closure.
-      const segmentMarkdowns = segments
-        .map(segment => segment.record.status === 'ready' ? segment.record.summaryMarkdown : undefined)
-        .filter((markdown): markdown is string => markdown !== undefined && markdown.trim().length > 0)
+      // Preserve every frozen segment summary in timeline order as labelled
+      // recap sections of the single formal LOD1 (stage 1, stage 2, ...).
+      const sections: Lod1RecapSection[] = []
+      for (let index = 0; index < segments.length; index += 1) {
+        const segment = segments[index] as MutableSegment
+        const markdown = segment.record.status === 'ready' ? segment.record.summaryMarkdown : undefined
+        if (markdown === undefined || markdown.trim().length === 0) continue
+        sections.push({
+          heading: '本轮工作复盘 · 阶段 ' + String(index + 1),
+          markdown,
+        })
+      }
       const finalAssistant = lastAssistantSeq(events, range.startSeq, range.endSeq)
       const tailStart = lastSegment.record.segmentEndSeq + 1
       const tailEnd = finalAssistant !== null && finalAssistant > lastSegment.record.segmentEndSeq
@@ -679,10 +751,25 @@ export class TurnSummarizer implements Lod1BrickSource {
         tailDuration = result.durationMs
         if (result.route !== undefined) tailRoute = { provider: result.route.provider, model: result.route.model }
       }
-      const combined = validateTurnSummaryMarkdown(
-        [...segmentMarkdowns, ...(tailMarkdown === undefined ? [] : [tailMarkdown])].join('\n\n'),
-      )
-      if (combined === undefined) throw new Error('super-turn closure has no summary Markdown')
+      if (tailMarkdown !== undefined) sections.push({ heading: '尾段收口', markdown: tailMarkdown })
+      if (sections.length === 0) throw new Error('super-turn closure has no summary Markdown')
+      const combined = formatLod1RecapSections(sections)
+      const finalText = attachRecapSectionsToLod1Text(card.text, sections)
+      const finalRecord: Lod1BrickRecord = {
+        ...record,
+        text: finalText,
+        cardTokens: estimateTokens(finalText),
+        contentHash: sha256Text(finalText),
+        turnSummaryStatus: 'ready',
+        summaryEmbedded: true,
+      }
+      try {
+        await safeAppendLodRecord(session, LOD1_BRICK_RECORD_TYPE, finalRecord, this.appendRecord)
+      } catch (error: unknown) {
+        this.warn('could not persist final super-turn LOD1 brick ' + String(range.startSeq) + '..' + String(range.endSeq)
+          + ': ' + errorMessage(error))
+      }
+      finalized = true
       const usage = tailUsage ?? lastSegment.record.usage
       const durationMs = tailDuration ?? lastSegment.record.durationMs
       const route = tailRoute ?? lastSegment.record.route
@@ -705,6 +792,7 @@ export class TurnSummarizer implements Lod1BrickSource {
           + ': ' + errorMessage(error))
       }
       if (this.disposed) return
+      brick.record = finalRecord
       brick.status = 'ready'
       brick.summaryMarkdown = combined
       brick.summaryRecord = parseTurnSummaryRecord(summaryRecord) ?? summaryRecord
@@ -712,6 +800,18 @@ export class TurnSummarizer implements Lod1BrickSource {
       if (!this.disposed) {
         this.warn('super-turn closure failed for ' + String(range.startSeq) + '..' + String(range.endSeq)
           + ': ' + errorMessage(error))
+        if (!finalized) {
+          // Never leave a permanently pending super-turn brick after a
+          // summary failure: fall back to its mechanical full-turn text.
+          try {
+            const failed: Lod1BrickRecord = { ...record, turnSummaryStatus: 'failed' }
+            await safeAppendLodRecord(session, LOD1_BRICK_RECORD_TYPE, failed, this.appendRecord)
+            brick.record = failed
+            brick.status = 'failed'
+          } catch (persistError: unknown) {
+            this.warn('could not persist failed super-turn state: ' + errorMessage(persistError))
+          }
+        }
       }
     }
   }
@@ -775,6 +875,7 @@ export class TurnSummarizer implements Lod1BrickSource {
         text: record.text,
         rawTokens: record.rawTokens,
         hasTurnSummary: true,
+        ...(record.segmentId === undefined ? {} : { segmentId: record.segmentId }),
         ...(record.cardId === undefined ? {} : { cardId: record.cardId }),
         ...(record.mediaRefs === undefined ? {} : { mediaRefs: record.mediaRefs }),
         ...(record.skills === undefined ? {} : { skills: record.skills }),

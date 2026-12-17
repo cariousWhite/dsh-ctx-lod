@@ -4,7 +4,7 @@
  */
 
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { lodLevelOfKind, type LodFoldSource } from '../types.js'
+import { lodLevelOfKind, LOD_SEGMENT_SOURCE_KIND, type LodOwnSource } from '../types.js'
 
 export type Span = [number, number]
 
@@ -50,15 +50,18 @@ export function normalizeSourceSpans(spans: readonly (readonly [number, number])
   return merged
 }
 
-/** Return the frozen fold source only for this plugin's own replacement user/messages. */
-export function ownFoldSourceOf(event: SessionEvent | undefined): LodFoldSource | undefined {
+/**
+ * Return the frozen source for this plugin's own replacement user/messages,
+ * including the interim `ctxlod-segment` source kind.
+ */
+export function ownFoldSourceOf(event: SessionEvent | undefined): LodOwnSource | undefined {
   if (event === undefined || event.type !== 'user/message') return undefined
   const data = event.data as unknown
   if (!isRecord(data) || !isRecord(data.source)) return undefined
   const kind = data.source.kind
-  if (lodLevelOfKind(kind) === undefined) return undefined
+  if (kind !== LOD_SEGMENT_SOURCE_KIND && lodLevelOfKind(kind) === undefined) return undefined
   if (!Array.isArray(data.source.sourceSpans)) return undefined
-  return data.source as unknown as LodFoldSource
+  return data.source as unknown as LodOwnSource
 }
 
 export function isReplaceEvent(event: SessionEvent): boolean {

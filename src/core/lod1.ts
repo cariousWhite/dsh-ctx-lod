@@ -4,8 +4,15 @@
  */
 
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import type { LodFileRef, LodFoldSource, LodMediaRef, LodSkillRef } from '../types.js'
-import { eventsForRenderSpans, type FoldSpanPlan } from './spans.js'
+import type {
+  LodFileRef,
+  LodFoldSource,
+  LodMediaRef,
+  LodOwnSource,
+  LodSegmentSource,
+  LodSkillRef,
+} from '../types.js'
+import { eventsForRenderSpans, ownFoldSourceOf, type FoldSpanPlan } from './spans.js'
 import { buildTranscript, type TranscriptBuild } from './transcript.js'
 import { estimateTokens } from './tokens.js'
 import { attachTurnSummaryToLod1Text, validateTurnSummaryMarkdown } from './turn-summary.js'
@@ -26,11 +33,16 @@ export interface Lod1RenderInput {
   readonly cardId?: string
   /** Present only for an intra-turn Segment_A/B... brick. */
   readonly stage?: 'in-turn-segment'
+  /** Internal label for an intra-turn segment (required when `stage` is set). */
+  readonly segmentId?: string
+  /** Turn that produced an intra-turn segment (stored for commit-time validation). */
+  readonly turnStartSeq?: number
+  readonly turnEndSeq?: number
 }
 
 export interface Lod1RenderResult {
   readonly text: string
-  readonly source: LodFoldSource
+  readonly source: LodOwnSource
   readonly transcript: TranscriptBuild
 }
 
@@ -129,20 +141,28 @@ export function escapeLodMarkers(text: string): string {
 
 export function renderLod1Card(input: Lod1RenderInput): Lod1RenderResult {
   const selected = eventsForRenderSpans(input.events, input.plan.renderSpans)
+    // Dense raw spans can numerically step over an own interim-segment event
+    // appended later in the same open turn. Own archives are never raw text.
+    .filter(event => ownFoldSourceOf(event) === undefined)
+  const stage = input.stage === 'in-turn-segment'
+  let segmentId: string | undefined
   let cardId: string | undefined
-  if (input.cardId === undefined) cardId = nextCardId(input.events, 1)
-  else {
+  if (stage) {
+    segmentId = typeof input.segmentId === 'string' ? input.segmentId.trim() : ''
+    if (segmentId.length === 0) throw new RangeError('renderLod1Card: an intra-turn segment requires a segmentId')
+  } else if (input.cardId === undefined) {
+    cardId = nextCardId(input.events, 1)
+  } else {
     cardId = normalizeCardId(input.cardId)
     if (cardId === undefined) throw new RangeError('renderLod1Card: cardId must match L1-{n}')
   }
-  const stage = input.stage === 'in-turn-segment'
   const registry = buildMediaRegistry(input.events)
   const transcript = buildTranscript(selected, { mediaRegistry: registry })
   const range = String(input.plan.coveredMinSeq) + '-' + String(input.plan.coveredMaxSeq)
   const body = transcript.lines.length > 0 ? escapeLodMarkers(transcript.lines.join('\n')) : ''
   const mechanicalText = renderTemplate(
     stage ? LOD1_SEGMENT_TEMPLATE : LOD1_CARD_TEMPLATE,
-    { cardId, seqRange: range, body },
+    { cardId: stage ? (segmentId as string) : (cardId as string), seqRange: range, body },
     stage ? 'formats/lod1-segment-card.txt' : 'formats/lod1-card.txt',
   )
   let text = mechanicalText
@@ -167,7 +187,34 @@ export function renderLod1Card(input: Lod1RenderInput): Lod1RenderResult {
   }
   const skills: LodSkillRef[] = anchors.skills.map(skill => ({ seq: skill.seq, name: skill.name }))
   const files: LodFileRef[] = anchors.files.map(file => ({ seq: file.seq, path: file.path }))
-  const summary = 'ctxlod LOD1 archive ' + cardId + ' seq ' + range
+  const summary = stage
+    ? 'ctxlod LOD1 interim segment ' + (segmentId as string) + ' seq ' + range
+    : 'ctxlod LOD1 archive ' + (cardId as string) + ' seq ' + range
+  if (stage) {
+    const source: LodSegmentSource = {
+      kind: 'ctxlod-segment',
+      form: 'notice',
+      summary,
+      schemaVersion: 1,
+      configHash: input.configHash,
+      segmentId: segmentId as string,
+      level: 1,
+      stage: 'in-turn-segment',
+      ...(input.turnStartSeq === undefined ? {} : { turnStartSeq: input.turnStartSeq }),
+      ...(input.turnEndSeq === undefined ? {} : { turnEndSeq: input.turnEndSeq }),
+      coveredMinSeq: input.plan.coveredMinSeq,
+      coveredMaxSeq: input.plan.coveredMaxSeq,
+      sourceSpans: input.plan.sourceSpans.map(([start, end]) => [start, end] as [number, number]),
+      mediaRefs,
+      skills,
+      files,
+      rawTokens,
+      cardTokens: estimateTokens(text),
+      nodeCount: input.plan.nodeCount,
+      ...(hasTurnSummary ? { hasTurnSummary: true } : {}),
+    }
+    return { text, source, transcript }
+  }
   const source: LodFoldSource = {
     kind: 'ctxlod-lod1',
     form: 'notice',
@@ -176,7 +223,6 @@ export function renderLod1Card(input: Lod1RenderInput): Lod1RenderResult {
     configHash: input.configHash,
     cardId,
     level: 1,
-    ...(stage ? { stage: 'in-turn-segment' as const } : {}),
     coveredMinSeq: input.plan.coveredMinSeq,
     coveredMaxSeq: input.plan.coveredMaxSeq,
     sourceSpans: input.plan.sourceSpans.map(([start, end]) => [start, end] as [number, number]),

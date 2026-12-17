@@ -11,6 +11,8 @@ import {
   lodKindForLevel,
   lodLevelOfKind,
   lodNameForLevel,
+  isInterimSegmentSource,
+  type LodOwnSource,
   type LodDescendantRange,
   type LodDirective,
   type LodFileRef,
@@ -63,14 +65,16 @@ export interface CommitLod1FoldOptions {
     readonly mediaRefs?: readonly LodMediaRef[]
     readonly skills?: readonly LodSkillRef[]
     readonly files?: readonly LodFileRef[]
-    readonly stage?: 'in-turn-segment'
+    /** Present for an interim `ctxlod-segment` commit (never an L1 ordinal). */
+    readonly segmentId?: string
+    readonly turnStartSeq?: number
   }
 }
 
 export interface CommitLod1FoldResult {
   readonly seq: SessionSeq
   readonly plan: FoldSpanPlan
-  readonly source: LodFoldSource
+  readonly source: LodOwnSource
   readonly text: string
   readonly message: UserMessage
   readonly baselineNodeCount: number
@@ -153,7 +157,7 @@ function appendFrozenReplacement(
   session: Session,
   baseline: FoldBaseline,
   text: string,
-  source: LodFoldSource,
+  source: LodOwnSource,
 ): { seq: SessionSeq; message: UserMessage } {
   const message: UserMessage = {
     id: randomUUID() as UserMessage['id'],
@@ -173,6 +177,67 @@ function appendFrozenReplacement(
   return { seq: appended.seq, message }
 }
 
+/** Enclosing closed turn (turn/start..turn/end) of one log seq, if any. */
+function enclosingClosedTurn(
+  events: readonly SessionEvent[],
+  seq: number,
+): { readonly startSeq: number; readonly endSeq: number } | undefined {
+  if (!Number.isSafeInteger(seq) || seq < 0 || seq >= events.length) return undefined
+  let start = -1
+  for (let index = Math.min(seq, events.length - 1); index >= 0; index -= 1) {
+    const type = events[index]?.type as string | undefined
+    if (type === 'turn/end' && index !== seq) return undefined
+    if (type === 'turn/start') { start = index; break }
+  }
+  if (start < 0) return undefined
+  for (let index = Math.max(seq, start); index < events.length; index += 1) {
+    if (events[index]?.type === 'turn/end') return { startSeq: start, endSeq: index }
+  }
+  return undefined
+}
+
+function isInterimNode(events: readonly SessionEvent[], seq: number): boolean {
+  const own = ownFoldSourceOf(events[seq])
+  return own !== undefined && isInterimSegmentSource(own)
+}
+
+/**
+ * Absorbing interim segments is legal only as one atomic merge of the whole
+ * current surface slice of the SAME closed turn (including its [User] and
+ * remaining raw tail). Completed formal LOD1/LOD2+ nodes stay immutable.
+ */
+function assertSameClosedTurnAbsorption(baseline: FoldBaseline, plan: FoldSpanPlan): void {
+  const firstSeq = baseline.baselineNodes[plan.startIndex]
+  if (firstSeq === undefined) throw new FoldConflictError('interim absorption has no start surface node')
+  const turn = enclosingClosedTurn(baseline.events, firstSeq)
+  if (turn === undefined) {
+    throw new FoldConflictError('interim segments may only be absorbed inside one closed turn')
+  }
+  for (const nodeSeq of plan.sourceEventSeqs) {
+    if (!isInterimNode(baseline.events, nodeSeq)) continue
+    const nodeTurn = enclosingClosedTurn(baseline.events, nodeSeq)
+    if (nodeTurn === undefined
+      || nodeTurn.startSeq !== turn.startSeq
+      || nodeTurn.endSeq !== turn.endSeq) {
+      throw new FoldConflictError('interim segment at seq ' + String(nodeSeq)
+        + ' belongs to a different turn than the target range')
+    }
+  }
+  let firstIndex = -1
+  let lastIndex = -1
+  for (let index = 0; index < baseline.baselineNodes.length; index += 1) {
+    const seq = baseline.baselineNodes[index] as number
+    if (seq < turn.startSeq || seq > turn.endSeq) continue
+    if (firstIndex < 0) firstIndex = index
+    lastIndex = index
+  }
+  if (plan.startIndex !== firstIndex || plan.endIndex !== lastIndex) {
+    throw new FoldConflictError('interim absorption must cover the whole closed turn surface '
+      + String(firstIndex) + '..' + String(lastIndex) + ', got '
+      + String(plan.startIndex) + '..' + String(plan.endIndex))
+  }
+}
+
 /**
  * Fold surface indices [startIndex..endIndex] into one immutable LOD1 card.
  * The range is causally aligned by spans.planFoldSpan before rendering.
@@ -184,21 +249,28 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
     const baseline = await captureFoldBaseline(session, startIndex, endIndex)
     const { events, plan } = baseline
 
-    // Phase 2 folds only currently-ordinary material. Existing ctxlod cards
-    // are permanently read-only; higher-LOD promotion belongs to commitHigherLodFold.
+    // Phase 2 folds ordinary material plus (only for its own closed turn) the
+    // temporary ctxlod-segment cards; formal LOD cards remain read-only.
+    let hasInterim = false
     for (const nodeSeq of plan.sourceEventSeqs) {
-      if (ownFoldSourceOf(events[nodeSeq]) !== undefined) {
+      const own = ownFoldSourceOf(events[nodeSeq])
+      if (own !== undefined) {
+        if (isInterimSegmentSource(own)) {
+          hasInterim = true
+          continue
+        }
         throw new FoldConflictError('range ' + String(startIndex) + '..' + String(endIndex) + ' contains an existing ctxlod fold node at seq ' + String(nodeSeq))
       }
       if (isSystemPromptNode(events[nodeSeq])) {
         throw new FoldConflictError('range ' + String(startIndex) + '..' + String(endIndex) + ' contains a system/message node at seq ' + String(nodeSeq))
       }
     }
+    if (hasInterim) assertSameClosedTurnAbsorption(baseline, plan)
 
     let text: string
     let rawTokens: number
     let hasTurnSummary: boolean
-    let source: LodFoldSource
+    let source: LodOwnSource
     if (options.prebuilt === undefined) {
       const card = renderLod1Card({ events, plan, configHash })
       text = card.text
@@ -233,28 +305,55 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
       const files = options.prebuilt.files === undefined
         ? anchors.files.map(file => ({ seq: file.seq, path: file.path }))
         : normalizeFileRefs(options.prebuilt.files)
-      const stage = options.prebuilt.stage === 'in-turn-segment'
-      source = {
-        kind: 'ctxlod-lod1',
-        form: 'notice',
-        summary: 'ctxlod LOD1 archive ' + cardId + ' seq ' + String(plan.coveredMinSeq) + '-' + String(plan.coveredMaxSeq),
-        schemaVersion: 1,
-        configHash,
-        cardId,
-        level: 1,
-        ...(stage ? { stage: 'in-turn-segment' as const } : {}),
-        coveredMinSeq: plan.coveredMinSeq,
-        coveredMaxSeq: plan.coveredMaxSeq,
-        sourceSpans: plan.sourceSpans.map(([start, end]) => [start, end] as [number, number]),
-        childCardIds: [],
-        descendantRanges: [],
-        mediaRefs,
-        skills,
-        files,
-        rawTokens,
-        cardTokens: estimateTokens(text),
-        nodeCount: plan.nodeCount,
-        ...(hasTurnSummary ? { hasTurnSummary: true } : {}),
+      if (options.prebuilt.segmentId !== undefined) {
+        const segmentId = options.prebuilt.segmentId.trim()
+        if (segmentId.length === 0) throw new FoldConflictError('prebuilt segmentId must be a non-empty string')
+        source = {
+          kind: 'ctxlod-segment',
+          form: 'notice',
+          summary: 'ctxlod LOD1 interim segment ' + segmentId + ' seq '
+            + String(plan.coveredMinSeq) + '-' + String(plan.coveredMaxSeq),
+          schemaVersion: 1,
+          configHash,
+          segmentId,
+          level: 1,
+          stage: 'in-turn-segment',
+          ...(options.prebuilt.turnStartSeq === undefined
+            ? {}
+            : { turnStartSeq: options.prebuilt.turnStartSeq }),
+          coveredMinSeq: plan.coveredMinSeq,
+          coveredMaxSeq: plan.coveredMaxSeq,
+          sourceSpans: plan.sourceSpans.map(([start, end]) => [start, end] as [number, number]),
+          mediaRefs,
+          skills,
+          files,
+          rawTokens,
+          cardTokens: estimateTokens(text),
+          nodeCount: plan.nodeCount,
+          ...(hasTurnSummary ? { hasTurnSummary: true } : {}),
+        }
+      } else {
+        source = {
+          kind: 'ctxlod-lod1',
+          form: 'notice',
+          summary: 'ctxlod LOD1 archive ' + cardId + ' seq ' + String(plan.coveredMinSeq) + '-' + String(plan.coveredMaxSeq),
+          schemaVersion: 1,
+          configHash,
+          cardId,
+          level: 1,
+          coveredMinSeq: plan.coveredMinSeq,
+          coveredMaxSeq: plan.coveredMaxSeq,
+          sourceSpans: plan.sourceSpans.map(([start, end]) => [start, end] as [number, number]),
+          childCardIds: [],
+          descendantRanges: [],
+          mediaRefs,
+          skills,
+          files,
+          rawTokens,
+          cardTokens: estimateTokens(text),
+          nodeCount: plan.nodeCount,
+          ...(hasTurnSummary ? { hasTurnSummary: true } : {}),
+        }
       }
     }
     const appended = appendFrozenReplacement(session, baseline, text, source)

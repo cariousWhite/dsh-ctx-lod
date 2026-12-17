@@ -28,6 +28,7 @@ import {
 import { renderLod1Card, rawEventText } from '../core/lod1.js'
 import {
   DEFAULT_SOLVER_RULES,
+  coalesceLogicalTurnBlocks,
   solve,
   type PrebakeRequest,
   type SolverBlock,
@@ -41,6 +42,7 @@ import {
   type TokenCalibratorOptions,
 } from '../core/token-calibrator.js'
 import {
+  isInterimSegmentSource,
   lodLevelOfKind,
   type CtxlodStateRecord,
   type LodArtifact,
@@ -86,6 +88,8 @@ interface TurnIndex {
   readonly seqToTurn: ReadonlyMap<number, number>
   readonly protectedRanges: readonly Span[]
   readonly turnRanges: ReadonlyMap<number, { readonly startSeq: number; readonly endSeq: number }>
+  /** turn/start seq of the still-open turn, when one exists. */
+  readonly openTurnId?: number
 }
 
 function intersects(spans: readonly Span[], ranges: readonly Span[]): boolean {
@@ -161,7 +165,12 @@ function readTurnIndex(
       endSeq: turn.endSeq ?? Math.max(turn.startSeq, events.length - 1),
     })
   }
-  return { seqToTurn, protectedRanges: ranges, turnRanges }
+  return {
+    seqToTurn,
+    protectedRanges: ranges,
+    turnRanges,
+    ...(openTurn === undefined ? {} : { openTurnId: openTurn }),
+  }
 }
 
 function hitSpanContained(hit: readonly Span[], parent: readonly Span[]): boolean {
@@ -260,6 +269,8 @@ interface SessionState {
   readonly foldAliases: Map<number, readonly Span[]>
   readonly emittedPrebake: Set<string>
   readonly requestedPrebakeParents: Set<number>
+  /** Last emitted stall signature, to keep the invariant warning lightweight. */
+  lastStallSignature?: string
 }
 
 function accumulateContent(content: unknown, state: { units: number; images: number }): void {
@@ -361,22 +372,49 @@ function buildBlocks(input: BuildBlocksInput): SolverBlock[] {
     if (event === undefined) throw new Error('orchestrator: surface node seq ' + String(seq) + ' is missing from the event snapshot')
     const own = ownFoldSourceOf(event)
     if (own !== undefined) {
-      const level = lodLevelOfKind(own.kind)
-      if (level === undefined) throw new Error('orchestrator: invalid own fold kind at seq ' + String(seq))
       const spans = normalizeSourceSpans(own.sourceSpans)
-      blocks.push({
-        id: 'fold:' + String(seq),
-        startIndex: index,
-        endIndex: index,
-        kind: 'artifact',
-        level,
-        currentTokens: nodeTokens[index] ?? 0,
-        rawTokens: calibrator.priceMeasured(own.rawTokens),
-        sourceSpans: spans,
-        protected: intersects(spans, turnIndex.protectedRanges),
-        zoomHeat: zoomHeatFor({ sourceSpans: spans, foldSeq: seq }, heatHits),
-        foldSeq: seq,
-      })
+      if (isInterimSegmentSource(own)) {
+        // Interim ctxlod-segment cards are temporary pressure relief: they are
+        // not independent LOD1-layer cards. Tag them with their turn so the
+        // solver can coalesce the whole logical turn before quota accounting.
+        const turn = turnIndex.seqToTurn.get(seq)
+        const turnRange = turn === undefined ? undefined : turnIndex.turnRanges.get(turn)
+        blocks.push({
+          id: 'interim:' + String(seq),
+          startIndex: index,
+          endIndex: index,
+          kind: 'artifact',
+          level: 1,
+          interim: true,
+          currentTokens: nodeTokens[index] ?? 0,
+          rawTokens: calibrator.priceMeasured(own.rawTokens),
+          sourceSpans: spans,
+          protected: intersects(spans, turnIndex.protectedRanges),
+          zoomHeat: zoomHeatFor({ sourceSpans: spans, foldSeq: seq }, heatHits),
+          foldSeq: seq,
+          ...(turn === undefined ? {} : { turn }),
+          ...(turnRange === undefined ? {} : {
+            turnStartSeq: turnRange.startSeq,
+            turnEndSeq: turnRange.endSeq,
+          }),
+        })
+      } else {
+        const level = lodLevelOfKind(own.kind)
+        if (level === undefined) throw new Error('orchestrator: invalid own fold kind at seq ' + String(seq))
+        blocks.push({
+          id: 'fold:' + String(seq),
+          startIndex: index,
+          endIndex: index,
+          kind: 'artifact',
+          level,
+          currentTokens: nodeTokens[index] ?? 0,
+          rawTokens: calibrator.priceMeasured(own.rawTokens),
+          sourceSpans: spans,
+          protected: intersects(spans, turnIndex.protectedRanges),
+          zoomHeat: zoomHeatFor({ sourceSpans: spans, foldSeq: seq }, heatHits),
+          foldSeq: seq,
+        })
+      }
       index += 1
       continue
     }
@@ -645,7 +683,7 @@ export class Orchestrator {
       Number(session.inheritedEventCount ?? 0),
     )
     const brickViews = this.brickSource?.list(session, events) ?? []
-    const blocks = buildBlocks({
+    const rawBlocks = buildBlocks({
       events,
       surfaceNodes,
       nodeTokens,
@@ -653,15 +691,38 @@ export class Orchestrator {
       turnIndex,
       heatHits: state.heatHits,
     })
+    // Merge `[User] + ctxlod-segment... + remaining raw` of one logical turn
+    // into a single quota block before the solver measures/compares it.
+    const blocks = coalesceLogicalTurnBlocks(rawBlocks).map(block => ({
+      ...block,
+      zoomHeat: zoomHeatFor(block, state.heatHits),
+    }))
     state.blocks = blocks
     const effectiveRules: SolverRules = { ...DEFAULT_SOLVER_RULES, ...(this.solverRules ?? {}) }
-    // Intra-turn super-turn replacement is the sole legal surface edit for a
-    // ready Segment_A/B brick: only at agent/pre-step and only once LOD0
-    // reaches M0. The active [User] node is never inside the segment range.
+    // Rule B: an interim ctxlod-segment may be promoted only at agent/pre-step
+    // and only when THIS open turn's own unfolded raw volume reaches M0 (or
+    // the global 85% emergency ceiling). The active [User] stays outside.
     const readySegments = this.brickSource?.listReadySegments?.(session, events) ?? []
     if (readySegments.length > 0) {
-      const lod0Tokens = blocks.reduce((sum, block) => block.level === 0 ? sum + block.currentTokens : sum, 0)
-      if (lod0Tokens >= effectiveRules.lod0ReplaceTokens) {
+      // Rule B: only THIS open turn's own unfolded raw volume (or the global
+      // 85% physical fuse) may promote a ready interim segment onto the surface.
+      const openTurnRange = turnIndex.openTurnId === undefined
+        ? undefined
+        : turnIndex.turnRanges.get(turnIndex.openTurnId)
+      let openTurnUnfoldedRawTokens = 0
+      if (openTurnRange !== undefined) {
+        for (let i = 0; i < surfaceNodes.length; i += 1) {
+          const seq = surfaceNodes[i] as number
+          if (seq < openTurnRange.startSeq || seq > openTurnRange.endSeq) continue
+          const nodeEvent = events[seq]
+          if (nodeEvent === undefined || ownFoldSourceOf(nodeEvent) !== undefined) continue
+          openTurnUnfoldedRawTokens += nodeTokens[i] ?? 0
+        }
+      }
+      const surfaceNow = nodeTokens.reduce((sum, token) => sum + token, 0)
+      const emergencyReached = contextWindow > 0
+        && state.baseTokens + surfaceNow >= contextWindow * effectiveRules.emergencyCeilingRatio
+      if (openTurnUnfoldedRawTokens >= effectiveRules.lod0ReplaceTokens || emergencyReached) {
         for (const segment of readySegments) {
           const startIndex = surfaceNodes.indexOf(segment.startSeq)
           const endIndex = surfaceNodes.indexOf(segment.endSeq)
@@ -687,11 +748,12 @@ export class Orchestrator {
                 text: segment.text,
                 rawTokens: segment.rawTokens,
                 hasTurnSummary: segment.hasTurnSummary,
+                ...(segment.segmentId === undefined ? {} : { segmentId: segment.segmentId }),
+                turnStartSeq: segment.turnStartSeq,
                 ...(segment.cardId === undefined ? {} : { cardId: segment.cardId }),
                 ...(segment.mediaRefs === undefined ? {} : { mediaRefs: segment.mediaRefs }),
                 ...(segment.skills === undefined ? {} : { skills: segment.skills }),
                 ...(segment.files === undefined ? {} : { files: segment.files }),
-                stage: 'in-turn-segment' as const,
               },
             })
             state.foldAliases.set(Number(committed.seq), normalizeSourceSpans(committed.source.sourceSpans))
@@ -775,6 +837,63 @@ export class Orchestrator {
       measureLod1,
       ...(this.solverRules === undefined ? {} : { rules: this.solverRules }),
     })
+
+    // Light invariant self-check: silent deadlock prevention. If LOD0 is over
+    // the replace line and the solver produced nothing while no summary/bake
+    // is in flight, surface a structured warning with per-block evidence.
+    const lod0Tokens = blocks.reduce(
+      (sum, block) => block.level === 0 ? sum + block.currentTokens : sum,
+      0,
+    )
+    const hasPendingBlocking = decision.deferredPendingBricks > 0
+      || decision.prebakeRequests.length > 0
+      || brickViews.some(view => view.status === 'pending')
+    if (lod0Tokens >= effectiveRules.lod0ReplaceTokens && decision.actions.length === 0 && !hasPendingBlocking) {
+      const findBrick = (block: SolverBlock): SolverLod1Brick | undefined => {
+        if (solverBricks === undefined || block.turnStartSeq === undefined || block.turnEndSeq === undefined) return undefined
+        return solverBricks.find(brick =>
+          brick.turnStartSeq === block.turnStartSeq && brick.turnEndSeq === block.turnEndSeq)
+      }
+      const detail = {
+        sessionId: String(session.id),
+        lod0Tokens,
+        lod0ReplaceTokens: effectiveRules.lod0ReplaceTokens,
+        contextWindow,
+        blocks: blocks.map(block => {
+          let reason: string
+          if (block.kind === 'opaque') reason = 'opaque'
+          else if (block.kind !== 'raw-turn' || block.level !== 0) reason = 'not-lod0'
+          else if (block.protected) reason = 'protected'
+          else if (block.zoomHeat >= 2) reason = 'zoom-pinned'
+          else {
+            const brick = findBrick(block)
+            if (brick === undefined) reason = 'no-lod1-brick'
+            else if (brick.turnSummaryStatus === 'pending') reason = 'pending-turn-summary'
+            else if (brick.cardTokens >= block.currentTokens && block.containsInterim !== true) reason = 'unprofitable'
+            else reason = 'not-selected'
+          }
+          return {
+            id: block.id,
+            range: [block.startIndex, block.endIndex],
+            kind: block.kind,
+            level: block.level,
+            currentTokens: block.currentTokens,
+            sourceSpans: block.sourceSpans,
+            ...(block.turnStartSeq === undefined ? {} : { turnStartSeq: block.turnStartSeq }),
+            ...(block.turnEndSeq === undefined ? {} : { turnEndSeq: block.turnEndSeq }),
+            ...(block.containsInterim === true ? { containsInterim: true } : {}),
+            reason,
+          }
+        }),
+      }
+      const signature = JSON.stringify(detail)
+      if (state.lastStallSignature !== signature) {
+        state.lastStallSignature = signature
+        this.logger.warn('ctxlod:stall-detected ' + signature)
+      }
+    } else {
+      state.lastStallSignature = undefined
+    }
 
     for (const request of decision.prebakeRequests) {
       if (state.emittedPrebake.has(request.key)) continue

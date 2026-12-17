@@ -37,6 +37,10 @@ export interface SolverBlock {
   readonly turn?: number
   readonly turnStartSeq?: number
   readonly turnEndSeq?: number
+  /** True for a temporary `ctxlod-segment` artifact block (never an L1 card slot). */
+  readonly interim?: boolean
+  /** True after coalescing a logical turn that contains interim segments. */
+  readonly containsInterim?: boolean
 }
 
 export interface Lod1Measurement {
@@ -189,11 +193,6 @@ interface ArtifactCandidate {
   readonly parentFoldSeqs: readonly number[]
 }
 
-interface RawRun {
-  readonly startBlock: number
-  readonly endBlock: number
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -338,25 +337,6 @@ function collectCandidates(input: SolverInput, blocks: readonly SolverBlock[]): 
   return candidates
 }
 
-/** Contiguous runs of foldable raw-turn cards; opaque/protected nodes are barriers. */
-function rawRuns(blocks: readonly SolverBlock[]): RawRun[] {
-  const runs: RawRun[] = []
-  let index = 0
-  while (index < blocks.length) {
-    const block = blocks[index] as SolverBlock
-    if (block.kind !== 'raw-turn' || block.level !== 0 || isPinned(block)) { index += 1; continue }
-    const start = index
-    index += 1
-    while (index < blocks.length) {
-      const next = blocks[index] as SolverBlock
-      if (next.kind !== 'raw-turn' || next.level !== 0 || isPinned(next)) break
-      index += 1
-    }
-    runs.push({ startBlock: start, endBlock: index - 1 })
-  }
-  return runs
-}
-
 function makePrebakeRequest(
   input: SolverInput,
   blocks: readonly SolverBlock[],
@@ -390,6 +370,85 @@ function layerThresholds(rules: SolverRules, level: number): { prebake: number; 
   return { prebake: rules.lod2PlusPrebakeTokens, replace: rules.lod2PlusReplaceTokens }
 }
 
+function logicalTurnKey(block: SolverBlock): string | undefined {
+  const isRaw = block.kind === 'raw-turn' && block.level === 0
+  const isInterim = block.interim === true || (block.kind === 'artifact' && block.level === 1)
+  if (block.turnStartSeq !== undefined && block.turnEndSeq !== undefined && (isRaw || isInterim)) {
+    return 'span:' + String(block.turnStartSeq) + ':' + String(block.turnEndSeq)
+  }
+  if (block.turn !== undefined && (isRaw || block.interim === true)) {
+    return 'turn:' + String(block.turn)
+  }
+  return undefined
+}
+
+/**
+ * Merge `[User] + ctxlod-segment... + remaining raw` surface blocks of one
+ * logical turn into a single block. The merged block is measured as a whole
+ * (currentTokens includes interim card text) and compared with the one
+ * complete per-turn LOD1 brick. Interim blocks therefore never masquerade as
+ * independent LOD1-layer cards and an isolated [User] fragment can never be
+ * paired against the full-turn brick.
+ */
+export function coalesceLogicalTurnBlocks(blocks: readonly SolverBlock[]): SolverBlock[] {
+  const result: SolverBlock[] = []
+  let index = 0
+  while (index < blocks.length) {
+    const first = blocks[index] as SolverBlock
+    const key = logicalTurnKey(first)
+    if (key === undefined) { result.push(first); index += 1; continue }
+    let end = index + 1
+    let containsInterim = first.interim === true || first.containsInterim === true
+      || (first.kind === 'artifact' && first.level === 1)
+    while (end < blocks.length) {
+      const next = blocks[end] as SolverBlock
+      if (logicalTurnKey(next) !== key) break
+      if (next.interim === true || next.containsInterim === true
+        || (next.kind === 'artifact' && next.level === 1)) containsInterim = true
+      end += 1
+    }
+    if (!containsInterim || end === index + 1) { result.push(first); index += 1; continue }
+    const selected = blocks.slice(index, end)
+    if (selected.some(block => !(block.kind === 'raw-turn' && block.level === 0)
+      && block.interim !== true
+      && !(block.kind === 'artifact' && block.level === 1))) {
+      result.push(first); index += 1; continue
+    }
+    let currentTokens = 0
+    let rawTokens = 0
+    const sourceSpans: Span[] = []
+    let turn: number | undefined
+    let turnStartSeq: number | undefined
+    let turnEndSeq: number | undefined
+    for (const block of selected) {
+      currentTokens += block.currentTokens
+      rawTokens += block.rawTokens
+      sourceSpans.push(...block.sourceSpans)
+      if (turn === undefined) turn = block.turn
+      if (turnStartSeq === undefined) turnStartSeq = block.turnStartSeq
+      if (turnEndSeq === undefined) turnEndSeq = block.turnEndSeq
+    }
+    result.push({
+      id: 'logical-turn:' + String(first.startIndex),
+      startIndex: first.startIndex,
+      endIndex: (selected[selected.length - 1] as SolverBlock).endIndex,
+      kind: 'raw-turn',
+      level: 0,
+      currentTokens,
+      rawTokens,
+      sourceSpans: normalizeSourceSpans(sourceSpans),
+      protected: selected.some(block => block.protected),
+      zoomHeat: Math.max(...selected.map(block => block.zoomHeat)),
+      containsInterim: true,
+      ...(turn === undefined ? {} : { turn }),
+      ...(turnStartSeq === undefined ? {} : { turnStartSeq }),
+      ...(turnEndSeq === undefined ? {} : { turnEndSeq }),
+    })
+    index = end
+  }
+  return result
+}
+
 /**
  * Solve one deterministic projection against an immutable surface snapshot.
  * The caller owns atomic commits and uses indices relative to that snapshot.
@@ -417,9 +476,9 @@ export function solve(input: SolverInput): SolverDecision {
     throw new RangeError('solver: rules must define positive finite per-layer thresholds')
   }
 
-  const blocks = [...input.blocks].sort((a, b) => a.startIndex - b.startIndex)
+  const inputBlocks = [...input.blocks].sort((a, b) => a.startIndex - b.startIndex)
   let expectedIndex = 0
-  for (const block of blocks) {
+  for (const block of inputBlocks) {
     if (
       !Number.isInteger(block.startIndex) || !Number.isInteger(block.endIndex)
       || block.startIndex !== expectedIndex || block.endIndex < block.startIndex
@@ -440,6 +499,7 @@ export function solve(input: SolverInput): SolverDecision {
   if (expectedIndex !== input.nodeTokens.length) {
     throw new RangeError('solver: blocks must cover every surface node exactly once')
   }
+  const blocks = coalesceLogicalTurnBlocks(inputBlocks)
 
   const lastCachedIdx = input.lastCachedIdx === null || input.lastCachedIdx < 0
     ? null
@@ -487,7 +547,6 @@ export function solve(input: SolverInput): SolverDecision {
   const layer0Triggered = layer0Tokens >= rules.lod0ReplaceTokens
     || (emergencyCeilingReached && layer0Tokens > 0)
   if (layer0Triggered) {
-    const runs = rawRuns(blocks)
     const brickFor = (block: SolverBlock): SolverLod1Brick | undefined => {
       if (input.availableLod1Bricks === undefined) return undefined
       if (block.turnStartSeq === undefined || block.turnEndSeq === undefined) return undefined
@@ -497,54 +556,46 @@ export function solve(input: SolverInput): SolverDecision {
     const emergencyOnly = emergencyCeilingReached && layer0Tokens < rules.lod0ReplaceTokens
     const neededNetRemoval = totalTokens - emergencyCeilingTokens
     let netRemoved = 0
-    let stopAll = false
-    for (const run of runs) {
-      if (stopAll) break
-      let producedInRun = 0
-      let accumulated = 0
-      for (let index = run.startBlock; index <= run.endBlock; index += 1) {
-        const block = blocks[index] as SolverBlock
-        const current = block.currentTokens
-        if (current <= 0) continue
-        const brick = brickFor(block)
-        if (brick?.turnSummaryStatus === 'pending' && !emergencyCeilingReached) {
-          deferredPendingBricks += 1
-          stopAll = true
-          break
-        }
-        let replacementTokens: number
-        let rawTokens: number
-        if (brick !== undefined) {
-          replacementTokens = brick.cardTokens
-          rawTokens = brick.rawTokens
-        } else {
-          const measured = input.measureLod1(block.startIndex, block.endIndex)
-          replacementTokens = measured.cardTokens
-          rawTokens = measured.rawTokens
-        }
-        if (
-          !finiteNonNegative(replacementTokens) || !finiteNonNegative(rawTokens)
-          || replacementTokens >= current
-        ) {
-          stopAll = true
-          break
-        }
-        pushRawAction(block, replacementTokens, rawTokens, brick)
-        producedInRun += 1
-        accumulated += current
-        netRemoved += current - replacementTokens
-        if (emergencyOnly) {
-          if (netRemoved >= neededNetRemoval) {
-            stopAll = true
-            break
-          }
-        } else if (accumulated >= rules.lod0PrebakeTokens) {
-          stopAll = true
-          break
-        }
+    let accumulated = 0
+    for (let index = 0; index < blocks.length; index += 1) {
+      const block = blocks[index] as SolverBlock
+      if (block.kind !== 'raw-turn' || block.level !== 0 || isPinned(block)) continue
+      const current = block.currentTokens
+      if (current <= 0) continue
+      const brick = brickFor(block)
+      if (brick?.turnSummaryStatus === 'pending' && !emergencyCeilingReached) {
+        // Preserve leftmost order: an in-flight summary intentionally defers
+        // later turns, but is not a stall (the caller suppresses that warning).
+        deferredPendingBricks += 1
+        break
       }
-      if (producedInRun > 0 && !emergencyOnly) stopAll = true
-      if (producedInRun === 0) stopAll = true
+      let replacementTokens: number
+      let rawTokens: number
+      if (brick !== undefined) {
+        replacementTokens = brick.cardTokens
+        rawTokens = brick.rawTokens
+      } else {
+        const measured = input.measureLod1(block.startIndex, block.endIndex)
+        replacementTokens = measured.cardTokens
+        rawTokens = measured.rawTokens
+      }
+      const completesSegmentedTurn = block.containsInterim === true
+      if (
+        !finiteNonNegative(replacementTokens) || !finiteNonNegative(rawTokens)
+        || (replacementTokens >= current && !completesSegmentedTurn)
+      ) {
+        // A genuinely unprofitable single block is skipped, never allowed to
+        // stop the scan for every later eligible turn.
+        continue
+      }
+      pushRawAction(block, replacementTokens, rawTokens, brick)
+      accumulated += current
+      netRemoved += current - replacementTokens
+      if (emergencyOnly) {
+        if (netRemoved >= neededNetRemoval) break
+      } else if (accumulated >= rules.lod0PrebakeTokens) {
+        break
+      }
     }
   }
 

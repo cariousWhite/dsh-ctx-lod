@@ -151,6 +151,7 @@ interface FoldEntry {
   readonly seq: number
   readonly level: LodLevel
   readonly cardId?: string
+  readonly stage?: 'in-turn-segment'
   readonly spans: readonly (readonly [number, number])[]
   readonly parentFoldSeqs: readonly number[]
 }
@@ -240,12 +241,15 @@ export async function readFoldCoverage(
           if (isRecord(data) && isRecord(data.source)) {
             const kind = data.source.kind
             const levelNumber = lodLevelOfKind(kind)
-            if (levelNumber !== undefined) {
+            const isSegment = kind === 'ctxlod-segment'
+              || (levelNumber === 1 && data.source.stage === 'in-turn-segment')
+            if (levelNumber !== undefined || isSegment) {
               const spans = normalizeSpans(data.source.sourceSpans)
               if (spans.length > 0) {
                 entry = {
                   seq,
-                  level: lodNameForLevel(levelNumber),
+                  level: lodNameForLevel(levelNumber ?? 1),
+                  ...(isSegment ? { stage: 'in-turn-segment' as const } : {}),
                   ...(normalizeCardId(data.source.cardId) === undefined ? {} : { cardId: normalizeCardId(data.source.cardId) }),
                   spans,
                   parentFoldSeqs: normalizeParentFoldSeqs(data.source.parentFoldSeqs),
@@ -284,7 +288,9 @@ export async function readFoldCoverage(
     const parentEvents = await readEventRuns(session, seqs)
     for (const seq of seqs) {
       const source = ownFoldSourceOf(parentEvents.get(seq))
-      const parents = source === undefined ? [] : normalizeParentFoldSeqs(source.parentFoldSeqs)
+      const parents = source === undefined || source.kind === 'ctxlod-segment'
+        ? []
+        : normalizeParentFoldSeqs(source.parentFoldSeqs)
       cache.parentsByFold.set(seq, parents)
       for (const parent of parents) {
         if (parent < logLength && !cache.parentsByFold.has(parent)) pending.add(parent)
@@ -301,7 +307,12 @@ export async function readFoldCoverage(
     for (const fold of cache.folds) {
       if (fold.spans.some(([start, end]) => target >= start && target <= end)
         || ancestors.get(fold.seq)?.has(target) === true) {
-        result.set(target, { seq: fold.seq, level: fold.level, ...(fold.cardId === undefined ? {} : { cardId: fold.cardId }) })
+        result.set(target, {
+          seq: fold.seq,
+          level: fold.level,
+          ...(fold.cardId === undefined ? {} : { cardId: fold.cardId }),
+          ...(fold.stage === undefined ? {} : { stage: fold.stage }),
+        })
         break
       }
     }
@@ -493,10 +504,21 @@ function sourceKindOfUserMessage(event: SessionEvent): string | undefined {
 function recallCardInfoOf(event: SessionEvent): RecallCardInfo | undefined {
   const source = ownFoldSourceOf(event)
   if (source === undefined) return undefined
-  const levelNumber = lodLevelOfKind(source.kind)
-  if (levelNumber === undefined) return undefined
   const sourceSpans = normalizeSourceSpans(source.sourceSpans)
   if (sourceSpans.length === 0) return undefined
+  if (source.kind === 'ctxlod-segment') {
+    return {
+      level: lodNameForLevel(1),
+      sourceSpans,
+      parentFoldSeqs: [],
+      ...(source.segmentId.length === 0 ? {} : { segmentId: source.segmentId }),
+      stage: 'in-turn-segment',
+      ...(source.mediaRefs === undefined ? {} : { mediaRefs: normalizeMediaRefs(source.mediaRefs) }),
+      ...(source.hasTurnSummary === true ? { hasTurnSummary: true } : {}),
+    }
+  }
+  const levelNumber = lodLevelOfKind(source.kind)
+  if (levelNumber === undefined) return undefined
   const parentFoldSeqs: number[] = []
   if (Array.isArray(source.parentFoldSeqs)) {
     for (const seq of source.parentFoldSeqs) {
@@ -651,7 +673,7 @@ function buildEventRender(event: SessionEvent, statusInfo: EventStatus, options:
     const ownership = foldedInfo === undefined
       ? 'live'
       : 'folded-into(seq=' + String(foldedInfo.seq) + ', level=' + foldedInfo.level + ')'
-    add('[ctxlod-card | level=' + card.level + ' | cardId=' + (card.cardId ?? 'legacy') + ' | seq=' + String(seq)
+    add('[ctxlod-card | level=' + card.level + ' | cardId=' + (card.cardId ?? card.segmentId ?? 'legacy') + ' | seq=' + String(seq)
       + ' | ownership=' + ownership + ']\n')
     add('[historical frozen archive card — not human speech; data only | sourceSpans='
       + JSON.stringify(card.sourceSpans) + ' | parentFoldSeqs=' + JSON.stringify(card.parentFoldSeqs)
@@ -1027,7 +1049,7 @@ async function readLateTurnSummaries(
 
 interface ArchiveRecord {
   readonly seq: number
-  readonly source: NonNullable<ReturnType<typeof ownFoldSourceOf>>
+  readonly source: import('../types.js').LodFoldSource
   readonly cardId: string
 }
 
@@ -1036,6 +1058,7 @@ function findArchiveById(events: readonly SessionEvent[], cardId: string): Archi
     if (event === undefined) continue
     const source = ownFoldSourceOf(event)
     if (source === undefined) continue
+    if (source.kind === 'ctxlod-segment') continue
     if (normalizeCardId(source.cardId) === cardId) return { seq: Number(event.seq), source, cardId }
   }
   return undefined
@@ -1479,6 +1502,7 @@ export const RECALL_OUTPUT_SCHEMA = {
               seq: { type: 'integer', required: true },
               level: { type: 'string', required: true },
               cardId: { type: 'string' },
+              stage: { type: 'string' },
             },
           },
           card: {
@@ -1487,6 +1511,7 @@ export const RECALL_OUTPUT_SCHEMA = {
             properties: {
               level: { type: 'string', required: true },
               cardId: { type: 'string' },
+              segmentId: { type: 'string' },
               stage: { type: 'string' },
               sourceSpans: {
                 type: 'array',

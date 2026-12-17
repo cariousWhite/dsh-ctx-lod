@@ -482,6 +482,9 @@ export function collectLod2Parents(
     if (source === undefined) {
       throw new Lod2InputError('event seq ' + String(seq) + ' is not a ctxlod frozen fold')
     }
+    if (source.kind === 'ctxlod-segment' || source.stage === 'in-turn-segment') {
+      throw new Lod2InputError('event seq ' + String(seq) + ' is an interim ctxlod-segment, not a formal LOD parent')
+    }
     const level = lodLevelOfKind(source.kind)
     if (level !== request.targetLevel - 1) {
       throw new Lod2InputError('parent fold seq ' + String(seq) + ' has level ' + String(level)

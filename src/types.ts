@@ -58,6 +58,9 @@ export interface LodDirective {
 export type LodLevel = `lod${number}`
 /** Recursive frozen fold source kind (`ctxlod-lod1`, `ctxlod-lod2`, ...). */
 export type LodSourceKind = `ctxlod-lod${number}`
+/** Dedicated interim segment source kind: never consumes an L1 ordinal. */
+export const LOD_SEGMENT_SOURCE_KIND = 'ctxlod-segment' as const
+export type LodSegmentSourceKind = typeof LOD_SEGMENT_SOURCE_KIND
 
 const LOD_KIND_PATTERN = /^ctxlod-lod([1-9]\d*)$/
 const LOD_LEVEL_PATTERN = /^lod([1-9]\d*)$/
@@ -86,9 +89,8 @@ export function lodNameForLevel(level: number): LodLevel {
   return ('lod' + String(level)) as LodLevel
 }
 
-/** Metadata frozen into `event.data.source` on a ctxlod replacement user/message. */
-export interface LodFoldSource {
-  readonly kind: LodSourceKind
+/** Provenance shared by every ctxlod replacement user/message. */
+export interface LodCardSourceBase {
   readonly form: 'notice'
   /** Required by the host's `ContextFormed` notice form; for LOD2+ this is the structured model narrative summary. */
   readonly summary: string
@@ -97,25 +99,58 @@ export interface LodFoldSource {
   readonly coveredMinSeq: number
   readonly coveredMaxSeq: number
   readonly sourceSpans: readonly (readonly [number, number])[]
-  /** Stable short archive id (`L1-1`, `L2-1`, ...), persisted on the replacement event. */
-  readonly cardId?: string
-  /** Numeric LOD level, mirrored from `kind` for structured drill-down. */
-  readonly level?: number
-  /** Present only for an intra-turn segment LOD1 card. */
+  /** Present only for an intra-turn interim segment (new and legacy records). */
   readonly stage?: 'in-turn-segment'
-  readonly parentFoldSeqs?: readonly number[]
-  readonly childCardIds?: readonly string[]
-  readonly descendantRanges?: readonly LodDescendantRange[]
   readonly mediaRefs?: readonly LodMediaRef[]
   readonly skills?: readonly LodSkillRef[]
   readonly files?: readonly LodFileRef[]
-  /** Structured model-authored rules for LOD2+ only. */
-  readonly directives?: readonly LodDirective[]
   readonly rawTokens: number
   readonly cardTokens: number
   readonly nodeCount: number
   /** True when this frozen LOD1 card embeds a ready turn self-summary. */
   readonly hasTurnSummary?: boolean
+}
+
+/** Metadata frozen into `event.data.source` on a formal ctxlod replacement user/message. */
+export interface LodFoldSource extends LodCardSourceBase {
+  readonly kind: LodSourceKind
+  /** Stable short archive id (`L1-1`, `L2-1`, ...), persisted on the replacement event. */
+  readonly cardId?: string
+  /** Numeric LOD level, mirrored from `kind` for structured drill-down. */
+  readonly level?: number
+  readonly parentFoldSeqs?: readonly number[]
+  readonly childCardIds?: readonly string[]
+  readonly descendantRanges?: readonly LodDescendantRange[]
+  /** Structured model-authored rules for LOD2+ only. */
+  readonly directives?: readonly LodDirective[]
+}
+
+/**
+ * Metadata for an intra-turn interim segment (`ctxlod-segment`). It is only a
+ * temporary pressure-relief card: it never owns an `L1-N` ordinal and is not an
+ * independent LOD1-layer card for quota accounting.
+ */
+export interface LodSegmentSource extends LodCardSourceBase {
+  readonly kind: LodSegmentSourceKind
+  /** Internal label such as `S1-1`; never an L1 ordinal. */
+  readonly segmentId: string
+  /** Always 1 for shared recall classification; not an L1 card id. */
+  readonly level: 1
+  readonly stage: 'in-turn-segment'
+  /** Turn (turn/start seq) whose open phase produced this interim segment. */
+  readonly turnStartSeq?: number
+  readonly turnEndSeq?: number
+}
+
+export type LodOwnSource = LodFoldSource | LodSegmentSource
+
+/** True for `ctxlod-segment` and legacy `ctxlod-lod1` + `stage` interim cards. */
+export function isInterimSegmentSource(source: LodOwnSource): boolean {
+  return source.kind === LOD_SEGMENT_SOURCE_KIND || source.stage === 'in-turn-segment'
+}
+
+export function segmentIdOf(source: LodOwnSource): string | undefined {
+  return source.kind === LOD_SEGMENT_SOURCE_KIND ? source.segmentId : undefined
 }
 
 /**
@@ -189,6 +224,8 @@ export interface Lod1BrickRecord {
   readonly sourceSpans: readonly (readonly [number, number])[]
   readonly configHash: string
   readonly cardId?: string
+  /** True when the brick text already embeds the full combined turn recap. */
+  readonly summaryEmbedded?: boolean
   readonly mediaRefs?: readonly LodMediaRef[]
   readonly skills?: readonly LodSkillRef[]
   readonly files?: readonly LodFileRef[]
@@ -238,6 +275,8 @@ export const TURN_SEGMENT_RECORD_TYPE = 'plugin:ctxlod/turn-segment' as const
 export interface TurnSegmentRecord {
   readonly schemaVersion: 1
   readonly turnStartSeq: number
+  /** Internal label such as `S1-1`; never an L1 ordinal. */
+  readonly segmentId?: string
   /** Closed step/end log seq whose surface replay produced this segment prefix. */
   readonly boundarySeq: number
   /**
@@ -282,6 +321,7 @@ export type FoldedInfo = {
   readonly seq: number
   readonly level: LodLevel
   readonly cardId?: string
+  readonly stage?: 'in-turn-segment'
 }
 
 export type RecallImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
@@ -306,6 +346,8 @@ export interface RecallCardInfo {
   /** Direct lower-level card seqs absorbed by this card; empty for LOD1. */
   readonly parentFoldSeqs: number[]
   readonly cardId?: string
+  /** Internal segment label for a `ctxlod-segment` card (never an L1 ordinal). */
+  readonly segmentId?: string
   readonly stage?: 'in-turn-segment'
   readonly childCardIds?: string[]
   readonly descendantRanges?: LodDescendantRange[]
@@ -347,6 +389,7 @@ export interface RecallArgs {
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
     [kind: `ctxlod-lod${number}`]: LodFoldSource
+    'ctxlod-segment': LodSegmentSource
   }
 }
 

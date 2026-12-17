@@ -5,7 +5,7 @@
  */
 
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import type { LodMediaRef } from '../types.js'
+import { lodLevelOfKind, type LodMediaRef } from '../types.js'
 import { estimateTokens } from './tokens.js'
 import {
   buildMediaRegistry,
@@ -450,6 +450,14 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
       metrics.reasoningTokens += reasoningTokensOf(blocks)
       const source = userSource(event.data as unknown)
       const kind = sourceKindOf(source)
+      if (kind !== undefined && (kind === 'ctxlod-segment' || lodLevelOfKind(kind) !== undefined)) {
+        // Own frozen replacement cards are archives, never conversation
+        // content. A dense raw source span may numerically step over an
+        // interim segment event appended later in the same open turn; skip it
+        // so its summary text is never duplicated into this transcript.
+        observeSilentImages(blocks, seq)
+        continue
+      }
       if (kind !== undefined && PERIODIC_REMINDER_KINDS.has(kind)) {
         observeSilentImages(blocks, seq)
         continue

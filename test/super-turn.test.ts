@@ -120,6 +120,7 @@ async function prepareSegment(
     logger: { warn() {} },
     thresholdTokens: 100,
     lod0PrebakeTokens: 400,
+    minSegmentRawTokens: 1,
     maxRetries: 0,
   })
   const turnStart = session.append('turn/start', { turn: 1 } as any)
@@ -166,6 +167,7 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       logger: harness.ctx.logger,
       thresholdTokens: 100,
       lod0PrebakeTokens: 400,
+      minSegmentRawTokens: 1,
       maxRetries: 0,
     })
     const orchestrator = new Orchestrator(harness.ctx, {
@@ -206,10 +208,12 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       // The deferred Segment_A is now ready and the next pre-step consumes it.
       await harness.preStep(session)
       const events: any[] = await session.readEvents()
-      const card = events.find(event => event.data?.source?.kind === 'ctxlod-lod1')
+      const card = events.find(event => event.data?.source?.kind === 'ctxlod-segment')
       expect(card).toBeDefined()
       expect(card.data.content[0].text).toContain('SEGMENT_A_MARKDOWN')
-      expect(card.data.content[0].text.startsWith('LOD1级阶段归档，id：L1-1（不含开头用户提问）\n')).toBe(true)
+      expect(card.data.content[0].text.startsWith('LOD1级阶段归档，id：S1-1（不含开头用户提问）\n')).toBe(true)
+      expect(card.data.source.cardId).toBeUndefined()
+      expect(card.data.source.segmentId).toBe('S1-1')
       expect(card.data.content[0].text).not.toContain('STEP_ONE_WORK')
       expect(card.data.content[0].text).not.toContain('STEP_TWO_WORK')
       expect(card.data.source.stage).toBe('in-turn-segment')
@@ -250,6 +254,7 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       logger: harness.ctx.logger,
       thresholdTokens: 100,
       lod0PrebakeTokens: 400,
+      minSegmentRawTokens: 1,
       maxRetries: 0,
     })
     const orchestrator = new Orchestrator(harness.ctx, {
@@ -275,7 +280,7 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       const step3 = appendStep(session, 1, 3, 'R'.repeat(1000), 'STEP_THREE_WORK')
       await harness.preStep(session)
       let events = await session.readEvents()
-      expect(events.filter(event => event.data?.source?.kind === 'ctxlod-lod1')).toHaveLength(1)
+      expect(events.filter(event => event.data?.source?.kind === 'ctxlod-segment')).toHaveLength(1)
       let segments = restoredTurnSegments(events)
       const a = segments[0]!
       expect(a.segmentStartSeq).toBe(Number(user.seq) + 1)
@@ -312,7 +317,7 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       // Apply Segment_B at M0, then close the turn with a heavy tail.
       const step5 = appendStep(session, 1, 5, 'R'.repeat(1000), 'STEP_FIVE_WORK')
       await harness.preStep(session)
-      const cards = (await session.readEvents()).filter(event => event.data?.source?.kind === 'ctxlod-lod1')
+      const cards = (await session.readEvents()).filter(event => event.data?.source?.kind === 'ctxlod-segment')
       expect(cards).toHaveLength(2)
       const finalAssistant = appendAssistantMessage(session, 'FINAL_REPLY_MULTI')
       const turnEnd = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } } as any)
@@ -333,7 +338,11 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
         expect(segments[index]!.previousSegmentEndSeq).toBe(segments[index - 1]!.segmentEndSeq)
       }
       const summary = [...restoredTurnSummaries(events).values()][0]!
-      expect(summary.summaryMarkdown).toBe([segA, segB, tail].join('\n\n'))
+      expect(summary.summaryMarkdown).toBe([
+        '### 本轮工作复盘 · 阶段 1\n\n' + segA,
+        '### 本轮工作复盘 · 阶段 2\n\n' + segB,
+        '### 尾段收口\n\n' + tail,
+      ].join('\n\n'))
       expect(summary.turnStartSeq).toBe(1)
       expect(summary.turnEndSeq).toBe(Number(turnEnd.seq))
       expect(summary.summaryMarkdown.indexOf('SEGMENT_A_MARKDOWN')).toBeLessThan(
@@ -374,7 +383,8 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       turnEndSeq: Number(turnEnd.seq),
       lastAssistantSeq: Number(finalAssistant.seq),
       needsTurnSummary: true,
-      turnSummaryStatus: 'pending',
+      turnSummaryStatus: 'ready',
+      summaryEmbedded: true,
     })
     expect(bricks[0]!.text).toContain('SUPER_USER_INPUT_MARKER')
     expect(bricks[0]!.text).toContain('FINAL_REPLY_LIGHT')
@@ -383,11 +393,11 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
     const summary = [...summaries.values()][0]!
     expect(summary.turnStartSeq).toBe(turnStartSeq)
     expect(summary.turnEndSeq).toBe(Number(turnEnd.seq))
-    expect(summary.summaryMarkdown).toBe(SEGMENT_MD)
+    expect(summary.summaryMarkdown).toBe('### 本轮工作复盘 · 阶段 1\n\n' + SEGMENT_MD)
     expect(segmentEndSeq).toBeGreaterThan(0)
     const view = buildLod1BrickView(bricks[0]!, summary)
     expect(view.status).toBe('ready')
-    expect(view.effectiveText).toContain('### 本轮工作复盘\n\n' + SEGMENT_MD)
+    expect(view.effectiveText).toContain('### 本轮工作复盘 · 阶段 1\n\n' + SEGMENT_MD)
     expect(view.effectiveText).toContain('SEGMENT_A_MARKDOWN')
     // Front never replaced the just-ended turn before LOD0 reaches its M0.
     expect(events.some(event => (event.data as any)?.source?.kind === 'ctxlod-lod1')).toBe(false)
@@ -411,7 +421,7 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       expect(card.data.content[0].text).toContain('SUPER_USER_INPUT_MARKER')
       expect(card.data.content[0].text).toContain('FINAL_REPLY_LIGHT')
       expect(card.data.content[0].text).toContain('SEGMENT_A_MARKDOWN')
-      expect(card.data.content[0].text).toContain('### 本轮工作复盘\n\n' + SEGMENT_MD)
+      expect(card.data.content[0].text).toContain('### 本轮工作复盘 · 阶段 1\n\n' + SEGMENT_MD)
       expect(card.data.content[0].text.indexOf('### 本轮工作复盘')).toBeLessThan(card.data.content[0].text.indexOf('**助手回复**：'))
       expect(session.surface.nodes.length).toBe(1)
       expect(Number(session.surface.nodes[0])).toBe(Number(card.seq))
@@ -461,7 +471,10 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
     expect(bricks).toHaveLength(1)
     expect(bricks[0]!.lastAssistantSeq).toBe(Number(finalAssistant.seq))
     const summary = [...restoredTurnSummaries(events).values()][0]!
-    expect(summary.summaryMarkdown).toBe(SEGMENT_MD + '\n\n' + TAIL_MD)
+    expect(summary.summaryMarkdown).toBe([
+      '### 本轮工作复盘 · 阶段 1\n\n' + SEGMENT_MD,
+      '### 尾段收口\n\n' + TAIL_MD,
+    ].join('\n\n'))
     expect(summary.selfSummaryTokens).toBe(estimateTokens(summary.summaryMarkdown))
     const view = buildLod1BrickView(bricks[0]!, summary)
     expect(view.effectiveText).toContain('SEGMENT_A_MARKDOWN')
@@ -502,6 +515,7 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
         logger: harness.ctx.logger,
         thresholdTokens: 100,
         lod0PrebakeTokens: 400,
+        minSegmentRawTokens: 1,
         maxRetries: 0,
       })
       const restoredOrchestrator = new Orchestrator(harness.ctx, {
@@ -515,10 +529,11 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       try {
         await harness.preStep(restored.session)
         const after: any[] = await restored.session.readEvents()
-        const card = after.find(event => event.data?.source?.kind === 'ctxlod-lod1')
+        const card = after.find(event => event.data?.source?.kind === 'ctxlod-segment')
         expect(card).toBeDefined()
         expect(card.data.content[0].text).toBe(ready!.text)
         expect(card.data.source.hasTurnSummary).toBe(true)
+        expect(card.data.source.segmentId).toBe(ready!.segmentId)
         expect(forbidden.prepareCall).not.toHaveBeenCalled()
         const hash = sha256Json(restored.session.deriveMessages())
         const again = restoreRealSession('super-restore', after, seeded)
