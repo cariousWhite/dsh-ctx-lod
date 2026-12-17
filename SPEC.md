@@ -27,13 +27,14 @@
 * **同级最左截断规则（零歧义、零复印机失真）**：
   - 任何 `k ≥ 1` 层（LOD1、LOD2、LOD3…），一旦本层在 Surface 上的累计 token 达到 $P_k$：后台选取**本层最左端（最早）连续同级卡片**，从左向右累加至跨过 $P_k$（且至少包含 2 张卡片，除非单卡极大且别无选择）停刀，烘焙为 1 块全新的不可变 `level = k + 1` 砖存盘；
   - 一旦本层在 Surface 上的累计 token 达到 $M_k$：前台在 `agent/pre-step` 将这批最左端卡片原子替换为已烤好的 `k + 1` 砖，右边自然留下最近 `M_k - P_k` 的热卡片，且更左侧所有 `> k` 层 100% 冻结吃缓存。
+  - **LOD1 的 `ctxlod-segment` 边界**：`level = 1` 的替换触发压力单独定义为 `正式 ctxlod-lod1 总 token + 当前 Surface 的 ctxlod-segment 总 token`（达到 $M_1$ 即可触发替换最左端已预烤的正式 L1 前缀）；但 $P_1$ 预烤预算、LOD2 候选和 `parentFoldSeqs` **严格只累计最左连续正式 `ctxlod-lod1`**，绝不吸收临时段。`level ≥ 2` 的预烤与替换同样只审计同级正式 `ctxlod-lod{level}`，不使用临时段。
 
 ---
 
 ## 2. 以“轮”为主骨架的时间线完整性 + 「一轮严格唯一 LOD1」不变量
 
 > **持久不变量（v3.1）**：一轮完整问答无论多大（45 万、100 万 token），最终永远只有且仅有 **1 块正式 LOD1**（`kind: 'ctxlod-lod1'`，按会话严格单调 `L1-1`、`L1-2`、`L1-3`…）。
-> 单轮运行中途因超过 15 万/20 万而临时替换上屏的，只是**中途过程减压段 `ctxlod-segment`**：不消耗 `L1-N` 编号（内部标号 `S1-1`、`S1-2`…），也不是独立的 LOD1 层卡片（LOD1 配额审计中与轮内 raw 合成整轮后计为 LOD0）。轮末 `turn/end` 收口后归档时，把该轮 `[User] + 所有 ctxlod-segment + 剩余 raw + [Assistant]` 一次性原子收束为唯一那块正式 `L1-N`（正文按时间顺序：`用户提问 → **本轮工作复盘 · 阶段 1**： → **本轮工作复盘 · 阶段 2**： → **尾段收口**： → 按消息边界交错的 **操作索引** 块 → 助手最终回复`）。
+> 单轮运行中途因超过 15 万/20 万而临时替换上屏的，只是**中途过程减压段 `ctxlod-segment`**：不消耗 `L1-N` 编号（内部标号 `S1-1`、`S1-2`…），也不是独立的 LOD1 层卡片（LOD0 预算审计中与轮内 raw 合成整轮计压；其 token 仅额外计入 LOD1 替换压力，不参与 L1 预烤预算或 L2 父卡片选择）。轮末 `turn/end` 收口后归档时，把该轮 `[User] + 所有 ctxlod-segment + 剩余 raw + [Assistant]` 一次性原子收束为唯一那块正式 `L1-N`（正文按时间顺序：`用户提问 → **本轮工作复盘 · 阶段 1**： → **本轮工作复盘 · 阶段 2**： → **尾段收口**： → 按消息边界交错的 **操作索引** 块 → 助手最终回复`）。
 
 为了**同时**解决“多轮常规对话零成本保原文”与“单轮狂跑几十万 token 中途撑爆”，同时绝不破坏时间线（绝不让 `[模型输出1]` 和 `[用户输入2]` 与砖块位置打架），LOD0 层严格遵循以下两态闭环：
 
@@ -69,10 +70,12 @@
 ### 2.4 时间差安全状态机（零竞态、绝不阻塞）
 * **铁律**：所有后台异步总结/烘焙回调**只落盘入库（侧车 + 内存零件库），绝不在异步回调里直接修改 Surface**！
 * **前台替换唯一入口**：`agent/pre-step`。
+  - **自底向上层间递归结算**：每次 `agent/pre-step` 从 `settleFromLevel(0)` 启动。每次进入 `level` 都重新读取当前真实 `session.surface.nodes`、事件、可用 artifact 与实时 `lastCachedNodeSeq`，仅计算该层自己的占用与候选；本层达到 $P_k$ 即派发 `level → level+1` 预烤（仍走 `<= lastCachedNodeSeq` 热前缀门控），达到 $M_k$ 且目标砖就绪即原子提交本层替换并准确向左回退缓存边界；随后严格单向递归 `settleFromLevel(level + 1)`，让上一层基于刚更新的真实 Surface 判定。递归基是 `level > 当前 Surface 最高层`，没有 `MAX_CASCADE_ROUNDS`、没有 `committedTargetLevels` 补丁；低层无动作也会继续推进更高层，因此 `L1 → L2` / `L2 → L3` 可在 L0 未触发时自然结算。
+  - 某层提交异常或快照冲突时保留此前已提交的低层结果，记录告警并安全终止本次递归，绝不阻塞主对话。
   - 撞 $M_k$ 时若目标砖**已就绪** → 毫秒级原子提交 `surfaceOp: replace`；
   - 撞 $M_k$ 时若目标砖**仍在后台烘焙中** → **暂缓替换该段，继续正常会话**（绝不阻塞用户，也不在模型输出中途插队）；等后台烤完入库后，于下一次 `agent/pre-step` 自然替换上屏；
   - 仅当总上下文逼近全局物理防爆红线（`>= 85% contextWindow`）且摘要仍未返回时，才允许用纯机械 LOD1 应急减压（迟到摘要仍落盘保留给 `ctx_recall` 与后续 LOD2，绝不二次重拼已冻结卡片）。
-* **轻量不变量告警（防静默死锁）**：若 `lod0Tokens >= M0` 且求解器 `actions.length === 0`，且无在途 pending 摘要/烘焙阻塞（`deferredPendingBricks === 0`、无 pending brick、无新 prebake request），记录结构化 warning `ctxlod:stall-detected`（含 `lod0Tokens`、各块 `range`/`sourceSpans` 与跳过 `reason`）。
+* **轻量不变量告警（防静默死锁）**：整条 `settleFromLevel(0)` 递归全部返回后，基于**最终 Surface** 重新捕获快照并只判定一次；若 `lod0Tokens >= M0` 且求解器 `actions.length === 0`，且无在途 pending 摘要/烘焙阻塞（`deferredPendingBricks === 0`、无 pending brick、无新 prebake request），记录结构化 warning `ctxlod:stall-detected`（含 `lod0Tokens`、各块 `range`/`sourceSpans` 与跳过 `reason`）。不得在递归中间层用旧快照提前告警。
 
 ---
 
@@ -134,8 +137,8 @@
 
     lod0PrebakeTokens: 150_000          # LOD0 原文后台预烤线
     lod0ReplaceTokens: 200_000          # LOD0 原文前台替换线
-    lod1PrebakeTokens: 75_000           # LOD1 中模后台预烤线
-    lod1ReplaceTokens: 100_000          # LOD1 中模前台替换线
+    lod1PrebakeTokens: 75_000           # LOD1 中模后台预烤线（仅正式 ctxlod-lod1）
+    lod1ReplaceTokens: 100_000          # LOD1 中模前台替换线（正式 L1 + 当前表面 ctxlod-segment 计压）
     lod2PlusPrebakeTokens: 35_000       # LOD2 及以上每层独立预烤线（k >= 2 统一）
     lod2PlusReplaceTokens: 50_000       # LOD2 及以上每层独立替换线（k >= 2 统一）
     turnSummaryThresholdTokens: 80_000  # 常规轮次（及超级轮尾段）触发趁热自总结的非正文阈值（严格大于）

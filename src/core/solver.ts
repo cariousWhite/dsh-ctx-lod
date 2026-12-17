@@ -453,7 +453,22 @@ export function coalesceLogicalTurnBlocks(blocks: readonly SolverBlock[]): Solve
  * Solve one deterministic projection against an immutable surface snapshot.
  * The caller owns atomic commits and uses indices relative to that snapshot.
  */
-export function solve(input: SolverInput): SolverDecision {
+interface PreparedSolve {
+  readonly input: SolverInput
+  readonly rules: SolverRules
+  readonly blocks: readonly SolverBlock[]
+  readonly lastCachedIdx: number | null
+  readonly surfaceTokens: number
+  readonly totalTokens: number
+  readonly emergencyCeilingTokens: number
+  readonly emergencyCeilingReached: boolean
+  readonly layerTokens: ReadonlyMap<number, number>
+  /** Interim ctxlod-segment tokens currently on the surface (LOD1 pressure only). */
+  readonly lod1SegmentTokens: number
+  readonly candidates: readonly ArtifactCandidate[]
+}
+
+function prepareSolve(input: SolverInput): PreparedSolve {
   if (input.mode !== undefined && input.mode !== 'default') {
     throw new RangeError('solver: only mode "default" is supported')
   }
@@ -508,15 +523,43 @@ export function solve(input: SolverInput): SolverDecision {
   const totalTokens = input.baseTokens + surfaceTokens
   const emergencyCeilingTokens = input.contextWindow * rules.emergencyCeilingRatio
   const emergencyCeilingReached = input.contextWindow > 0 && totalTokens >= emergencyCeilingTokens
+  // Interim ctxlod-segment cards are unfinished logical-turn material. They
+  // add their tokens to LOD1 *replace pressure* only, never to the formal
+  // LOD1 bucket used for pre-bake parent selection or to LOD2+ audits.
+  let lod1SegmentTokens = 0
+  for (const block of inputBlocks) {
+    if (block.interim === true) lod1SegmentTokens += block.currentTokens
+  }
   const layerTokens = new Map<number, number>()
   for (const block of blocks) {
+    if (block.kind === 'artifact' && block.interim === true) continue
     layerTokens.set(block.level, (layerTokens.get(block.level) ?? 0) + block.currentTokens)
   }
   const candidates = collectCandidates(input, blocks)
-  const actions: SolverAction[] = []
-  const prebakeRequests: PrebakeRequest[] = []
-  let deferredPendingBricks = 0
+  return {
+    input,
+    rules,
+    blocks,
+    lastCachedIdx,
+    surfaceTokens,
+    totalTokens,
+    emergencyCeilingTokens,
+    emergencyCeilingReached,
+    layerTokens,
+    lod1SegmentTokens,
+    candidates,
+  }
+}
 
+function evaluateLevel0(
+  prepared: PreparedSolve,
+  actions: SolverAction[],
+  state: { deferredPendingBricks: number },
+): void {
+  const {
+    input, blocks, rules, lastCachedIdx, totalTokens,
+    emergencyCeilingTokens, emergencyCeilingReached, layerTokens,
+  } = prepared
   const pushRawAction = (
     block: SolverBlock,
     replacementTokens: number,
@@ -546,136 +589,232 @@ export function solve(input: SolverInput): SolverDecision {
   const layer0Tokens = layerTokens.get(0) ?? 0
   const layer0Triggered = layer0Tokens >= rules.lod0ReplaceTokens
     || (emergencyCeilingReached && layer0Tokens > 0)
-  if (layer0Triggered) {
-    const brickFor = (block: SolverBlock): SolverLod1Brick | undefined => {
-      if (input.availableLod1Bricks === undefined) return undefined
-      if (block.turnStartSeq === undefined || block.turnEndSeq === undefined) return undefined
-      return input.availableLod1Bricks.find(brick =>
-        brick.turnStartSeq === block.turnStartSeq && brick.turnEndSeq === block.turnEndSeq)
-    }
-    const emergencyOnly = emergencyCeilingReached && layer0Tokens < rules.lod0ReplaceTokens
-    const neededNetRemoval = totalTokens - emergencyCeilingTokens
-    let netRemoved = 0
-    let accumulated = 0
-    for (let index = 0; index < blocks.length; index += 1) {
-      const block = blocks[index] as SolverBlock
-      if (block.kind !== 'raw-turn' || block.level !== 0 || isPinned(block)) continue
-      const current = block.currentTokens
-      if (current <= 0) continue
-      const brick = brickFor(block)
-      if (brick?.turnSummaryStatus === 'pending' && !emergencyCeilingReached) {
-        // Preserve leftmost order: an in-flight summary intentionally defers
-        // later turns, but is not a stall (the caller suppresses that warning).
-        deferredPendingBricks += 1
-        break
-      }
-      let replacementTokens: number
-      let rawTokens: number
-      if (brick !== undefined) {
-        replacementTokens = brick.cardTokens
-        rawTokens = brick.rawTokens
-      } else {
-        const measured = input.measureLod1(block.startIndex, block.endIndex)
-        replacementTokens = measured.cardTokens
-        rawTokens = measured.rawTokens
-      }
-      const completesSegmentedTurn = block.containsInterim === true
-      if (
-        !finiteNonNegative(replacementTokens) || !finiteNonNegative(rawTokens)
-        || (replacementTokens >= current && !completesSegmentedTurn)
-      ) {
-        // A genuinely unprofitable single block is skipped, never allowed to
-        // stop the scan for every later eligible turn.
-        continue
-      }
-      pushRawAction(block, replacementTokens, rawTokens, brick)
-      accumulated += current
-      netRemoved += current - replacementTokens
-      if (emergencyOnly) {
-        if (netRemoved >= neededNetRemoval) break
-      } else if (accumulated >= rules.lod0PrebakeTokens) {
-        break
-      }
-    }
+  if (!layer0Triggered) return
+  const brickFor = (block: SolverBlock): SolverLod1Brick | undefined => {
+    if (input.availableLod1Bricks === undefined) return undefined
+    if (block.turnStartSeq === undefined || block.turnEndSeq === undefined) return undefined
+    return input.availableLod1Bricks.find(brick =>
+      brick.turnStartSeq === block.turnStartSeq && brick.turnEndSeq === block.turnEndSeq)
   }
-
-  // ---- LOD1, LOD2, LOD3...: independent per-layer quotas -------------------
-  const levels = [...new Set(blocks.filter(block => block.level >= 1 && block.kind === 'artifact').map(block => block.level))]
-    .sort((a, b) => a - b)
-  for (const level of levels) {
-    const thresholds = layerThresholds(rules, level)
-    const tokens = layerTokens.get(level) ?? 0
-    if (tokens < thresholds.prebake) continue
-    // Locate the leftmost card of this layer.
-    let firstIndex = -1
-    for (let index = 0; index < blocks.length; index += 1) {
-      const block = blocks[index] as SolverBlock
-      if (block.kind === 'artifact' && block.level === level) { firstIndex = index; break }
+  const emergencyOnly = emergencyCeilingReached && layer0Tokens < rules.lod0ReplaceTokens
+  const neededNetRemoval = totalTokens - emergencyCeilingTokens
+  let netRemoved = 0
+  let accumulated = 0
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index] as SolverBlock
+    if (block.kind !== 'raw-turn' || block.level !== 0 || isPinned(block)) continue
+    const current = block.currentTokens
+    if (current <= 0) continue
+    const brick = brickFor(block)
+    if (brick?.turnSummaryStatus === 'pending' && !emergencyCeilingReached) {
+      // Preserve leftmost order: an in-flight summary intentionally defers
+      // later turns, but is not a stall (the caller suppresses that warning).
+      state.deferredPendingBricks += 1
+      break
     }
-    if (firstIndex < 0) continue
-    const firstBlock = blocks[firstIndex] as SolverBlock
-    if (isPinned(firstBlock)) continue
-    const selected: SolverBlock[] = []
-    let selectedTokens = 0
-    let cursor = firstIndex
-    while (cursor < blocks.length) {
-      const block = blocks[cursor] as SolverBlock
-      if (block.kind !== 'artifact' || block.level !== level || isPinned(block)) break
-      selected.push(block)
-      selectedTokens += block.currentTokens
-      cursor += 1
-      if (selected.length >= 2 && selectedTokens >= thresholds.prebake) break
+    let replacementTokens: number
+    let rawTokens: number
+    if (brick !== undefined) {
+      replacementTokens = brick.cardTokens
+      rawTokens = brick.rawTokens
+    } else {
+      const measured = input.measureLod1(block.startIndex, block.endIndex)
+      replacementTokens = measured.cardTokens
+      rawTokens = measured.rawTokens
     }
-    if (selected.length === 0) continue
-    if (selectedTokens < thresholds.prebake) {
-      // A lone max-size card is allowed only when it alone already crosses Pk;
-      // otherwise wait for more same-layer material.
+    const completesSegmentedTurn = block.containsInterim === true
+    if (
+      !finiteNonNegative(replacementTokens) || !finiteNonNegative(rawTokens)
+      || (replacementTokens >= current && !completesSegmentedTurn)
+    ) {
+      // A genuinely unprofitable single block is skipped, never allowed to
+      // stop the scan for every later eligible turn.
       continue
     }
-    const startBlock = firstIndex
-    const endBlock = cursor - 1
-    const candidate = candidates.find(item =>
-      item.startBlock === startBlock
-      && item.endBlock === endBlock
-      && item.artifact.level === level + 1)
-    if (candidate !== undefined) {
-      if (tokens >= thresholds.replace) {
-        const selectedBlocks = blocks.slice(startBlock, endBlock + 1)
-        const startIndex = (selectedBlocks[0] as SolverBlock).startIndex
-        const endIndex = (selectedBlocks[selectedBlocks.length - 1] as SolverBlock).endIndex
-        actions.push({
-          kind: 'promote-artifact',
+    pushRawAction(block, replacementTokens, rawTokens, brick)
+    accumulated += current
+    netRemoved += current - replacementTokens
+    if (emergencyOnly) {
+      if (netRemoved >= neededNetRemoval) break
+    } else if (accumulated >= rules.lod0PrebakeTokens) {
+      break
+    }
+  }
+}
+
+function evaluateLevel1(
+  prepared: PreparedSolve,
+  actions: SolverAction[],
+  prebakeRequests: PrebakeRequest[],
+): void {
+  const {
+    input, blocks, rules, lastCachedIdx, layerTokens,
+    lod1SegmentTokens, candidates,
+  } = prepared
+  const thresholds = layerThresholds(rules, 1)
+  const formalTokens = layerTokens.get(1) ?? 0
+  const replacePressure = formalTokens + lod1SegmentTokens
+  // Pre-bake and parent selection need the formal LOD1 bucket to cross P1.
+  // Segment pressure alone can only trigger replacement of an already-picked
+  // formal prefix whose L2 brick is ready.
+  if (formalTokens < thresholds.prebake) return
+  const isFormalLod1 = (block: SolverBlock): boolean =>
+    block.kind === 'artifact' && block.level === 1 && block.interim !== true
+  let firstIndex = -1
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index] as SolverBlock
+    if (isFormalLod1(block)) { firstIndex = index; break }
+  }
+  if (firstIndex < 0) return
+  const firstBlock = blocks[firstIndex] as SolverBlock
+  if (isPinned(firstBlock)) return
+  const selected: SolverBlock[] = []
+  let selectedTokens = 0
+  let cursor = firstIndex
+  while (cursor < blocks.length) {
+    const block = blocks[cursor] as SolverBlock
+    if (!isFormalLod1(block) || isPinned(block)) break
+    selected.push(block)
+    selectedTokens += block.currentTokens
+    cursor += 1
+    if (selected.length >= 2 && selectedTokens >= thresholds.prebake) break
+  }
+  if (selected.length === 0) return
+  if (selectedTokens < thresholds.prebake) return
+  const startBlock = firstIndex
+  const endBlock = cursor - 1
+  const candidate = candidates.find(item =>
+    item.startBlock === startBlock
+    && item.endBlock === endBlock
+    && item.artifact.level === 2)
+  if (candidate !== undefined) {
+    if (replacePressure >= thresholds.replace) {
+      const selectedBlocks = blocks.slice(startBlock, endBlock + 1)
+      const startIndex = (selectedBlocks[0] as SolverBlock).startIndex
+      const endIndex = (selectedBlocks[selectedBlocks.length - 1] as SolverBlock).endIndex
+      actions.push({
+        kind: 'promote-artifact',
+        startIndex,
+        endIndex,
+        targetLevel: candidate.artifact.level,
+        replacementTokens: candidate.artifact.cardTokens,
+        sourceSpans: candidate.sourceSpans,
+        parentFoldSeqs: selectedBlocks.map(block => block.foldSeq as number),
+        artifact: candidate.artifact,
+        rawTokens: selectedBlocks.reduce((sum, block) => sum + block.rawTokens, 0),
+        recomputedHotTokens: singleHotRecompute(
           startIndex,
           endIndex,
-          targetLevel: candidate.artifact.level,
-          replacementTokens: candidate.artifact.cardTokens,
-          sourceSpans: candidate.sourceSpans,
-          parentFoldSeqs: selectedBlocks.map(block => block.foldSeq as number),
-          artifact: candidate.artifact,
-          rawTokens: selectedBlocks.reduce((sum, block) => sum + block.rawTokens, 0),
-          recomputedHotTokens: singleHotRecompute(
-            startIndex,
-            endIndex,
-            candidate.artifact.cardTokens,
-            lastCachedIdx,
-            input.nodeTokens,
-          ),
-        })
-      }
-      continue
+          candidate.artifact.cardTokens,
+          lastCachedIdx,
+          input.nodeTokens,
+        ),
+      })
     }
-    prebakeRequests.push(makePrebakeRequest(
-      input,
-      blocks,
-      startBlock,
-      endBlock,
-      level + 1,
-      selectedTokens,
-      tokens >= thresholds.replace ? 'pressure' : 'brick-target',
-      thresholds.prebake,
-    ))
+    return
   }
+  prebakeRequests.push(makePrebakeRequest(
+    input,
+    blocks,
+    startBlock,
+    endBlock,
+    2,
+    selectedTokens,
+    replacePressure >= thresholds.replace ? 'pressure' : 'brick-target',
+    thresholds.prebake,
+  ))
+}
+function evaluateHigherLevel(
+  prepared: PreparedSolve,
+  level: number,
+  actions: SolverAction[],
+  prebakeRequests: PrebakeRequest[],
+): void {
+  const { input, blocks, rules, lastCachedIdx, layerTokens, candidates } = prepared
+  const thresholds = layerThresholds(rules, level)
+  const tokens = layerTokens.get(level) ?? 0
+  if (tokens < thresholds.prebake) return
+  // Locate the leftmost formal card of this layer. Interim segments are not
+  // LODk cards for any k >= 2 and never become their parents.
+  let firstIndex = -1
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index] as SolverBlock
+    if (block.kind === 'artifact' && block.level === level && block.interim !== true) { firstIndex = index; break }
+  }
+  if (firstIndex < 0) return
+  const firstBlock = blocks[firstIndex] as SolverBlock
+  if (isPinned(firstBlock)) return
+  const selected: SolverBlock[] = []
+  let selectedTokens = 0
+  let cursor = firstIndex
+  while (cursor < blocks.length) {
+    const block = blocks[cursor] as SolverBlock
+    if (block.kind !== 'artifact' || block.level !== level || block.interim === true || isPinned(block)) break
+    selected.push(block)
+    selectedTokens += block.currentTokens
+    cursor += 1
+    if (selected.length >= 2 && selectedTokens >= thresholds.prebake) break
+  }
+  if (selected.length === 0) return
+  if (selectedTokens < thresholds.prebake) {
+    // A lone max-size card is allowed only when it alone already crosses Pk;
+    // otherwise wait for more same-layer material.
+    return
+  }
+  const startBlock = firstIndex
+  const endBlock = cursor - 1
+  const candidate = candidates.find(item =>
+    item.startBlock === startBlock
+    && item.endBlock === endBlock
+    && item.artifact.level === level + 1)
+  if (candidate !== undefined) {
+    if (tokens >= thresholds.replace) {
+      const selectedBlocks = blocks.slice(startBlock, endBlock + 1)
+      const startIndex = (selectedBlocks[0] as SolverBlock).startIndex
+      const endIndex = (selectedBlocks[selectedBlocks.length - 1] as SolverBlock).endIndex
+      actions.push({
+        kind: 'promote-artifact',
+        startIndex,
+        endIndex,
+        targetLevel: candidate.artifact.level,
+        replacementTokens: candidate.artifact.cardTokens,
+        sourceSpans: candidate.sourceSpans,
+        parentFoldSeqs: selectedBlocks.map(block => block.foldSeq as number),
+        artifact: candidate.artifact,
+        rawTokens: selectedBlocks.reduce((sum, block) => sum + block.rawTokens, 0),
+        recomputedHotTokens: singleHotRecompute(
+          startIndex,
+          endIndex,
+          candidate.artifact.cardTokens,
+          lastCachedIdx,
+          input.nodeTokens,
+        ),
+      })
+    }
+    return
+  }
+  prebakeRequests.push(makePrebakeRequest(
+    input,
+    blocks,
+    startBlock,
+    endBlock,
+    level + 1,
+    selectedTokens,
+    tokens >= thresholds.replace ? 'pressure' : 'brick-target',
+    thresholds.prebake,
+  ))
+}
 
+function finalizeDecision(
+  prepared: PreparedSolve,
+  actions: readonly SolverAction[],
+  prebakeRequests: readonly PrebakeRequest[],
+  deferredPendingBricks: number,
+): SolverDecision {
+  const {
+    input, rules, blocks, lastCachedIdx, surfaceTokens, totalTokens,
+    emergencyCeilingTokens, emergencyCeilingReached, layerTokens,
+  } = prepared
   const recomputedHotTokens = aggregateHotRecompute(actions, lastCachedIdx, input.nodeTokens)
   const readyArtifactIds = [...new Set(actions.flatMap(action =>
     action.artifact === undefined ? [] : [action.artifact.id]))]
@@ -718,4 +857,47 @@ export function solve(input: SolverInput): SolverDecision {
     recomputedHotTokens,
     telemetry,
   }
+}
+
+/**
+ * Evaluate one layer against an immutable surface snapshot. The caller owns
+ * settlement order and commits: level 0 evaluates closed raw-turn folds
+ * (LOD0->LOD1); level 1 evaluates the leftmost *formal* LOD1 prefix while
+ * counting interim ctxlod-segment tokens only toward replace pressure;
+ * level >= 2 audits only formal LODk cards.
+ */
+export function solveLevel(input: SolverInput, level: number): SolverDecision {
+  if (!Number.isSafeInteger(level) || level < 0) {
+    throw new RangeError('solver: level must be a non-negative safe integer')
+  }
+  const prepared = prepareSolve(input)
+  const actions: SolverAction[] = []
+  const prebakeRequests: PrebakeRequest[] = []
+  const state = { deferredPendingBricks: 0 }
+  if (level === 0) evaluateLevel0(prepared, actions, state)
+  else if (level === 1) evaluateLevel1(prepared, actions, prebakeRequests)
+  else evaluateHigherLevel(prepared, level, actions, prebakeRequests)
+  return finalizeDecision(prepared, actions, prebakeRequests, state.deferredPendingBricks)
+}
+
+/**
+ * Solve a deterministic projection against an immutable surface snapshot.
+ * The caller owns atomic commits and uses indices relative to that snapshot.
+ * Kept for backward compatibility: evaluates every layer on this one snapshot.
+ */
+export function solve(input: SolverInput): SolverDecision {
+  const prepared = prepareSolve(input)
+  const actions: SolverAction[] = []
+  const prebakeRequests: PrebakeRequest[] = []
+  const state = { deferredPendingBricks: 0 }
+  evaluateLevel0(prepared, actions, state)
+  const levels = new Set(prepared.blocks
+    .filter(block => block.kind === 'artifact' && block.level >= 1 && block.interim !== true)
+    .map(block => block.level))
+  if ((prepared.layerTokens.get(1) ?? 0) > 0 || prepared.lod1SegmentTokens > 0) levels.add(1)
+  for (const level of [...levels].sort((a, b) => a - b)) {
+    if (level === 1) evaluateLevel1(prepared, actions, prebakeRequests)
+    else evaluateHigherLevel(prepared, level, actions, prebakeRequests)
+  }
+  return finalizeDecision(prepared, actions, prebakeRequests, state.deferredPendingBricks)
 }

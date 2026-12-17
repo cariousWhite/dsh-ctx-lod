@@ -481,10 +481,12 @@ describe('Orchestrator', () => {
     orchestrator.attach(ctx)
     await preStep(session)
     expect((await session.readEvents()).some((event: any) => event.data?.source?.kind === 'ctxlod-lod1')).toBe(true)
-    expect(emitted).toHaveLength(0)
-    await preStep(session)
+    // Recursive settlement checks the newly created LOD1 layer in the same
+    // pre-step and emits its L2 pre-bake request immediately.
     expect(emitted).toHaveLength(1)
     expect(emitted[0]).toMatchObject({ targetLevel: 2, sessionId: String(session.id) })
+    await preStep(session)
+    expect(emitted).toHaveLength(1)
     await preStep(session)
     expect(emitted).toHaveLength(1)
     orchestrator.dispose()

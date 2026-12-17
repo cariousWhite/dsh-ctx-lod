@@ -117,7 +117,10 @@ describe('Phase 3B end-to-end closed loop', () => {
       try {
         await emitPreStep(restoredHarness.bus, restored.session)
         expect(forbidden.prepareCall).not.toHaveBeenCalled()
-        expect(restoredRequests).toEqual([])
+        // Recursion continues into the freshly promoted LOD2 layer and emits
+        // its L3 pre-bake request in the same pre-step.
+        expect(restoredRequests).toHaveLength(1)
+        expect(restoredRequests[0]).toMatchObject({ targetLevel: 3 })
         const consumed: any[] = await restored.session.readEvents()
         const lod2Events = consumed.filter(event => event.data?.source?.kind === 'ctxlod-lod2')
         expect(lod2Events).toHaveLength(1)
@@ -219,7 +222,9 @@ describe('Phase 3B end-to-end closed loop', () => {
       try {
         await emitPreStep(forkHarness.bus, forkView)
         expect(forbidden.prepareCall).not.toHaveBeenCalled()
-        expect(forkRequests).toEqual([])
+        // The same recursive check emits the next LOD2->LOD3 pre-bake request.
+        expect(forkRequests).toHaveLength(1)
+        expect(forkRequests[0]).toMatchObject({ targetLevel: 3 })
         expect(fork.session.surface.nodes).toHaveLength(1)
         const fold = (await fork.session.readEvents()).find(event => event.data?.source?.kind === 'ctxlod-lod2') as any
         expect(fold?.data.content).toEqual([{ type: 'text', text: artifact?.text }])
@@ -294,7 +299,10 @@ describe('Phase 3B end-to-end closed loop', () => {
       expect(fixture.session.surface.nodes.map(Number)).toEqual([Number(lod3.seq)])
       expect(lod3?.data.content).toEqual([{ type: 'text', text: artifact?.text }])
       expect(lod3?.data.source.parentFoldSeqs).toEqual([Number(lod2Fold.seq)])
-      expect(fake.calls).toHaveLength(1)
+      // Recursive settlement now emits L4's pre-bake in this same pre-step.
+      await waitFor(() => fake.calls.length === 2)
+      expect(fake.calls).toHaveLength(2)
+      expect(requests.map(request => request.targetLevel)).toEqual([3, 4])
       expect(sha256Json(fixture.session.deriveMessages())).toBe(
         sha256Json(restoreRealSession(String(fixture.session.id), fixture.data.events).session.deriveMessages()),
       )

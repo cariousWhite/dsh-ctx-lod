@@ -33,8 +33,12 @@ import {
   DEFAULT_SOLVER_RULES,
   coalesceLogicalTurnBlocks,
   solve,
+  solveLevel,
   type PrebakeRequest,
+  type SolverAction,
   type SolverBlock,
+  type SolverDecision,
+  type SolverInput,
   type SolverLod1Brick,
   type SolverRules,
 } from '../core/solver.js'
@@ -48,9 +52,11 @@ import {
   isInterimSegmentSource,
   lodLevelOfKind,
   type CtxlodStateRecord,
+  type Lod1BrickView,
   type LodArtifact,
 } from '../types.js'
 import {
+  FoldConflictError,
   commitHigherLodFold,
   commitLod1Fold,
 } from './commit.js'
@@ -60,7 +66,7 @@ import {
   type SessionGuard,
 } from './guard.js'
 import { restoredLodArtifacts, type BakerTrigger } from './baker.js'
-import type { Lod1BrickSource } from './turn-summarizer.js'
+import type { Lod1BrickSource, Lod1SegmentReplacement } from './turn-summarizer.js'
 
 const RAW_SURFACE_TYPES: ReadonlySet<string> = new Set([
   'user/message',
@@ -282,6 +288,33 @@ interface SessionState {
   readonly reservedLod1Ordinals: Set<number>
   /** Last emitted stall signature, to keep the invariant warning lightweight. */
   lastStallSignature?: string
+}
+
+interface SettlementSnapshot {
+  readonly surfaceNodes: readonly number[]
+  readonly events: readonly SessionEvent[]
+  readonly nodeTokens: readonly number[]
+  readonly blocks: readonly SolverBlock[]
+  readonly input: SolverInput
+  readonly brickViews: readonly Lod1BrickView[]
+  readonly solverBricks: readonly SolverLod1Brick[] | undefined
+  readonly originalsById: ReadonlyMap<string, LodArtifact>
+  readonly readySegments: readonly Lod1SegmentReplacement[]
+  readonly openTurnRange?: { readonly startSeq: number; readonly endSeq: number }
+  readonly openTurnUnfoldedRawTokens: number
+  readonly surfaceTokens: number
+  readonly maxLevel: number
+}
+
+interface SettleContext {
+  readonly session: Session
+  readonly selection: Readonly<ModelSelection>
+  readonly signal: AbortSignal
+  readonly state: SessionState
+  readonly contextWindow: number
+  readonly rules: SolverRules
+  /** Set once a level fails; no later level or second action batch may run. */
+  halted: boolean
 }
 
 function accumulateContent(content: unknown, state: { units: number; images: number }): void {
@@ -740,23 +773,45 @@ export class Orchestrator {
     const contextWindow = await this.resolveContextWindow(session, selection, signal)
     if (contextWindow === undefined || signal.aborted) return
 
-    // Fork children first copy only inherited-prefix sidecars from an ancestor
-    // and subscribe to matching in-flight parent jobs. This can append plugin
-    // records (never surface changes); capture the surface only afterwards.
+    // Fork sidecars must be prepared before the first recursive snapshot.
     await this.brickSource?.prepare?.(session)
     if (signal.aborted) return
     await this.artifactSource?.prepare?.(session)
     if (signal.aborted) return
 
-    // Capture the surface before the async log read; if the surface moves
-    // while the snapshot is pending, skip this projection rather than pair
-    // newer surface nodes with an older event snapshot.
+    const settle: SettleContext = {
+      session,
+      selection,
+      signal,
+      state,
+      contextWindow,
+      rules: { ...DEFAULT_SOLVER_RULES, ...(this.solverRules ?? {}) },
+      halted: false,
+    }
+    try {
+      await this.settleFromLevel(settle, 0)
+    } catch (error: unknown) {
+      if (!signal.aborted) {
+        this.logger.warn('dsh-ctx-lod: pre-step recursive settlement stopped: ' + errorMessage(error))
+      }
+      return
+    }
+    if (signal.aborted || settle.halted) return
+    // Invariant diagnostics observe only the final settled surface, once.
+    await this.checkStallAfterSettlement(settle)
+  }
+
+  /** Take a fresh immutable solver view after every lower-level commit. */
+  private async captureSettlementSnapshot(s: SettleContext): Promise<SettlementSnapshot> {
+    const { session, state, contextWindow, signal } = s
     const surfaceNodes = [...session.surface.nodes].map(Number)
     const events = await session.readEvents()
-    if (signal.aborted) return
+    signal.throwIfAborted()
     const currentSurface = [...session.surface.nodes].map(Number)
     if (currentSurface.length !== surfaceNodes.length
-      || currentSurface.some((seq, index) => seq !== surfaceNodes[index])) return
+      || currentSurface.some((seq, index) => seq !== surfaceNodes[index])) {
+      throw new FoldConflictError('surface changed while reading a pre-step settlement snapshot')
+    }
     const calibrator = state.calibrator
     const nodeTokens: number[] = []
     for (const seq of surfaceNodes) {
@@ -783,92 +838,43 @@ export class Orchestrator {
       turnIndex,
       heatHits: state.heatHits,
     })
-    // Merge `[User] + ctxlod-segment... + remaining raw` of one logical turn
-    // into a single quota block before the solver measures/compares it.
-    const blocks = coalesceLogicalTurnBlocks(rawBlocks).map(block => ({
+    // Solver input must keep the pre-coalescing interim blocks: they add LOD1
+    // replace pressure but must never be selected as L2 parent cards. The
+    // coalesced view below remains the model-visible/projection view.
+    const solverBlocks = rawBlocks.map(block => ({
+      ...block,
+      zoomHeat: zoomHeatFor(block, state.heatHits),
+    }))
+    const blocks = coalesceLogicalTurnBlocks(solverBlocks).map(block => ({
       ...block,
       zoomHeat: zoomHeatFor(block, state.heatHits),
     }))
     state.blocks = blocks
-    const effectiveRules: SolverRules = { ...DEFAULT_SOLVER_RULES, ...(this.solverRules ?? {}) }
-    // Rule B: an interim ctxlod-segment may be promoted only at agent/pre-step
-    // and only when THIS open turn's own unfolded raw volume reaches M0 (or
-    // the global 85% emergency ceiling). The active [User] stays outside.
-    const readySegments = this.brickSource?.listReadySegments?.(session, events) ?? []
-    if (readySegments.length > 0) {
-      // Rule B: only THIS open turn's own unfolded raw volume (or the global
-      // 85% physical fuse) may promote a ready interim segment onto the surface.
-      const openTurnRange = turnIndex.openTurnId === undefined
-        ? undefined
-        : turnIndex.turnRanges.get(turnIndex.openTurnId)
-      let openTurnUnfoldedRawTokens = 0
-      if (openTurnRange !== undefined) {
-        for (let i = 0; i < surfaceNodes.length; i += 1) {
-          const seq = surfaceNodes[i] as number
-          if (!surfaceNodeBelongsToTurn(events, seq, openTurnRange.startSeq, openTurnRange.endSeq)) continue
-          const nodeEvent = events[seq]
-          if (nodeEvent === undefined || ownFoldSourceOf(nodeEvent) !== undefined) continue
-          openTurnUnfoldedRawTokens += nodeTokens[i] ?? 0
-        }
-      }
-      const surfaceNow = nodeTokens.reduce((sum, token) => sum + token, 0)
-      const emergencyReached = contextWindow > 0
-        && state.baseTokens + surfaceNow >= contextWindow * effectiveRules.emergencyCeilingRatio
-      if (openTurnUnfoldedRawTokens >= effectiveRules.lod0ReplaceTokens || emergencyReached) {
-        for (const segment of readySegments) {
-          const startIndex = surfaceNodes.indexOf(segment.startSeq)
-          const endIndex = surfaceNodes.indexOf(segment.endSeq)
-          if (startIndex < 0 || endIndex < startIndex) continue
-          const rangeNodes = surfaceNodes.slice(startIndex, endIndex + 1)
-          if (rangeNodes.some(seq => ownFoldSourceOf(events[seq]) !== undefined)) continue
-          let segmentPlan
-          try {
-            segmentPlan = planFoldSpan({ events, surfaceNodes }, startIndex, endIndex)
-          } catch {
-            continue
-          }
-          if (segmentPlan.startIndex !== startIndex || segmentPlan.endIndex !== endIndex) continue
-          const expectedSpans = normalizeSourceSpans(segment.sourceSpans)
-          if (!sameSpanLists(segmentPlan.sourceSpans, expectedSpans)) continue
-          try {
-            const committed = await commitLod1Fold({
-              session,
-              startIndex,
-              endIndex,
-              configHash: this.configHash,
-              prebuilt: {
-                text: segment.text,
-                rawTokens: segment.rawTokens,
-                hasTurnSummary: segment.hasTurnSummary,
-                ...(segment.segmentId === undefined ? {} : { segmentId: segment.segmentId }),
-                turnStartSeq: segment.turnStartSeq,
-                ...(segment.cardId === undefined ? {} : { cardId: segment.cardId }),
-                ...(segment.mediaRefs === undefined ? {} : { mediaRefs: segment.mediaRefs }),
-                ...(segment.skills === undefined ? {} : { skills: segment.skills }),
-                ...(segment.files === undefined ? {} : { files: segment.files }),
-              },
-            })
-            state.foldAliases.set(Number(committed.seq), normalizeSourceSpans(committed.source.sourceSpans))
-            this.adjustCacheAfterCommit(state, startIndex)
-          } catch (error: unknown) {
-            this.logger.warn('dsh-ctx-lod: segment replacement skipped: ' + errorMessage(error))
-          }
-          return
-        }
-      }
-    }
     for (const block of blocks) {
       if (block.kind === 'artifact' && block.foldSeq !== undefined) {
         state.foldAliases.set(block.foldSeq, block.sourceSpans)
       }
     }
 
-    const lastCachedIdx = state.lastCachedNodeSeq === null
+    const readySegments = this.brickSource?.listReadySegments?.(session, events) ?? []
+    const openTurnRange = turnIndex.openTurnId === undefined
+      ? undefined
+      : turnIndex.turnRanges.get(turnIndex.openTurnId)
+    let openTurnUnfoldedRawTokens = 0
+    if (openTurnRange !== undefined && readySegments.length > 0) {
+      for (let i = 0; i < surfaceNodes.length; i += 1) {
+        const seq = surfaceNodes[i] as number
+        if (!surfaceNodeBelongsToTurn(events, seq, openTurnRange.startSeq, openTurnRange.endSeq)) continue
+        const nodeEvent = events[seq]
+        if (nodeEvent === undefined || ownFoldSourceOf(nodeEvent) !== undefined) continue
+        openTurnUnfoldedRawTokens += nodeTokens[i] ?? 0
+      }
+    }
+    const surfaceTokens = nodeTokens.reduce((sum, token) => sum + token, 0)
+    let lastCachedIdx = state.lastCachedNodeSeq === null
       ? null
-      : (() => {
-          const found = surfaceNodes.indexOf(state.lastCachedNodeSeq as number)
-          return found >= 0 ? found : null
-        })()
+      : surfaceNodes.indexOf(state.lastCachedNodeSeq as number)
+    if (lastCachedIdx === -1) lastCachedIdx = null
     if (lastCachedIdx === null) state.lastCachedNodeSeq = null
 
     const measureLod1 = (startIndex: number, endIndex: number) => {
@@ -882,9 +888,6 @@ export class Orchestrator {
         rawTokens: calibrator.priceMeasured(card.source.rawTokens),
       }
     }
-    // Artifact cardTokens use the same baseline heuristic unit as frozen LOD1
-    // source.cardTokens. Price the solver view through k, but persist the
-    // original baseline count when committing the chosen brick.
     const originalsById = new Map<string, LodArtifact>()
     const solverArtifacts: LodArtifact[] = []
     const restored = restoredLodArtifacts(events)
@@ -911,16 +914,14 @@ export class Orchestrator {
           text: view.effectiveText,
           hasTurnSummary: view.hasTurnSummary,
           turnSummaryStatus: view.status,
-          // Background bricks never reserve a formal L1 id. Legacy sidecar
-          // cardIds are ignored here and restamped at surface commit.
           ...(view.record.mediaRefs === undefined ? {} : { mediaRefs: view.record.mediaRefs }),
           ...(view.record.skills === undefined ? {} : { skills: view.record.skills }),
           ...(view.record.files === undefined ? {} : { files: view.record.files }),
         }))
-    const decision = solve({
+    const input: SolverInput = {
       sessionId: String(session.id),
       mode: 'default',
-      blocks,
+      blocks: solverBlocks,
       nodeTokens,
       baseTokens: state.baseTokens,
       contextWindow,
@@ -929,11 +930,271 @@ export class Orchestrator {
       ...(solverBricks === undefined ? {} : { availableLod1Bricks: solverBricks }),
       measureLod1,
       ...(this.solverRules === undefined ? {} : { rules: this.solverRules }),
-    })
+    }
+    let maxLevel = 0
+    for (const block of solverBlocks) {
+      if (block.level > maxLevel) maxLevel = block.level
+    }
+    return {
+      surfaceNodes,
+      events,
+      nodeTokens,
+      blocks,
+      input,
+      brickViews,
+      solverBricks,
+      originalsById,
+      readySegments,
+      ...(openTurnRange === undefined ? {} : { openTurnRange }),
+      openTurnUnfoldedRawTokens,
+      surfaceTokens,
+      maxLevel,
+    }
+  }
 
-    // Light invariant self-check: silent deadlock prevention. If LOD0 is over
-    // the replace line and the solver produced nothing while no summary/bake
-    // is in flight, surface a structured warning with per-block evidence.
+  /**
+   * Strictly monotonic bottom-up settlement. Every invocation reads the real
+   * surface again, so a committed level -> level+1 card is visible to the next
+   * recursive invocation. The only base case is level > current max level.
+   */
+  private async settleFromLevel(s: SettleContext, level: number): Promise<void> {
+    if (s.halted || s.signal.aborted) return
+    let snapshot: SettlementSnapshot
+    try {
+      snapshot = await this.captureSettlementSnapshot(s)
+    } catch (error: unknown) {
+      if (!s.signal.aborted) {
+        this.logger.warn('dsh-ctx-lod: level ' + String(level) + ' snapshot read stopped: ' + errorMessage(error))
+      }
+      s.halted = true
+      return
+    }
+    if (level > snapshot.maxLevel) return
+
+    // The open super-turn path is the other level-0 decision. A committed
+    // segment keeps the old one-segment-per-pre-step boundary; strictly moving
+    // on to level 1 still lets already-complete higher cards settle normally.
+    if (level === 0) {
+      let segmentCommitted = false
+      try {
+        segmentCommitted = await this.commitReadySegment(snapshot, s)
+      } catch (error: unknown) {
+        if (!s.signal.aborted) {
+          this.logger.warn('dsh-ctx-lod: segment replacement skipped: ' + errorMessage(error))
+        }
+        s.halted = true
+        return
+      }
+      if (segmentCommitted) {
+        await this.settleFromLevel(s, 1)
+        return
+      }
+    }
+
+    let decision: SolverDecision
+    try {
+      decision = solveLevel(snapshot.input, level)
+    } catch (error: unknown) {
+      if (!s.signal.aborted) {
+        this.logger.warn('dsh-ctx-lod: level ' + String(level) + ' solve failed: ' + errorMessage(error))
+      }
+      s.halted = true
+      return
+    }
+    this.emitPrebakeRequests(decision, s)
+    if (decision.actions.length > 0) {
+      try {
+        await this.commitSettlementActions(snapshot, decision.actions, s)
+      } catch (error: unknown) {
+        if (!s.signal.aborted) {
+          this.logger.warn('dsh-ctx-lod: level ' + String(level) + ' settlement commit stopped: ' + errorMessage(error))
+        }
+        s.halted = true
+        return
+      }
+    }
+    await this.settleFromLevel(s, level + 1)
+  }
+
+  private async commitReadySegment(snapshot: SettlementSnapshot, s: SettleContext): Promise<boolean> {
+    const { session, state } = s
+    const { surfaceNodes, events, readySegments, openTurnRange, openTurnUnfoldedRawTokens, surfaceTokens } = snapshot
+    if (readySegments.length === 0 || openTurnRange === undefined) return false
+    const emergencyReached = s.contextWindow > 0
+      && state.baseTokens + surfaceTokens >= s.contextWindow * s.rules.emergencyCeilingRatio
+    if (openTurnUnfoldedRawTokens < s.rules.lod0ReplaceTokens && !emergencyReached) return false
+    for (const segment of readySegments) {
+      const startIndex = surfaceNodes.indexOf(segment.startSeq)
+      const endIndex = surfaceNodes.indexOf(segment.endSeq)
+      if (startIndex < 0 || endIndex < startIndex) continue
+      const rangeNodes = surfaceNodes.slice(startIndex, endIndex + 1)
+      if (rangeNodes.some(seq => ownFoldSourceOf(events[seq]) !== undefined)) continue
+      let segmentPlan
+      try {
+        segmentPlan = planFoldSpan({ events, surfaceNodes }, startIndex, endIndex)
+      } catch {
+        continue
+      }
+      if (segmentPlan.startIndex !== startIndex || segmentPlan.endIndex !== endIndex) continue
+      const expectedSpans = normalizeSourceSpans(segment.sourceSpans)
+      if (!sameSpanLists(segmentPlan.sourceSpans, expectedSpans)) continue
+      s.signal.throwIfAborted()
+      const committed = await commitLod1Fold({
+        session,
+        startIndex,
+        endIndex,
+        configHash: this.configHash,
+        prebuilt: {
+          text: segment.text,
+          rawTokens: segment.rawTokens,
+          hasTurnSummary: segment.hasTurnSummary,
+          ...(segment.segmentId === undefined ? {} : { segmentId: segment.segmentId }),
+          turnStartSeq: segment.turnStartSeq,
+          ...(segment.cardId === undefined ? {} : { cardId: segment.cardId }),
+          ...(segment.mediaRefs === undefined ? {} : { mediaRefs: segment.mediaRefs }),
+          ...(segment.skills === undefined ? {} : { skills: segment.skills }),
+          ...(segment.files === undefined ? {} : { files: segment.files }),
+        },
+      })
+      state.foldAliases.set(Number(committed.seq), normalizeSourceSpans(committed.source.sourceSpans))
+      this.adjustCacheAfterCommit(state, startIndex)
+      return true
+    }
+    return false
+  }
+
+  private emitPrebakeRequests(decision: SolverDecision, s: SettleContext): void {
+    const { state, session, selection } = s
+    for (const request of decision.prebakeRequests) {
+      if (state.emittedPrebake.has(request.key)) continue
+      if (request.reason === 'pressure'
+        && request.parentFoldSeqs.some(seq => state.requestedPrebakeParents.has(seq))) continue
+      state.emittedPrebake.add(request.key)
+      for (const seq of request.parentFoldSeqs) state.requestedPrebakeParents.add(seq)
+      if (this.onPrebakeRequest !== undefined) {
+        try {
+          this.onPrebakeRequest(request, {
+            session,
+            modelSelection: selection,
+            lastCachedNodeSeq: state.lastCachedNodeSeq,
+          })
+        } catch (error: unknown) {
+          this.logger.warn('dsh-ctx-lod: prebake sink failed: ' + errorMessage(error))
+        }
+      }
+    }
+  }
+
+  private async commitSettlementActions(
+    snapshot: SettlementSnapshot,
+    rawActions: readonly SolverAction[],
+    s: SettleContext,
+  ): Promise<void> {
+    const { state, session, signal } = s
+    const actions = [...rawActions].sort((a, b) => b.startIndex - a.startIndex)
+    // Formal L1 ids follow model-visible surface order, never the descending
+    // commit order needed to keep earlier startIndex values valid.
+    const assignedIds = new Map<SolverAction, string>()
+    let nextOrdinal = maxCardOrdinal(snapshot.events, 1)
+    for (const ordinal of state.reservedLod1Ordinals) {
+      if (ordinal > nextOrdinal) nextOrdinal = ordinal
+    }
+    for (const action of [...actions].sort((a, b) => a.startIndex - b.startIndex)) {
+      if (action.kind !== 'fold-raw-to-lod1') continue
+      nextOrdinal += 1
+      state.reservedLod1Ordinals.add(nextOrdinal)
+      assignedIds.set(action, 'L1-' + String(nextOrdinal))
+    }
+    let expectedSurface = [...snapshot.surfaceNodes]
+    let expectedEventCount = snapshot.events.length
+    const assertCurrent = (): void => {
+      const nodes = [...session.surface.nodes].map(Number)
+      if (nodes.length !== expectedSurface.length
+        || nodes.some((seq, index) => seq !== expectedSurface[index])) {
+        throw new FoldConflictError('surface changed while settling a pre-step level')
+      }
+      if (Number(session.seq) !== expectedEventCount) {
+        throw new FoldConflictError('log changed while settling a pre-step level')
+      }
+    }
+    try {
+      for (const action of actions) {
+        signal.throwIfAborted()
+        assertCurrent()
+        let committedSeq: number
+        let committedSpans: readonly (readonly [number, number])[]
+        if (action.kind === 'fold-raw-to-lod1') {
+          const brick = action.lod1Brick
+          const cardId = assignedIds.get(action)
+          if (cardId === undefined) throw new Error('orchestrator: LOD1 action has no surface-order cardId')
+          const committed = await commitLod1Fold({
+            session,
+            startIndex: action.startIndex,
+            endIndex: action.endIndex,
+            configHash: this.configHash,
+            cardId,
+            ...(brick === undefined ? {} : {
+              prebuilt: {
+                text: brick.text,
+                rawTokens: brick.sourceRawTokens,
+                hasTurnSummary: brick.hasTurnSummary,
+                cardId,
+                ...(brick.mediaRefs === undefined ? {} : { mediaRefs: brick.mediaRefs }),
+                ...(brick.skills === undefined ? {} : { skills: brick.skills }),
+                ...(brick.files === undefined ? {} : { files: brick.files }),
+              },
+            }),
+          })
+          committedSeq = Number(committed.seq)
+          committedSpans = committed.source.sourceSpans
+        } else {
+          if (action.artifact === undefined) throw new Error('orchestrator: promotion action has no artifact')
+          const original = snapshot.originalsById.get(action.artifact.id)
+          if (original === undefined) throw new Error('orchestrator: promotion action references an unknown artifact')
+          const committed = await commitHigherLodFold({
+            session,
+            startIndex: action.startIndex,
+            endIndex: action.endIndex,
+            configHash: this.configHash,
+            artifact: original,
+          })
+          committedSeq = Number(committed.seq)
+          committedSpans = committed.source.sourceSpans
+        }
+        state.foldAliases.set(committedSeq, normalizeSourceSpans(committedSpans))
+        this.adjustCacheAfterCommit(state, action.startIndex)
+        expectedSurface = [...session.surface.nodes].map(Number)
+        expectedEventCount = Number(session.seq)
+      }
+    } finally {
+      for (const cardId of assignedIds.values()) {
+        const ordinal = Number(cardId.slice(3))
+        state.reservedLod1Ordinals.delete(ordinal)
+      }
+    }
+  }
+
+  /** Final-surface invariant diagnostic; runs once after the whole recursion. */
+  private async checkStallAfterSettlement(s: SettleContext): Promise<void> {
+    const { state, session, signal } = s
+    let snapshot: SettlementSnapshot
+    try {
+      snapshot = await this.captureSettlementSnapshot(s)
+    } catch (error: unknown) {
+      if (!signal.aborted) {
+        this.logger.warn('dsh-ctx-lod: stall check skipped: ' + errorMessage(error))
+      }
+      return
+    }
+    if (signal.aborted) return
+    let decision: SolverDecision
+    try {
+      decision = solve(snapshot.input)
+    } catch (error: unknown) {
+      this.logger.warn('dsh-ctx-lod: stall check skipped: ' + errorMessage(error))
+      return
+    }
+    const { blocks, brickViews, solverBricks } = snapshot
     const lod0Tokens = blocks.reduce(
       (sum, block) => block.level === 0 ? sum + block.currentTokens : sum,
       0,
@@ -941,7 +1202,7 @@ export class Orchestrator {
     const hasPendingBlocking = decision.deferredPendingBricks > 0
       || decision.prebakeRequests.length > 0
       || brickViews.some(view => view.status === 'pending')
-    if (lod0Tokens >= effectiveRules.lod0ReplaceTokens && decision.actions.length === 0 && !hasPendingBlocking) {
+    if (lod0Tokens >= s.rules.lod0ReplaceTokens && decision.actions.length === 0 && !hasPendingBlocking) {
       const findBrick = (block: SolverBlock): SolverLod1Brick | undefined => {
         if (solverBricks === undefined || block.turnStartSeq === undefined || block.turnEndSeq === undefined) return undefined
         return solverBricks.find(brick =>
@@ -950,8 +1211,8 @@ export class Orchestrator {
       const detail = {
         sessionId: String(session.id),
         lod0Tokens,
-        lod0ReplaceTokens: effectiveRules.lod0ReplaceTokens,
-        contextWindow,
+        lod0ReplaceTokens: s.rules.lod0ReplaceTokens,
+        contextWindow: s.contextWindow,
         blocks: blocks.map(block => {
           let reason: string
           if (block.kind === 'opaque') reason = 'opaque'
@@ -986,100 +1247,6 @@ export class Orchestrator {
       }
     } else {
       state.lastStallSignature = undefined
-    }
-
-    for (const request of decision.prebakeRequests) {
-      if (state.emittedPrebake.has(request.key)) continue
-      // A pressure-triggered partial request must not re-fire as a larger
-      // overlapping prefix every time one more small brick arrives. Wait for
-      // a fixed-target chunk (or new disjoint remainder) instead.
-      if (request.reason === 'pressure'
-        && request.parentFoldSeqs.some(seq => state.requestedPrebakeParents.has(seq))) continue
-      state.emittedPrebake.add(request.key)
-      for (const seq of request.parentFoldSeqs) state.requestedPrebakeParents.add(seq)
-      if (this.onPrebakeRequest !== undefined) {
-        try {
-          this.onPrebakeRequest(request, {
-            session,
-            modelSelection: selection,
-            lastCachedNodeSeq: state.lastCachedNodeSeq,
-          })
-        } catch (error: unknown) {
-          this.logger.warn('dsh-ctx-lod: prebake sink failed: ' + errorMessage(error))
-        }
-      }
-    }
-
-    if (decision.actions.length === 0) return
-    const actions = [...decision.actions].sort((a, b) => b.startIndex - a.startIndex)
-    // Formal L1 ids follow model-visible surface order, never the physical
-    // descending commit order needed to keep earlier startIndex values valid.
-    // Reserve the whole batch first so an overlapping projection cannot reuse
-    // an ordinal while these asynchronous commits are in flight.
-    const assignedIds = new Map<(typeof actions)[number], string>()
-    let nextOrdinal = maxCardOrdinal(events, 1)
-    for (const ordinal of state.reservedLod1Ordinals) {
-      if (ordinal > nextOrdinal) nextOrdinal = ordinal
-    }
-    for (const action of [...actions].sort((a, b) => a.startIndex - b.startIndex)) {
-      if (action.kind !== 'fold-raw-to-lod1') continue
-      nextOrdinal += 1
-      state.reservedLod1Ordinals.add(nextOrdinal)
-      assignedIds.set(action, 'L1-' + String(nextOrdinal))
-    }
-    try {
-      for (const action of actions) {
-        signal.throwIfAborted()
-        let committedSeq: number
-        let committedSpans: readonly (readonly [number, number])[]
-        if (action.kind === 'fold-raw-to-lod1') {
-          const brick = action.lod1Brick
-          const cardId = assignedIds.get(action)
-          if (cardId === undefined) throw new Error('orchestrator: LOD1 action has no surface-order cardId')
-          const committed = await commitLod1Fold({
-            session,
-            startIndex: action.startIndex,
-            endIndex: action.endIndex,
-            configHash: this.configHash,
-            cardId,
-            ...(brick === undefined ? {} : {
-              prebuilt: {
-                text: brick.text,
-                rawTokens: brick.sourceRawTokens,
-                hasTurnSummary: brick.hasTurnSummary,
-                // `brick.cardId` may belong to a legacy background reservation;
-                // only this surface-order allocation is authoritative.
-                cardId,
-                ...(brick.mediaRefs === undefined ? {} : { mediaRefs: brick.mediaRefs }),
-                ...(brick.skills === undefined ? {} : { skills: brick.skills }),
-                ...(brick.files === undefined ? {} : { files: brick.files }),
-              },
-            }),
-          })
-          committedSeq = Number(committed.seq)
-          committedSpans = committed.source.sourceSpans
-        } else {
-          if (action.artifact === undefined) throw new Error('orchestrator: promotion action has no artifact')
-          const original = originalsById.get(action.artifact.id)
-          if (original === undefined) throw new Error('orchestrator: promotion action references an unknown artifact')
-          const committed = await commitHigherLodFold({
-            session,
-            startIndex: action.startIndex,
-            endIndex: action.endIndex,
-            configHash: this.configHash,
-            artifact: original,
-          })
-          committedSeq = Number(committed.seq)
-          committedSpans = committed.source.sourceSpans
-        }
-        state.foldAliases.set(committedSeq, normalizeSourceSpans(committedSpans))
-        this.adjustCacheAfterCommit(state, action.startIndex)
-      }
-    } finally {
-      for (const cardId of assignedIds.values()) {
-        const ordinal = Number(cardId.slice(3))
-        state.reservedLod1Ordinals.delete(ordinal)
-      }
     }
   }
 
