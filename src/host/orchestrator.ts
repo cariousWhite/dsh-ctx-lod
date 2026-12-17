@@ -8,6 +8,7 @@
  */
 
 import type { Context } from '@deepseek-ai/cordis'
+import { createHash } from 'node:crypto'
 import type { ModelSelection, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-agent'
 import type {
@@ -24,6 +25,7 @@ import {
   normalizeSourceSpans,
   ownFoldSourceOf,
   planFoldSpan,
+  surfaceNodeBelongsToTurn,
 } from '../core/spans.js'
 import { renderLod1Card, rawEventText } from '../core/lod1.js'
 import {
@@ -313,6 +315,73 @@ export function weighGenerateOptions(options: GenerateOptions): { weightedUnits:
     }
   }
   return { weightedUnits: state.units, imageCount: state.images }
+}
+
+export interface RequestPrefixFingerprint {
+  /** Total messages in this request. */
+  readonly messageCount: number
+  /** Leading messages covered by prefixHash (all but the newest trailing message). */
+  readonly prefixMessages: number
+  /** Total UTF-16 chars of system + messages covered by prefixHash. */
+  readonly prefixChars: number
+  readonly systemHash: string
+  /** Fingerprint of system + every message except the last one. */
+  readonly prefixHash: string
+  /** Fingerprint of system + all messages. */
+  readonly fullHash: string
+}
+
+function shortDigest(hash: ReturnType<typeof createHash>): string {
+  return hash.digest('hex').slice(0, 16)
+}
+
+function fingerprintMessage(hash: ReturnType<typeof createHash>, message: unknown): number {
+  let text: string
+  try {
+    text = JSON.stringify(message) ?? ''
+  } catch {
+    text = '[unserializable]'
+  }
+  hash.update('|M')
+  hash.update(text)
+  return text.length
+}
+
+/**
+ * Lightweight in-memory fingerprint of the request bytes sent upstream
+ * (system + leading messages). Debug/observation only: never mutates options,
+ * session state, or the outgoing request.
+ */
+export function requestPrefixFingerprint(options: Pick<GenerateOptions, 'system' | 'messages'>): RequestPrefixFingerprint {
+  const system = typeof options.system === 'string' ? options.system : ''
+  const systemHash = shortDigest(createHash('sha256').update(system, 'utf8'))
+  const messages = options.messages
+  const prefixMessages = Math.max(0, messages.length - 1)
+  const hash = createHash('sha256')
+  hash.update('S')
+  hash.update(String(system.length))
+  hash.update(':')
+  hash.update(system, 'utf8')
+  let prefixChars = system.length
+  for (let index = 0; index < prefixMessages; index += 1) {
+    prefixChars += fingerprintMessage(hash, messages[index])
+  }
+  const prefixHash = shortDigest(hash.copy())
+  let fullHash = prefixHash
+  if (prefixMessages < messages.length) {
+    for (let index = prefixMessages; index < messages.length; index += 1) {
+      fingerprintMessage(hash, messages[index])
+    }
+    fullHash = shortDigest(hash)
+  }
+  return {
+    messageCount: messages.length,
+    prefixMessages,
+    prefixChars,
+    systemHash,
+    prefixHash,
+    fullHash,
+  }
 }
 
 function weighStaticOptions(options: GenerateOptions): number {
@@ -713,7 +782,7 @@ export class Orchestrator {
       if (openTurnRange !== undefined) {
         for (let i = 0; i < surfaceNodes.length; i += 1) {
           const seq = surfaceNodes[i] as number
-          if (seq < openTurnRange.startSeq || seq > openTurnRange.endSeq) continue
+          if (!surfaceNodeBelongsToTurn(events, seq, openTurnRange.startSeq, openTurnRange.endSeq)) continue
           const nodeEvent = events[seq]
           if (nodeEvent === undefined || ownFoldSourceOf(nodeEvent) !== undefined) continue
           openTurnUnfoldedRawTokens += nodeTokens[i] ?? 0
@@ -984,6 +1053,20 @@ export class Orchestrator {
       staticWeightedUnits: weighStaticOptions(options),
       imageCount,
       lastSurfaceNodeSeq: lastNode === undefined ? null : Number(lastNode),
+    }
+    // Debug-only prefix fingerprint: an in-memory digest of the exact system
+    // and leading messages sent upstream, so an unexpected 0% cache read can
+    // be checked by comparing two log lines. No request/state side effects.
+    if (typeof this.logger.info === 'function') {
+      try {
+        const fingerprint = requestPrefixFingerprint(options)
+        this.logger.info('ctxlod:request-prefix ' + JSON.stringify({
+          sessionId: String(options.sessionId),
+          ...fingerprint,
+        }))
+      } catch {
+        // Best-effort debug logging only.
+      }
     }
   }
 

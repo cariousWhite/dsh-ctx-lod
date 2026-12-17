@@ -45,6 +45,10 @@ export const TARGET_FIELD_NAMES = [
 /** Generic read-only verbs; tools are not classified by a hardcoded allowlist. */
 export const READ_ONLY_VERB_PREFIXES = ['read', 'get', 'list', 'search', 'find', 'grep', 'glob'] as const
 
+/** Action-like fields whose list_/get_/read_ value marks a query as read-only. */
+const READ_ONLY_ACTION_FIELDS = ['action', 'op', 'operation', 'method', 'verb'] as const
+const READ_ONLY_ACTION_VALUE = /^(?:list|get|read)(?:$|[_-]|[A-Z])/
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
@@ -117,6 +121,15 @@ export function isReadOnlyToolName(name: string): boolean {
     .toLowerCase()
   const head = normalized.split(' ')[0] ?? ''
   return (READ_ONLY_VERB_PREFIXES as readonly string[]).includes(head)
+}
+
+/** True when explicit action-like arguments (action/op/method) name a list_/get_/read_ query. */
+export function isReadOnlyActionArgs(args: Record<string, unknown>): boolean {
+  for (const key of READ_ONLY_ACTION_FIELDS) {
+    const value = args[key]
+    if (typeof value === 'string' && READ_ONLY_ACTION_VALUE.test(value.trim())) return true
+  }
+  return false
 }
 
 function firstCommandToken(command: string): string | undefined {
@@ -224,7 +237,9 @@ function writePathsOf(args: Record<string, unknown>): string[] {
 
 function readRecordOf(name: string, args: Record<string, unknown>): { key: string; filePath?: string; display: string } {
   const path = pathOfArgs(args)
-  const detail = findArg(args, ['pattern', 'query', 'glob'])?.value ?? ''
+  const detail = findArg(args, ['pattern', 'query', 'glob'])?.value
+    ?? findArg(args, READ_ONLY_ACTION_FIELDS)?.value
+    ?? ''
   if (path !== undefined) {
     const label = detail.length > 0 ? name + ' ' + shorten(detail, 60) + ' in ' + path : name + ' ' + path
     return { key: 'file:' + path, filePath: path, display: shorten(label, 140) }
@@ -255,10 +270,12 @@ interface GroupedOp {
 }
 
 function opGroupText(group: GroupedOp): string {
-  const base = group.count > 1 && group.fileBase !== undefined ? group.fileBase : group.signature
-  const count = group.count > 1 ? ' (×' + String(group.count) + ')' : ''
   const outcome = group.outcome === 'pending' ? ' (pending)' : group.outcome === 'fail' ? ' (fail)' : ' (ok)'
-  return base + count + outcome
+  if (group.count <= 1) return group.signature + outcome
+  const count = String(group.count)
+  if (group.fileBase !== undefined) return group.fileBase + ' (×' + count + ')' + outcome
+  const word = group.outcome === 'pending' ? 'pending' : group.outcome === 'fail' ? 'fail' : 'ok'
+  return group.signature + ' (' + word + ' ×' + count + ')'
 }
 
 function makeOpsLines(groups: readonly GroupedOp[]): string[] {
@@ -281,7 +298,8 @@ export class ToolAnchorBuilder {
   observeCall(observation: ToolCallObservation): void {
     if (MESSAGE_TOOLS.has(observation.name) || observation.name === 'skill') return
     const args = parseToolArgs(observation.arguments)
-    const readOnly = observation.readOnly ?? isReadOnlyToolName(observation.name)
+    const readOnly = observation.readOnly
+      ?? (isReadOnlyToolName(observation.name) || isReadOnlyActionArgs(args))
     if (readOnly) {
       this.rawReads += 1
       const read = readRecordOf(observation.name, args)
@@ -324,12 +342,18 @@ export class ToolAnchorBuilder {
     const groups: GroupedOp[] = []
     for (const op of this.pending) {
       const last = groups[groups.length - 1]
-      if (
+      const sameFileMerge = (
         last !== undefined && op.mergeKey !== undefined && last.mergeKey === op.mergeKey
         && last.tool === op.tool && last.fileBase === op.fileBase
-      ) {
+      )
+      const sameAdjacent = (
+        last !== undefined && op.mergeKey === undefined && last.mergeKey === undefined
+        && last.tool === op.tool && last.signature === op.signature
+        && last.fileBase === op.fileBase && last.outcome === op.outcome
+      )
+      if (sameFileMerge || sameAdjacent) {
         last.count += 1
-        last.outcome = op.outcome
+        if (sameFileMerge) last.outcome = op.outcome
         last.lastSeq = op.seq
       } else {
         groups.push({

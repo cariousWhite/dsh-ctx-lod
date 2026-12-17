@@ -261,9 +261,12 @@ function nestedMessageBlocks(event: SessionEvent): readonly unknown[] {
 }
 
 /**
- * Deterministic non-body token measurement for one closed turn. PTC internal
- * dispatches contribute their arguments and returned content just like direct
- * tool calls/results.
+ * Deterministic work-process non-body token measurement for one turn. Only
+ * reasoning, tool calls (direct and PTC dispatch starts) and tool results
+ * (direct results and PTC dispatches) count. system/message, developer/message
+ * and host-injected context notices (runtime-context, skill-catalog,
+ * time-context, ptc-mode, user-approval, ...) are never counted, so they can
+ * never push a light turn over the self-summary threshold.
  */
 export function measureTurnNonBodyTokens(
   events: readonly SessionEvent[],
@@ -276,7 +279,9 @@ export function measureTurnNonBodyTokens(
   let reasoningTokens = 0
   let toolCallTokens = 0
   let toolResultTokens = 0
-  let otherTokens = 0
+  // Kept in the public measurement shape for compatibility; host-injected
+  // contexts are deliberately excluded from this bucket now.
+  const otherTokens = 0
   const counts = {
     userMessages: 0,
     assistantMessages: 0,
@@ -303,7 +308,6 @@ export function measureTurnNonBodyTokens(
       const source = isRecord(data) ? data.source : undefined
       const kind = isRecord(source) && typeof source.kind === 'string' ? source.kind : undefined
       const metrics = blockMetrics(userBlocks(event))
-      addMetrics(metrics)
       if (kind === 'subagent-settled') {
         const fallback = isRecord(source) && typeof source.senderSessionId === 'string'
           ? source.senderSessionId
@@ -311,10 +315,11 @@ export function measureTurnNonBodyTokens(
         subagentRoundTripTokens += estimateTokens(stripSubagentSettlement(userBlocks(event), fallback).text)
         counts.subagentInboundMessages += 1
       } else if (kind === undefined || kind === 'user') {
+        addMetrics(metrics)
         userTextTokens += metrics.textTokens
         counts.userMessages += 1
       } else {
-        otherTokens += metrics.textTokens
+        // Host-injected reminder/context notices are never non-body work.
         counts.otherUserMessages += 1
       }
       continue
@@ -343,12 +348,9 @@ export function measureTurnNonBodyTokens(
       counts.ptcDispatches += 1
       continue
     }
-    if (event.type === 'system/message' || event.type === 'developer/message') {
-      const metrics = blockMetrics(nestedMessageBlocks(event))
-      otherTokens += metrics.textTokens
-      addMetrics(metrics)
-      continue
-    }
+    // system/message and developer/message are host instructions/context, not
+    // work produced by this turn; they never contribute to nonBodyTokens.
+    if (event.type === 'system/message' || event.type === 'developer/message') continue
     const eventType = event.type as string
     if (eventType === 'tool/call' || eventType === 'tool/ptc-dispatch-start') {
       const data = (event as unknown as { data: unknown }).data
@@ -372,8 +374,10 @@ export function measureTurnNonBodyTokens(
     }
   }
   const totalTokens = userTextTokens + assistantTextTokens + subagentRoundTripTokens
-    + reasoningTokens + toolCallTokens + toolResultTokens + otherTokens
-  const nonBodyTokens = subagentRoundTripTokens + reasoningTokens + toolCallTokens + toolResultTokens + otherTokens
+    + reasoningTokens + toolCallTokens + toolResultTokens
+  // Strict work-process definition: reasoning + tool/call + tool/result
+  // (+ subagent tool round-trips) and nothing from host-injected context.
+  const nonBodyTokens = subagentRoundTripTokens + reasoningTokens + toolCallTokens + toolResultTokens
   return {
     userTextTokens,
     assistantTextTokens,

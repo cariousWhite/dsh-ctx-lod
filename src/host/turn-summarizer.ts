@@ -12,7 +12,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { LlmRuntime, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionMessageProjection } from '@deepseek-ai/dsh-session'
 import { foldSurface } from '@deepseek-ai/dsh-session-store'
-import { normalizeSourceSpans, ownFoldSourceOf, planFoldSpan } from '../core/spans.js'
+import { normalizeSourceSpans, ownFoldSourceOf, planFoldSpan, surfaceNodeBelongsToTurn } from '../core/spans.js'
 import { rawEventText, renderLod1Card } from '../core/lod1.js'
 import { estimateTokens } from '../core/tokens.js'
 import {
@@ -141,8 +141,41 @@ function finiteNonNegative(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/** Only an explicitly completed turn may persist a brick or launch summaries. */
+function isCompletedTurnEndEvent(event: SessionEvent | undefined): boolean {
+  if (event === undefined || (event.type as string) !== 'turn/end') return false
+  const data = event.data as unknown
+  if (!isRecord(data)) return false
+  const reason = data.reason
+  if (reason === 'completed') return true
+  return isRecord(reason) && reason.kind === 'completed'
+}
+
+function turnEndCompletedAt(events: readonly SessionEvent[], endSeq: number): boolean {
+  return isCompletedTurnEndEvent(events[endSeq])
+}
+
+/**
+ * Surface nodes that belong to one turn's own LOD1 material. Formal committed
+ * fold cards (whose seqs may fall inside a later turn's numeric range when
+ * committed mid-turn), stale host replacements and system/message nodes are
+ * never collected; only this turn's raw nodes and own interim segments remain.
+ */
+function turnSurfaceNodes(
+  events: readonly SessionEvent[],
+  surfaceNodes: readonly number[],
+  turnStartSeq: number,
+  turnEndSeq?: number,
+): number[] {
+  return surfaceNodes.filter(seq => surfaceNodeBelongsToTurn(events, seq, turnStartSeq, turnEndSeq))
 }
 
 function turnRangeEndingAt(events: readonly SessionEvent[], endSeq: number): { startSeq: number; endSeq: number } | undefined {
@@ -213,9 +246,10 @@ function countOpenTurnUnfoldedRawTokens(
 ): number {
   let tokens = 0
   for (const seq of surfaceNodes) {
-    if (seq <= turnStartSeq) continue
+    if (!surfaceNodeBelongsToTurn(events, seq, turnStartSeq)) continue
     const event = events[seq]
     if (event === undefined) continue
+    // Interim segment cards are already folded; only unfolded raw nodes count.
     if (ownFoldSourceOf(event) !== undefined) continue
     tokens += estimateTokens(rawEventText(event))
   }
@@ -385,7 +419,13 @@ export class TurnSummarizer implements Lod1BrickSource {
       const key = turnKey(record.turnStartSeq, record.turnEndSeq)
       let brick = state.bricks.get(key)
       if (brick === undefined) {
-        brick = { record, status: record.turnSummaryStatus }
+        // A legacy pending brick from an abnormal (non-completed) turn must
+        // never restart a background summary after restore.
+        const status = record.turnSummaryStatus === 'pending'
+          && !turnEndCompletedAt(events, record.turnEndSeq)
+          ? 'failed'
+          : record.turnSummaryStatus
+        brick = { record, status }
         state.bricks.set(key, brick)
       }
       const summary = summaries.get(key)
@@ -425,7 +465,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     const state = this.stateOf(String(session.id))
     this.mergePersisted(state, events)
     const surface = foldSurface(events.slice(0, endSeq + 1), this.projections())
-    const surfaceNodes = surface.nodes.map(Number)
+    const surfaceNodes = turnSurfaceNodes(events, surface.nodes.map(Number), open.startSeq)
     const userSeq = findTurnUserSeq(events, open.startSeq, endSeq)
     if (userSeq === undefined) return
     // Rule B: only this open turn's own unfolded raw volume may trigger an
@@ -547,38 +587,30 @@ export class TurnSummarizer implements Lod1BrickSource {
       const state = this.stateOf(sessionId)
       this.mergePersisted(state, events)
       if (state.bricks.has(key)) {
-        let handled = this.handledEnds.get(sessionId)
-        if (handled === undefined) {
-          handled = new Set()
-          this.handledEnds.set(sessionId, handled)
-        }
-        handled.add(endSeq)
+        this.markEndHandled(sessionId, endSeq)
+        return
+      }
+      // Aborted / errored / interrupted turns: never persist a partial brick
+      // and never launch a background LLM self-summary.
+      if (!isCompletedTurnEndEvent(event)) {
+        this.markEndHandled(sessionId, endSeq)
         return
       }
       const segments = this.segmentsForTurn(state, range.startSeq)
         .filter(segment => segment.record.status !== 'failed')
       if (segments.length > 0) {
         await this.closeSuperTurn(session, state, range, events, segments)
-        let handled = this.handledEnds.get(sessionId)
-        if (handled === undefined) {
-          handled = new Set()
-          this.handledEnds.set(sessionId, handled)
-        }
-        handled.add(endSeq)
+        this.markEndHandled(sessionId, endSeq)
         return
       }
 
       const surface = foldSurface(events.slice(0, endSeq + 1), this.projections())
-      const surfaceNodes = surface.nodes.map(Number)
-      const startIndex = surfaceNodes.findIndex(seq => seq >= range.startSeq && seq <= endSeq)
-      if (startIndex < 0) return
-      let endIndex = startIndex
-      while (endIndex + 1 < surfaceNodes.length) {
-        const next = surfaceNodes[endIndex + 1] as number
-        if (next < range.startSeq || next > endSeq) break
-        endIndex += 1
-      }
-      const plan = planFoldSpan({ events, surfaceNodes }, startIndex, endIndex)
+      // Only THIS turn's own nodes. Committed formal fold cards (L1/L2+) may
+      // carry seqs inside this turn's numeric range when they were committed
+      // mid-turn, but they belong to earlier turns and stay out of this card.
+      const surfaceNodes = turnSurfaceNodes(events, surface.nodes.map(Number), range.startSeq, range.endSeq)
+      if (surfaceNodes.length === 0) return
+      const plan = planFoldSpan({ events, surfaceNodes }, 0, surfaceNodes.length - 1)
       const card = renderLod1Card({ events, plan, configHash: this.configHash })
       const measurement = measureTurnNonBodyTokens(events, range.startSeq, range.endSeq)
       const needsTurnSummary = measurement.nonBodyTokens > this.thresholdTokens
@@ -611,16 +643,20 @@ export class TurnSummarizer implements Lod1BrickSource {
       if (this.disposed) return
       const brick: MutableBrick = { record, status: record.turnSummaryStatus }
       state.bricks.set(key, brick)
-      let handled = this.handledEnds.get(sessionId)
-      if (handled === undefined) {
-        handled = new Set()
-        this.handledEnds.set(sessionId, handled)
-      }
-      handled.add(endSeq)
+      this.markEndHandled(sessionId, endSeq)
       if (needsTurnSummary) this.enqueueSummary(state, sessionId, session, brick)
     } finally {
       this.inProgressEnds.delete(marker)
     }
+  }
+
+  private markEndHandled(sessionId: string, endSeq: number): void {
+    let handled = this.handledEnds.get(sessionId)
+    if (handled === undefined) {
+      handled = new Set()
+      this.handledEnds.set(sessionId, handled)
+    }
+    handled.add(endSeq)
   }
 
   private deferSegmentCompletion(): { completion: Promise<void>; resolve: () => void } {
@@ -655,16 +691,11 @@ export class TurnSummarizer implements Lod1BrickSource {
   ): Promise<void> {
     const lastSegment = segments[segments.length - 1] as MutableSegment
     const surface = foldSurface(events.slice(0, range.endSeq + 1), this.projections())
-    const surfaceNodes = surface.nodes.map(Number)
-    const startIndex = surfaceNodes.findIndex(seq => seq >= range.startSeq && seq <= range.endSeq)
-    if (startIndex < 0) return
-    let endIndex = startIndex
-    while (endIndex + 1 < surfaceNodes.length) {
-      const next = surfaceNodes[endIndex + 1] as number
-      if (next < range.startSeq || next > range.endSeq) break
-      endIndex += 1
-    }
-    const plan = planFoldSpan({ events, surfaceNodes }, startIndex, endIndex)
+    // Same strict turn isolation as the regular closure: earlier formal fold
+    // cards appended mid-turn never become part of this super-turn's card.
+    const surfaceNodes = turnSurfaceNodes(events, surface.nodes.map(Number), range.startSeq, range.endSeq)
+    if (surfaceNodes.length === 0) return
+    const plan = planFoldSpan({ events, surfaceNodes }, 0, surfaceNodes.length - 1)
     const card = renderLod1Card({ events, plan, configHash: this.configHash })
     if (card.source.kind === 'ctxlod-segment') throw new Error('super-turn closure requires a formal LOD1 render')
     const source = card.source
@@ -827,19 +858,16 @@ export class TurnSummarizer implements Lod1BrickSource {
         this.ensurePendingSegmentJob(state, session, segment)
       }
     }
-    const surface = new Set([...session.surface.nodes].map(Number))
+    const surface = [...session.surface.nodes].map(Number)
     const views: Lod1BrickView[] = []
     for (const [key, brick] of state.bricks) {
       const { turnStartSeq, turnEndSeq } = brick.record
-      let visible = false
-      for (const seq of surface) {
-        if (seq >= turnStartSeq && seq <= turnEndSeq) {
-          visible = true
-          break
-        }
-      }
+      // Visibility is defined by this turn's own nodes. A mid-turn committed
+      // formal fold card from an earlier turn never keeps this brick visible.
+      const visible = surface.some(seq => surfaceNodeBelongsToTurn(events, seq, turnStartSeq, turnEndSeq))
       if (!visible) continue
-      if (brick.status === 'pending' && brick.summaryRecord === undefined && brick.record.needsTurnSummary) {
+      if (brick.status === 'pending' && brick.summaryRecord === undefined && brick.record.needsTurnSummary
+        && turnEndCompletedAt(events, turnEndSeq)) {
         const jobKey = 'brick:' + sessionId + ':' + key
         if (!this.jobs.has(jobKey)) this.enqueueSummary(state, sessionId, session, brick)
       }
@@ -863,9 +891,10 @@ export class TurnSummarizer implements Lod1BrickSource {
       if (record.status !== 'ready' || record.summaryMarkdown === undefined) continue
       if (!isTurnOpen(events, record.turnStartSeq)) continue
       if (segmentApplied(events, surface, record)) continue
+      const turnSurface = surface.filter(seq => surfaceNodeBelongsToTurn(events, seq, record.turnStartSeq))
       const surfaceStart = record.surfaceStartSeq ?? record.coveredMinSeq
       const surfaceEnd = record.surfaceEndSeq ?? record.coveredMaxSeq
-      if (!surface.includes(surfaceStart) || !surface.includes(surfaceEnd)) continue
+      if (!turnSurface.includes(surfaceStart) || !turnSurface.includes(surfaceEnd)) continue
       result.push({
         key: segmentKey(record.turnStartSeq, record.segmentStartSeq, record.segmentEndSeq),
         turnStartSeq: record.turnStartSeq,
@@ -976,6 +1005,12 @@ export class TurnSummarizer implements Lod1BrickSource {
     signal.throwIfAborted()
     const events = await job.session.readEvents()
     signal.throwIfAborted()
+    // Defense in depth: a brick whose turn did not end as completed never
+    // spends an auxiliary LLM request, even if it was restored from old logs.
+    if (!turnEndCompletedAt(events, job.brick.record.turnEndSeq)) {
+      job.brick.status = 'failed'
+      return
+    }
     const result = await runHotPrefixSummary({
       llm: this.llm,
       events,

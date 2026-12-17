@@ -25,7 +25,14 @@ import { renderLod1Card } from '../core/lod1.js'
 import { collectLod1Anchors } from '../core/lod2.js'
 import { buildMediaRegistry, nextCardId, normalizeCardId, normalizeFileRefs, normalizeMediaRefs, normalizeSkillRefs } from '../core/card-meta.js'
 import { estimateTokens } from '../core/tokens.js'
-import { normalizeSourceSpans, ownFoldSourceOf, planFoldSpan, type FoldSpanPlan, type Span } from '../core/spans.js'
+import {
+  normalizeSourceSpans,
+  ownFoldSourceOf,
+  planFoldSpan,
+  surfaceNodeBelongsToTurn,
+  type FoldSpanPlan,
+  type Span,
+} from '../core/spans.js'
 
 export class FoldConflictError extends Error {
   readonly code = 'CTXLOD_FOLD_CONFLICT'
@@ -227,7 +234,9 @@ function assertSameClosedTurnAbsorption(baseline: FoldBaseline, plan: FoldSpanPl
   let lastIndex = -1
   for (let index = 0; index < baseline.baselineNodes.length; index += 1) {
     const seq = baseline.baselineNodes[index] as number
-    if (seq < turn.startSeq || seq > turn.endSeq) continue
+    // Formal fold cards from earlier turns may sit inside this closed turn's
+    // numeric range (committed mid-turn) but never belong to its own slice.
+    if (!surfaceNodeBelongsToTurn(baseline.events, seq, turn.startSeq, turn.endSeq)) continue
     if (firstIndex < 0) firstIndex = index
     lastIndex = index
   }

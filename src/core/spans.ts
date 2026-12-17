@@ -4,7 +4,7 @@
  */
 
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { lodLevelOfKind, LOD_SEGMENT_SOURCE_KIND, type LodOwnSource } from '../types.js'
+import { isInterimSegmentSource, lodLevelOfKind, LOD_SEGMENT_SOURCE_KIND, type LodOwnSource } from '../types.js'
 
 export type Span = [number, number]
 
@@ -69,8 +69,97 @@ export function isReplaceEvent(event: SessionEvent): boolean {
   return op !== null && typeof op === 'object'
 }
 
+/** True for a committed formal archive card (ctxlod-lod1, ctxlod-lod2+); interim segments are not formal. */
+export function isFormalFoldEvent(event: SessionEvent | undefined): boolean {
+  const own = ownFoldSourceOf(event)
+  return own !== undefined && !isInterimSegmentSource(own)
+}
+
+/** True for a temporary in-turn segment card (ctxlod-segment or legacy staged LOD1). */
+export function isInterimSegmentEvent(event: SessionEvent | undefined): boolean {
+  const own = ownFoldSourceOf(event)
+  return own !== undefined && isInterimSegmentSource(own)
+}
+
+/** Flatten numeric seq references (older logs may nest source spans inside sourceEventSeqs). */
+function numericSeqsOf(value: unknown, out: number[] = []): number[] {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+    out.push(value)
+  } else if (Array.isArray(value)) {
+    for (const item of value) numericSeqsOf(item, out)
+  }
+  return out
+}
+
+/**
+ * Whether a surface node belongs to one turn's own LOD1 material:
+ * - formal committed fold cards (L1/L2+) never belong to a later closing turn;
+ * - host/foreign replacement nodes whose sourceEventSeqs all precede the
+ *   turn's start are stale and never swallowed;
+ * - system/message nodes are never part of a single-turn LOD1 range/spans;
+ * - own interim ctxlod-segment cards belong only to the turn that produced
+ *   them (coveredMinSeq >= turnStartSeq, and coveredMaxSeq <= turnEndSeq when
+ *   the turn is closed);
+ * - all other raw nodes (user/assistant/tool-result/developer) must lie within
+ *   [turnStartSeq, turnEndSeq].
+ */
+export function surfaceNodeBelongsToTurn(
+  events: readonly SessionEvent[],
+  nodeSeq: number,
+  turnStartSeq: number,
+  turnEndSeq?: number,
+): boolean {
+  if (!Number.isSafeInteger(nodeSeq) || nodeSeq < turnStartSeq) return false
+  if (turnEndSeq !== undefined && nodeSeq > turnEndSeq) return false
+  const event = events[nodeSeq]
+  if (event === undefined) return false
+  if (event.type === 'system/message') return false
+  const own = ownFoldSourceOf(event)
+  if (own !== undefined) {
+    if (!isInterimSegmentSource(own)) return false
+    const min = Number(own.coveredMinSeq)
+    const max = Number(own.coveredMaxSeq)
+    if (!Number.isFinite(min) || !Number.isFinite(max)) return false
+    if (min < turnStartSeq) return false
+    if (turnEndSeq !== undefined && max > turnEndSeq) return false
+    return true
+  }
+  if (isReplaceEvent(event)) {
+    const sourceSeqs = numericSeqsOf((event as unknown as { sourceEventSeqs?: unknown }).sourceEventSeqs)
+    if (sourceSeqs.length > 0) return !sourceSeqs.every(seq => seq < turnStartSeq)
+    const op = (event as unknown as { surfaceOp?: unknown }).surfaceOp
+    if (isRecord(op) && typeof op.endSeq === 'number' && op.endSeq < turnStartSeq) return false
+  }
+  return true
+}
+
 function addSpan(spans: Span[], start: number, end: number): void {
   if (start <= end) spans.push([start, end])
+}
+
+/** Own folds, system prompts and replacement nodes are never raw gap filler. */
+function isRawGapBarrier(event: SessionEvent | undefined): boolean {
+  if (event === undefined) return false
+  if (event.type === 'system/message') return true
+  if (ownFoldSourceOf(event) !== undefined) return true
+  return isReplaceEvent(event)
+}
+
+/**
+ * Bridge a raw numeric gap between two selected raw nodes. Long-lived gaps may
+ * numerically step over a mid-turn fold commit (seq 794..797 in the L1-5
+ * incident), a system prompt or a stale host replacement: split around those
+ * barriers so they are never pulled into the new card's sourceSpans.
+ */
+function addRawGap(spans: Span[], events: readonly SessionEvent[], start: number, end: number): void {
+  if (end < start) return
+  let cursor = start
+  for (let seq = start; seq <= end; seq += 1) {
+    if (!isRawGapBarrier(events[seq])) continue
+    addSpan(spans, cursor, seq - 1)
+    cursor = seq + 1
+  }
+  addSpan(spans, cursor, end)
 }
 
 /**
@@ -122,7 +211,7 @@ function spansForIndices(input: FoldSurfaceInput, startIndex: number, endIndex: 
           originSeq = priorOp.startSeq
         }
         if (previousRawSeq !== undefined && originSeq > previousRawSeq + 1) {
-          addSpan(spans, previousRawSeq + 1, originSeq - 1)
+          addRawGap(spans, events, previousRawSeq + 1, originSeq - 1)
         }
         spans.push([nodeSeq, nodeSeq])
         previousRawSeq = originSeq
@@ -136,7 +225,7 @@ function spansForIndices(input: FoldSurfaceInput, startIndex: number, endIndex: 
     }
 
     if (previousRawSeq !== undefined && nodeSeq > previousRawSeq + 1) {
-      addSpan(spans, previousRawSeq + 1, nodeSeq - 1)
+      addRawGap(spans, events, previousRawSeq + 1, nodeSeq - 1)
     }
     spans.push([nodeSeq, nodeSeq])
     previousRawSeq = nodeSeq

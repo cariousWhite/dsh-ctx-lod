@@ -49,6 +49,7 @@ export const PERIODIC_REMINDER_KINDS: ReadonlySet<string> = new Set([
   'todo-reminder',
   'latest-reminder',
   'skill-catalog',
+  'user-approval',
 ])
 
 /**
@@ -254,6 +255,11 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
   const seenAttachments = new Set<string>()
   const displayedAttachments = new Set<string>()
   const failureWatchedCalls = new Map<string, { name: string; seq: number }>()
+  // Nested PTC calls execute inside an enclosing tool call. Index entries they
+  // emit (skill loads, nested failures) are buffered until the enclosing
+  // action is flushed, so they can never force a still-pending outer action
+  // into the index before its own tool/result arrives.
+  const deferredIndexLines: string[] = []
 
   const registerImage = (raw: unknown, seq: number): { ref: LodMediaRef; mediaType: string } | undefined => {
     if (!isRecord(raw) || raw.type !== 'image') return undefined
@@ -347,10 +353,11 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
 
   const flushIndexOps = (): void => {
     indexLines.push(...anchors.flushOps())
+    if (deferredIndexLines.length > 0) indexLines.push(...deferredIndexLines.splice(0))
   }
 
-  const pushLabeled = (label: string, text: string): void => {
-    flushIndexOps()
+  const pushLabeled = (label: string, text: string, flush = true): void => {
+    if (flush) flushIndexOps()
     if (lines.length > 0) lines.push('')
     lines.push(text.length > 0 ? label + '\n' + text : label)
   }
@@ -361,6 +368,7 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
     rawCallId: unknown,
     rawArguments: unknown,
     explicitReadOnly?: boolean,
+    nested = false,
   ): void => {
     const name = typeof rawName === 'string' && rawName.length > 0 ? rawName : 'tool'
     const callId = typeof rawCallId === 'string' && rawCallId.length > 0 ? rawCallId : undefined
@@ -372,30 +380,35 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
       if (name === 'subagent' || name === 'subagent_fork') {
         const agentName = argText(args, 'name') ?? argText(args, 'description') ?? 'subagent'
         const prompt = argText(args, 'prompt') ?? argumentsText
-        pushLabeled('**发往子代理 (' + oneLine(agentName, 80) + ')**：', prompt)
+        pushLabeled('**发往子代理 (' + oneLine(agentName, 80) + ')**：', prompt, !nested)
         if (callId !== undefined) failureWatchedCalls.set(callId, { name, seq })
         return
       }
       if (name === 'send_message') {
         const target = argText(args, 'agent') ?? argText(args, 'recipient') ?? argText(args, 'to') ?? 'agent'
         const message = argText(args, 'message') ?? argumentsText
-        pushLabeled('**发往代理 (' + oneLine(target, 80) + ')**：', message)
+        pushLabeled('**发往代理 (' + oneLine(target, 80) + ')**：', message, !nested)
         if (callId !== undefined) failureWatchedCalls.set(callId, { name, seq })
         return
       }
       if (name === 'schedule_create') {
         const title = argText(args, 'title') ?? 'schedule'
         const prompt = argText(args, 'prompt') ?? argumentsText
-        pushLabeled('**定时任务 (' + oneLine(title, 100) + ')**：', prompt)
+        pushLabeled('**定时任务 (' + oneLine(title, 100) + ')**：', prompt, !nested)
         if (callId !== undefined) failureWatchedCalls.set(callId, { name, seq })
         return
       }
     }
     metrics.toolArgsTokens += estimateTokens(argumentsText)
     if (name === 'skill') {
-      flushIndexOps()
       const skillName = argText(args, 'name') ?? argText(args, 'skill') ?? 'skill'
-      indexLines.push('- 技能调用：' + oneLine(skillName, 80))
+      const line = '- 技能调用：' + oneLine(skillName, 80)
+      if (nested) {
+        deferredIndexLines.push(line)
+      } else {
+        flushIndexOps()
+        indexLines.push(line)
+      }
       if (callId !== undefined) failureWatchedCalls.set(callId, { name, seq })
       return
     }
@@ -413,6 +426,7 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
     callId: string | undefined,
     isError: boolean,
     blocks: readonly unknown[],
+    nested = false,
   ): void => {
     observeToolImages(blocks, seq)
     metrics.reasoningTokens += reasoningTokensOf(blocks)
@@ -420,9 +434,13 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
     if (isError && callId !== undefined) {
       const watched = failureWatchedCalls.get(callId)
       if (watched !== undefined) {
-        flushIndexOps()
-        indexLines.push('- 工具失败：' + watched.name + '（调用 seq=' + String(watched.seq)
-          + '，结果 seq=' + String(seq) + '）')
+        const line = '- 工具失败：' + watched.name + '（调用 seq=' + String(watched.seq)
+          + '，结果 seq=' + String(seq) + '）'
+        if (nested) deferredIndexLines.push(line)
+        else {
+          flushIndexOps()
+          indexLines.push(line)
+        }
       }
     }
     anchors.observeResult({
@@ -492,15 +510,23 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
         continue
       }
       observeSilentImages(blocks, seq)
-      flushIndexOps()
-      const summary = typeof source.summary === 'string' && source.summary.length > 0
-        ? '：' + oneLine(source.summary, 160)
-        : ''
-      indexLines.push('- 上下文：' + oneLine(kind, 80) + summary)
+      // Unclassified user-role notices (approval prompts, host context, ...)
+      // are not part of the conversation body and never enter the operation
+      // index. Only real user messages, agent/subagent relays, skill loads and
+      // business-rule developer context keep first-class entries.
       continue
     }
 
-    if (type === 'system/message' || type === 'developer/message') {
+    if (type === 'system/message') {
+      // System prompts/instructions never enter a single-turn LOD1 card or its
+      // operation index; keep only silent image bookkeeping.
+      const blocks = contentOfMessage(event.data as unknown)
+      observeSilentImages(blocks, seq)
+      metrics.reasoningTokens += reasoningTokensOf(blocks)
+      continue
+    }
+
+    if (type === 'developer/message') {
       const blocks = contentOfMessage(event.data as unknown)
       observeSilentImages(blocks, seq)
       metrics.reasoningTokens += reasoningTokensOf(blocks)
@@ -508,9 +534,9 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
       const msg = isRecord(data) && isRecord(data.message) ? data.message : {}
       const source = isRecord(msg.source) ? msg.source : {}
       const kind = typeof source.kind === 'string' ? source.kind : 'unknown'
+      if (PERIODIC_REMINDER_KINDS.has(kind)) continue
       flushIndexOps()
-      indexLines.push('- ' + (type === 'developer/message' ? '开发上下文' : '系统上下文')
-        + '：' + oneLine(kind, 60) + '（' + blockDigest(blocks) + '）')
+      indexLines.push('- 开发上下文：' + oneLine(kind, 60) + '（' + blockDigest(blocks) + '）')
       continue
     }
 
@@ -524,7 +550,7 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
     if ((type as string) === 'tool/ptc-dispatch-start') {
       const data = event.data as unknown
       if (!isRecord(data)) continue
-      handleToolCall(seq, data.name, data.subCallId, data.arguments, declaredReadOnly(data))
+      handleToolCall(seq, data.name, data.subCallId, data.arguments, declaredReadOnly(data), true)
       continue
     }
 
@@ -537,6 +563,7 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
         typeof data.subCallId === 'string' ? data.subCallId : undefined,
         data.isError === true,
         blocks,
+        true,
       )
       continue
     }
@@ -548,6 +575,7 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
     }
   }
 
+  flushIndexOps()
   indexLines.push(...anchors.finish().lines)
   if (indexLines.length > 0) {
     if (lines.length > 0) lines.push('')
