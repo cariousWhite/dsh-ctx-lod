@@ -28,7 +28,7 @@
 * **同级最左截断规则（零歧义、零复印机失真）**：
   - 任何 `k ≥ 1` 层（LOD1、LOD2、LOD3…），一旦本层在 Surface 上的累计 token 达到 $P_k$：后台选取**本层最左端（最早）连续同级卡片**，从左向右累加至跨过 $P_k$（且至少包含 2 张卡片，除非单卡极大且别无选择）停刀，烘焙为 1 块全新的不可变 `level = k + 1` 砖存盘；
   - 一旦本层在 Surface 上的累计 token 达到 $M_k$：前台在 `agent/pre-step` 将这批最左端卡片原子替换为已烤好的 `k + 1` 砖，右边自然留下最近 `M_k - P_k` 的热卡片，且更左侧所有 `> k` 层 100% 冻结吃缓存。
-  - **优先消费合法已就绪左前缀**：达到 $M_k$ 时，若可用 artifact 精确覆盖从本层最左正式卡开始的连续合法前缀，且该前缀自身已到 $P_k$，即使它只含 1 张超大卡、右侧后来又新增同级卡，也直接晋升它，绝不因“现在有两张了”把已付过费的 L2+ 作废重烤；尚未到 $M_k$ 但有这种 ready 前缀时同样保留它、不发更宽冲突预烤。$k ≥ 2$ 的各层同构。
+  - **优先消费合法已就绪左前缀**：达到 $M_k$ 时，若可用 artifact 精确覆盖从本层最左正式卡开始的连续合法前缀，且该前缀覆盖的当前校准 token 已达 `0.70 × P_k`（净节省且结构合法），即使它只含 1 张超大卡、右侧后来又新增同级卡，也直接晋升它，绝不因校准系数 $k$ 小幅下漂把已付过费的 L2+ 作废重烤；尚未到 $M_k$ 但有这种 ready 前缀时同样保留它、不发更宽冲突预烤。`0.70` 容差同时锁定已排入/在途/等待缓存的合法最左连续前缀：覆盖量达容差下限后不得再另排更宽前缀的冲突预烤。仅“新发起”预烤仍必须跨过完整 $P_k$，不得借容差提前烧模型；$k ≥ 2$ 的各层同构。
   - **LOD1 的 `ctxlod-segment` 边界**：`level = 1` 的替换触发压力单独定义为 `正式 ctxlod-lod1 总 token + 当前 Surface 的 ctxlod-segment 总 token`（达到 $M_1$ 即可触发替换最左端已预烤的正式 L1 前缀）；但 $P_1$ 预烤预算、LOD2 候选和 `parentFoldSeqs` **严格只累计最左连续正式 `ctxlod-lod1`**，绝不吸收临时段。`level ≥ 2` 的预烤与替换同样只审计同级正式 `ctxlod-lod{level}`，不使用临时段。
 
 ---
@@ -77,6 +77,7 @@
   - 撞 $M_k$ 时若目标砖**已就绪** → 毫秒级原子提交 `surfaceOp: replace`；
   - 撞 $M_k$ 时若目标砖**仍在后台烘焙中** → **暂缓替换该段，继续正常会话**（绝不阻塞用户，也不在模型输出中途插队）；等后台烤完入库后，于下一次 `agent/pre-step` 自然替换上屏；
   - 仅当总上下文逼近全局物理防爆红线（`>= 85% contextWindow`）且摘要仍未返回时，才允许用纯机械 LOD1 应急减压（迟到摘要仍落盘保留给 `ctx_recall` 与后续 LOD2，绝不二次重拼已冻结卡片）。
+  - **重启校准恢复与门控**：稳定的路由校准系数随 `plugin:ctxlod/state` 可选 `calibrationK` 持久化（旧记录缺省字段保持兼容），新进程恢复该系数；在首次收到本进程主请求 `usage`、完成 `observe` 并建立 `lastCachedNodeSeq` 热边界之前，若日志已有历史主请求活动，仅延迟“新发起 L2+ 预烤”的调度，不用默认 `k=1.0` 生成漂移目标；首条 usage 到达后立即唤醒等待缓存边界的既有 baker 任务，下一次 pre-step 用已校准状态正常排程。
 * **轻量不变量告警（防静默死锁）**：整条 `settleFromLevel(0)` 递归返回**最后一份已提交后的快照**，直接复用它只判定一次，不再额外抓取；若 `lod0Tokens`（只含 raw-turn）`>= M0` 且求解器 `actions.length === 0`，且无在途 pending 摘要/烘焙阻塞（`deferredPendingBricks === 0`、无 pending brick、无新 prebake request），记录结构化 warning `ctxlod:stall-detected`（含 `lod0Tokens`、各块 `range`/`sourceSpans` 与跳过 `reason`）。不得在递归中间层用旧快照提前告警。
 * **快照次数硬约束**：无提交动作的普通 `pre-step` 只能读取 1 次完整快照（`captureSettlementSnapshot` / `session.readEvents` 各 1 次）；启动后的纯机械补漏若复用初始 `events` 且无追加，也不得另读日志。
 
@@ -127,15 +128,16 @@
 * **递归引用安全**：渲染正文前，以本回合首个源事件为界，只用严格更早的既有 `lod1-brick`、正式 `ctxlod-lod*` 与 `turn-summary` 构筑精确匹配库；长度 ≥800 字符的逐字粘贴整段替换为极简引用占位（包含范围与 `ctx_recall` 定位）。不做模糊相似替换，普通正文与外部文档原文保留。任何消息正文中形如 `LOD\d+级(阶段)?归档，id：` 或独立 `---` 的行在行首加 `> ` 引用前缀，保证顶层归档卡头唯一；`<lodN>` 标签仍按原规则转义。
 
 ### 4.2 LOD 2 / LOD 3+ 归档（纯 Markdown 分节 + 结构化元数据）
-* **纯原生 Markdown 外壳**：第一行 `LOD{k}级归档，id：L{k}-n`；第二行动态列出直接下级直到 LOD1 的短编号范围与原始步骤范围（例如 `下级LOD2范围：L2-1 - L2-3，下级LOD1范围：L1-1 - L1-10，原始步骤seq范围：100-300`）；正文直接呈现 `### 刚性约定与约束`、`### 阶段总览与用户诉求`、`### 分阶段推进脉络`、`### 未决事项与遗留问题`（仅“无”时省略该节）；仅当有媒体/文件/技能时追加 `### 归档索引`（`- 媒体：[M-1]（image/png）`、`- 关键文件：...`、`- 技能：...`）；以 `---` 收尾。不再输出 `<directives>/<summary>/<coverage>`、`parent_cards` 或 JSON 覆盖块。
+* **纯原生 Markdown 外壳**：第一行 `LOD{k}级归档，id：L{k}-n`；第二行动态列出直接下级直到 LOD1 的短编号范围与原始步骤范围（例如 `下级LOD2范围：L2-1 - L2-3，下级LOD1范围：L1-1 - L1-10，原始步骤seq范围：100-300`）；正文直接呈现 `### 刚性约定与约束`、`### 阶段总览与用户诉求`、`### 分阶段推进脉络`、`### 未决事项与遗留问题`（仅“无”时省略该节）；仅当有媒体/文件/技能时追加 `### 归档索引`（`- 媒体：[M-1]（image/png）`、`- 关键文件：...`、`- 技能：...`）；以 `---` 收尾。不再输出 `<directives>/<summary>/<coverage>`、`parent_cards` 或 JSON 覆盖块。解析器同时容忍 `##` / `###` 标题、无害 Markdown 加粗与编号前缀、全半角标点差异，允许整个省略“未决事项与遗留问题”；三个核心叙事/约定节仍必须存在且非空，`<coverage>` 与模型自写归档索引仍严格禁止，插件壳噪声过滤与 85% 压缩门控不变。
 * **结构化数据全沉入 `event.data.source`**：正式卡用 `ctxlod-lodN` + `cardId`；临时段用 `ctxlod-segment` + `segmentId`（无 `cardId`，不占 LOD1 配额层级）。两者都带 `level`、`sourceSpans`、`coveredMinSeq/MaxSeq`、`mediaRefs`、`skills`、`files`；LOD2+ 额外持久化 `parentFoldSeqs`、`childCardIds`、`descendantRanges`、`directives` 与 `summary`。代码递归、覆盖合并和预热截断全部直接读取这些字段，绝不正则解析卡片 Markdown 正文。
-* **全层级正式编号诞生即定**：`L1-N` 的 N 是会话追加日志中第 N 个 `turn/start` 的 1-based 自然序号，与 `data.turn` 标签无关。普通轮、超级轮、报错轮、隐式闭合轮和 Fork 缺砖轮的 `lod1-brick` 在创建时就把 `cardId: L1-N` 与正文首行写成正式号，不再写 `id：未分配`；提交 `commitLod1Fold` 时若首行已正确则原样冻结，不重写正文、不按提交顺序重排。旧日志中无号或带历史提交序号的砖，读取/召回/提交时按所属自然轮次派生 `L1-N` 兼容（已冻结旧正式卡不改写）。同批按降序提交时，即使右侧先成功、左侧失败，重试仍按自然轮次号落位，不可能把左卡跳号或倒序。
-* **LOD2/LOD3+ 预烤即定号**：`Lod2Baker` 接受 artifact 时分配 `L{k}-(已提交与已恢复同层最大号 + 1)`，同一时刻同层只排一块前缀预烤；render 出的正文首行、记录和 `artifact.cardId` 一致，提交只消费冻结文本。`mediaId` 仍由追加日志确定性排序。
+* **全层级正式编号诞生即定**：`L1-N` 的 N 是会话追加日志中第 N 个 `turn/start` 的 1-based 自然序号，与 `data.turn` 标签无关。普通轮、超级轮、报错轮、隐式闭合轮和 Fork 缺砖轮的 `lod1-brick` 在创建时就把 `cardId: L1-N` 与正文首行写成正式号，不再写 `id：未分配`；提交 `commitLod1Fold` 时若首行已正确则原样冻结，不重写正文、不按提交顺序重排。旧日志中无号或带历史提交序号的砖，读取/召回/提交时按所属自然轮次派生 `L1-N` 兼容（已冻结旧正式卡不改写）。同批按降序提交时，即使右侧先成功、左侧失败，重试仍按自然轮次号落位，不可能把左卡跳号或倒序。**迁移撞号防线**：分配器收集所有正式 `ctxlod-lod1` 卡（按 `sourceSpans` 归属轮次）与已有 `lod1-brick` 侧车（含刚追加的补漏记录，按 `turnStartSeq` 归属）的占用号；新轮自然号未被其他轮占用时保持自然号，同轮已有持久化合法 id 时优先复用，若自然号已被其他轮占用则复用本轮无冲突 id 或顺延为 `max(其他轮占用) + 1`，保证同一 ID 不跨轮重复且重复解析稳定。历史日志若已存在双 `L1-N`，`ctx_recall(id)` 优先返回当前正式上屏那张（而不是碰巧日志顺序在前的一张）；`list=true` 按集合处理历史重复项，不因键覆盖崩溃或丢失可发现性。
+* **LOD2/LOD3+ 预烤即定号**：`Lod2Baker` 接受 artifact 时以“已提交/上屏同层正式卡 + 已恢复 artifact 侧车 + 内存 artifact”的并集最大号 + 1 分配 `L{k}`，同一时刻同层只排一块前缀预烤；render 出的正文首行、记录和 `artifact.cardId` 一致，提交只消费冻结文本。`mediaId` 仍由追加日志确定性排序。
 * **LOD2+ 摘要提示词与烘焙**：统一中文 Markdown 四节，严格输出纪律改为屏蔽新旧 Markdown 头/`操作索引`/`**本轮工作复盘**：`/`### 归档索引`；热前缀截断精确引用 `firstTargetCardId`…`lastTargetCardId`，原四节结构与 85% 压缩有效性门保持不变。
 
 ### 4.3 短编号下钻 / 媒体直达 / 关键词搜索（`ctx_recall`）
 * **零全局 System Prompt 注入**：`index.ts` 不再注册任何 `ctx.systemPrompt.section()`；未折叠会话与原生 DSH 完全一致，零干扰、零降智。全部查阅指南仅保留在 `ctx_recall` 的中性 `description`（仅当上下文出现归档且确需核对时按需使用）。
 * **参数与互斥**：`id` / `query` / `seq` / `turn` / `list: true` 按说明组合，不能与互斥选择器混用；`id` 大小写不敏感（`L1-3`、`L2-1`、`L3-1`、`M-1`；旧 `brick:<turnStartSeq>-<turnEndSeq>`、`turn:<n>` 仅作别名兼容）；`query` 为大小写不敏感字面子串（≤64 字符）；`seq` 保留单点/区间/列表；`offset`/`limit`/`grep`/`include` 及三重硬钳制（20 事件 / 16KB / 4 真图，绝不静默截断）。
+* **后台任务实时状态透视**：`ctx_recall({ list: true })` 的输出末尾与可选 `bakeTasks` 字段展示纯内存实时后台任务快照，覆盖 L2+ 烘焙（`kind: lod2`）与重活 `turn-summary` / `turn-segment`；每项包含目标 `parentCardIds`、`status`（`queued` / `waiting-cache` / `baking` / `cooling-down` / `failed`）、`elapsedMs`、`attempts` 与可选 `lastError`。状态由 worker 生命周期直接维护，成功/销毁清理失败态，最终失败保留可查；只读快照零额外日志写入，受 16KB 页上限约束，`RECALL_OUTPUT_SCHEMA` 同步可选 `bakeTasks` 数组；工具描述保留“上下文未出现归档时无需调用”的克制约束。
 * **统一正式 ID 盘点与取回**：`ctx_recall({ list: true })` 同时列出已上屏归档、未提交的 `L1-N` 后台砖与尚未上屏的 `L2-N`/`L3-N+` 预烤 artifact，统一用正式编号（`committed` / `onScreen` 标出状态，附覆盖范围、所属回合与实时 `summaryStatus`）；后台砖的真实状态用最新 `turn-summary` 的 `buildLod1BrickView` 推导，不得照读 brick 创建时固化的 `pending`。已被正式卡覆盖或已不留在表面的 artifact 不再列后台。`ctx_recall({ id: "L1-4" })`：已上屏走原 raw 下钻；只有后台砖时直接返回其完整有效 LOD1（ready 摘要合并，pending 返回机械砖并标注）。`ctx_recall({ id: "L2-1" })`：已上屏走原下级下钻；只有后台 artifact 时返回它的冻结全文；`offset` 字符分页。`turn:N` / `brick:...` 仍可静默定位后台 L1，但列表主编号必须是正式号。语法合法但三处都查无此卡返回结构化 `code: not_found`。`ctx_recall` 描述首句的克制约束——“上下文未出现归档时无需调用”——必须保留。
 * **LOD1 操作交错显示**：正式/后台砖的正文中，操作索引出现在每次用户/助手顶层消息边界之前，而非统一堆在末尾；中途第二个用户提问的呈现为 `用户1 → 操作块 → 用户2 → 操作块 → 助手最终回复`。
 * **归档逐级下钻**：`id="L3-1"` 按 `parentFoldSeqs` 直接读取并返回所有直接下级 LOD2 卡片；`id="L2-1"` 同理返回直接下级 LOD1 卡片（16KB 分页，支持 `offset`/`limit`）；`id="L1-3"` 读取其 `sourceSpans` 覆盖的原始日志事件（工具配对、真图、20 条/16KB/4 图分页与 `nextSeq` 续读），关联迟到 `turn-summary` 时附带提示。所有模式向 `onRecalled` 上报 `sourceSpans` 更新 `zoomHeat`。

@@ -42,6 +42,7 @@ import {
 } from '../core/turn-summary.js'
 import { TURN_SUMMARY_RECORD_TYPE } from '../types.js'
 import type {
+  BackgroundBakeTask,
   FoldedInfo,
   Lod1BrickRecord,
   LodLevel,
@@ -55,6 +56,7 @@ import type {
   RecallResult,
   TurnSummaryStatus,
 } from '../types.js'
+import { backgroundTasksOf } from './task-registry.js'
 
 const PAGE_HEADER = 'ctx_recall page\n'
 /** Headroom reserved for the truthful truncation/cursor footer. */
@@ -1068,15 +1070,26 @@ interface ArchiveRecord {
   readonly cardId: string
 }
 
-function findArchiveById(events: readonly SessionEvent[], cardId: string): ArchiveRecord | undefined {
+function findArchiveById(
+  events: readonly SessionEvent[],
+  cardId: string,
+  surfaceNodes?: ReadonlySet<number>,
+): ArchiveRecord | undefined {
+  let fallback: ArchiveRecord | undefined
   for (const event of events) {
     if (event === undefined) continue
     const source = ownFoldSourceOf(event)
     if (source === undefined) continue
     if (source.kind === 'ctxlod-segment') continue
-    if (normalizeCardId(source.cardId) === cardId) return { seq: Number(event.seq), source, cardId }
+    if (normalizeCardId(source.cardId) === cardId) {
+      const record = { seq: Number(event.seq), source, cardId }
+      // A migrated log can contain the same short id twice. Always prefer the
+      // record that is actually on the current model-visible surface.
+      if (surfaceNodes?.has(Number(event.seq)) === true) return record
+      if (fallback === undefined) fallback = record
+    }
   }
-  return undefined
+  return fallback
 }
 
 type BackgroundReference =
@@ -1709,7 +1722,49 @@ function archiveListLine(item: RecallArchiveItem): string {
   return '- ' + parts.join(' | ')
 }
 
-async function executeListRecall(session: Session, rawArgs: RecallArgs): Promise<RecallResult> {
+/** Execution-time injection for memory-only background worker status. */
+export interface RecallExecutionOptions {
+  readonly backgroundTasks?: (session: Session) => readonly BackgroundBakeTask[]
+}
+
+function oneLine(value: string, maxChars = 240): string {
+  const compact = value.replace(/[\r\n]+/g, ' ').trim()
+  return compact.length <= maxChars ? compact : compact.slice(0, maxChars - 1) + '…'
+}
+
+function renderBakeTaskLine(task: BackgroundBakeTask): string {
+  const parts = [
+    'kind=' + task.kind,
+    'status=' + task.status,
+    ...(task.targetLevel === undefined ? [] : ['targetLevel=' + String(task.targetLevel)]),
+    'parentCardIds=' + (task.parentCardIds.length === 0 ? 'none' : task.parentCardIds.map(id => oneLine(id, 80)).join(',')),
+    'elapsedMs=' + String(Math.max(0, Math.round(task.elapsedMs))),
+    'attempts=' + String(task.attempts),
+    'key=' + oneLine(task.key, 200),
+  ]
+  if (task.lastError !== undefined) parts.push('lastError=' + oneLine(task.lastError))
+  return '- ' + parts.join(' | ')
+}
+
+function resolveBakeTasks(session: Session, options: RecallExecutionOptions): BackgroundBakeTask[] {
+  let tasks: readonly BackgroundBakeTask[] | undefined
+  if (options.backgroundTasks !== undefined) {
+    try { tasks = options.backgroundTasks(session) } catch { tasks = undefined }
+  }
+  if (tasks === undefined) tasks = backgroundTasksOf(session)
+  return [...tasks].map(task => ({ ...task, parentCardIds: [...task.parentCardIds] }))
+}
+
+function bakeTaskSection(tasks: readonly BackgroundBakeTask[]): string {
+  return '[ctxlod background bake tasks]\n'
+    + (tasks.length === 0 ? 'none\n' : tasks.map(renderBakeTaskLine).join('\n') + '\n')
+}
+
+async function executeListRecall(
+  session: Session,
+  rawArgs: RecallArgs,
+  options: RecallExecutionOptions = {},
+): Promise<RecallResult> {
   const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
   const items = archiveItems(events, [...session.surface.nodes].map(Number))
   const offset = resolveOffset(rawArgs.offset)
@@ -1727,7 +1782,16 @@ async function executeListRecall(session: Session, rawArgs: RecallArgs): Promise
   const footer = nextOffset === undefined
     ? ''
     : '[truncated] nextOffset=' + String(nextOffset) + ' (continue with ctx_recall(list=true, offset=' + String(nextOffset) + ', limit=' + String(limit) + '))\n'
-  const text = PAGE_HEADER + body + footer
+  const bakeTasks = resolveBakeTasks(session, options)
+  const tasksText = bakeTaskSection(bakeTasks)
+  const baseText = PAGE_HEADER + body + footer
+  let text = baseText
+  if (baseText.length + tasksText.length <= MAX_PAGE_CHARS) {
+    text = baseText + tasksText
+  } else {
+    const remaining = MAX_PAGE_CHARS - baseText.length
+    if (remaining > 64) text = baseText + tasksText.slice(0, remaining - 1) + '\n'
+  }
   if (text.length > MAX_PAGE_CHARS) throw new Error('ctx_recall internal error: list page exceeds ' + String(MAX_PAGE_CHARS))
   return {
     status: 'live',
@@ -1737,6 +1801,7 @@ async function executeListRecall(session: Session, rawArgs: RecallArgs): Promise
     images: [],
     text,
     archives: items,
+    bakeTasks,
   }
 }
 
@@ -1816,7 +1881,7 @@ async function executeBackgroundArtifactRecall(
 
 async function executeArchiveRecall(session: Session, rawArgs: RecallArgs, cardId: string): Promise<RecallResult> {
   const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
-  const target = findArchiveById(events, cardId)
+  const target = findArchiveById(events, cardId, new Set([...session.surface.nodes].map(Number)))
   if (target === undefined) throw new ToolArgsError(['archive id ' + cardId + ' was not found in this session'])
   const level = lodLevelOfKind(target.source.kind)
   if (level === undefined) throw new ToolArgsError(['archive id ' + cardId + ' has no valid LOD level'])
@@ -1861,7 +1926,11 @@ async function executeArchiveRecall(session: Session, rawArgs: RecallArgs, cardI
 }
 
 /** Execute the recall logic against a live Session (separated for unit tests). */
-export async function executeRecall(session: Session, rawArgs: RecallArgs): Promise<RecallResult> {
+export async function executeRecall(
+  session: Session,
+  rawArgs: RecallArgs,
+  options: RecallExecutionOptions = {},
+): Promise<RecallResult> {
   const raw = rawArgs as unknown as Record<string, unknown>
   if (raw.list !== undefined && typeof raw.list !== 'boolean') {
     throw new ToolArgsError(['list must be a boolean'])
@@ -1875,7 +1944,7 @@ export async function executeRecall(session: Session, rawArgs: RecallArgs): Prom
       throw new ToolArgsError(['list=true cannot be combined with seq, id, query, or turn'])
     }
     if (raw.grep !== undefined) throw new ToolArgsError(['grep only applies to seq mode'])
-    return executeListRecall(session, rawArgs)
+    return executeListRecall(session, rawArgs, options)
   }
   if (raw.grep !== undefined && !hasSeq) {
     throw new ToolArgsError(['grep only applies to seq mode'])
@@ -1940,7 +2009,7 @@ export async function executeRecall(session: Session, rawArgs: RecallArgs): Prom
     if (cardId === undefined) throw new ToolArgsError(['id must be an archive id L{level}-{n} or media id M-{n}'])
     if (rawArgs.grep !== undefined) throw new ToolArgsError(['grep only applies to seq mode'])
     const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
-    const target = findArchiveById(events, cardId)
+    const target = findArchiveById(events, cardId, new Set([...session.surface.nodes].map(Number)))
     if (target === undefined) {
       const background = findBackgroundBrickByCardId(events, cardId)
       if (background !== undefined) {
@@ -2011,6 +2080,24 @@ export const RECALL_OUTPUT_SCHEMA = {
           },
           summaryStatus: { type: 'string', enum: ['not-needed', 'pending', 'ready', 'failed'], required: true },
           eventSeq: { type: 'integer' },
+        },
+      },
+    },
+    bakeTasks: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          kind: { type: 'string', enum: ['lod2', 'turn-summary', 'turn-segment'], required: true },
+          key: { type: 'string', required: true },
+          targetLevel: { type: 'integer' },
+          parentFoldSeqs: { type: 'array', items: { type: 'integer' } },
+          parentCardIds: { type: 'array', required: true, items: { type: 'string' } },
+          status: { type: 'string', enum: ['queued', 'waiting-cache', 'baking', 'cooling-down', 'failed'], required: true },
+          elapsedMs: { type: 'integer', required: true },
+          attempts: { type: 'integer', required: true },
+          lastError: { type: 'string' },
         },
       },
     },
@@ -2147,6 +2234,8 @@ export interface RecallToolOptions {
     readonly returnedSeqs: readonly number[]
     readonly result: RecallResult
   }) => void | Promise<void>
+  /** Optional explicit provider for live background bake/summary task status. */
+  readonly backgroundTasks?: (session: Session) => readonly BackgroundBakeTask[]
 }
 
 export function createRecallTool(options: RecallToolOptions = {}) {
@@ -2158,7 +2247,7 @@ export function createRecallTool(options: RecallToolOptions = {}) {
       '2. 关键词检索：ctx_recall(query="关键词") 搜索全会话原始日志事件，或 ctx_recall(id="L2-1", query="关键词") 仅在指定归档覆盖的原始范围内搜索；返回命中的 seq 与上下文片段，可用 offset / limit / nextOffset 续页。',
       '3. 媒体直达：ctx_recall(id="M-1") 直接返回对应原始图片块。',
       '4. 精确查原文：ctx_recall(seq="17") 或 ctx_recall(seq="10..30") 读取指定原始日志事件（含工具配对结果与图片），单 seq 支持 offset / grep 翻页。',
-      '5. 归档盘点与后台预烤：已出现归档且需要核对时，ctx_recall(list=true) 可列出已上屏归档与尚未上屏的正式编号后台记录（L1-N 的实时 summaryStatus，以及预烤 L2-N 等 artifact）。后台 LOD1 可直接用 ctx_recall(id="L1-N") 取回；已就绪的摘要会合并进完整有效内容。旧 brick:/turn 入口仅作兼容。',
+      '5. 归档盘点与后台预烤：已出现归档且需要核对时，ctx_recall(list=true) 可列出已上屏归档与尚未上屏的正式编号后台记录（L1-N 的实时 summaryStatus，以及预烤 L2-N 等 artifact），并在末尾附带后台烘焙任务快照（L2+ 与重活 turn-summary 的实时状态 waiting-cache / baking / cooling-down / failed、目标 parentCardIds、已耗时、尝试次数与 lastError）。后台 LOD1 可直接用 ctx_recall(id="L1-N") 取回；已就绪的摘要会合并进完整有效内容。旧 brick:/turn 入口仅作兼容。',
     ].join('\n'),
     host: 'independent',
     isConcurrencySafe: () => true,
@@ -2194,7 +2283,7 @@ export function createRecallTool(options: RecallToolOptions = {}) {
       },
       list: {
         type: 'boolean',
-        description: 'When true, list committed archives and uncommitted records under their official ids: on-screen items, background LOD1 bricks, and prebaked L2+ artifacts, with coverage, turn where available, onScreen flag, and real-time LOD1 summaryStatus (not-needed/pending/ready/failed). Use only after an archive has appeared and inventory is actually needed.',
+        description: 'When true, list committed archives and uncommitted records under their official ids: on-screen items, background LOD1 bricks, and prebaked L2+ artifacts, with coverage, turn where available, onScreen flag, and real-time LOD1 summaryStatus (not-needed/pending/ready/failed), plus a live background bake task snapshot (waiting-cache/baking/cooling-down/failed, target parentCardIds, elapsedMs, attempts, lastError). Use only after an archive has appeared and inventory is actually needed.',
       },
       turn: {
         type: 'integer',
@@ -2211,7 +2300,7 @@ export function createRecallTool(options: RecallToolOptions = {}) {
       }
       const session = exec.agent.session
       const recallArgs = args as RecallArgs
-      const result = await executeRecall(session, recallArgs)
+      const result = await executeRecall(session, recallArgs, { backgroundTasks: options.backgroundTasks })
       if (options.onRecalled !== undefined) {
         try {
           const requestedSeqs = typeof recallArgs.seq === 'string'

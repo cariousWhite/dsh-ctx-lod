@@ -5,11 +5,15 @@
  */
 
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import {
+  LOD1_BRICK_RECORD_TYPE,
+  isInterimSegmentSource,
   lodLevelOfKind,
   type LodFileRef,
   type LodMediaRef,
   type LodSkillRef,
+  type LodOwnSource,
 } from '../types.js'
 
 const CARD_ID_PATTERN = /^[Ll]([1-9]\d*)-([1-9]\d*)$/
@@ -86,6 +90,164 @@ export function maxCardOrdinal(events: readonly SessionEvent[], level: number): 
 
 export function nextCardId(events: readonly SessionEvent[], level: number): string {
   return formatCardId(level, maxCardOrdinal(events, level) + 1)
+}
+
+export interface Lod1IdOccupant {
+  readonly cardId: string
+  readonly ordinal: number
+  readonly source: 'surface-card' | 'brick'
+  /** Owning turn start seq when derivable from the durable log. */
+  readonly turnStartSeq?: number
+}
+
+interface TurnRange {
+  readonly startSeq: number
+  readonly endSeq: number
+  readonly ordinal: number
+}
+
+function turnRangesOf(events: readonly SessionEvent[]): TurnRange[] {
+  const ranges: { startSeq: number; endSeq: number; ordinal: number; closed: boolean }[] = []
+  let open: (typeof ranges)[number] | undefined
+  let maxSeq = -1
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index]
+    if (event === undefined) continue
+    const seq = Number(event.seq)
+    if (Number.isFinite(seq)) maxSeq = Math.max(maxSeq, seq)
+    const type = event.type as string
+    if (type === 'turn/start') {
+      if (open !== undefined) {
+        open.endSeq = Math.max(open.startSeq, Number.isFinite(seq) ? seq - 1 : index - 1)
+        open.closed = true
+      }
+      const startSeq = Number.isFinite(seq) ? seq : index
+      open = { startSeq, endSeq: startSeq, ordinal: ranges.length + 1, closed: false }
+      ranges.push(open)
+      continue
+    }
+    if (type === 'turn/end' && open !== undefined) {
+      open.endSeq = Number.isFinite(seq) ? seq : index
+      open.closed = true
+      open = undefined
+    }
+  }
+  if (open !== undefined) open.endSeq = Math.max(open.startSeq, maxSeq, events.length - 1)
+  return ranges.map(({ startSeq, endSeq, ordinal }) => ({ startSeq, endSeq, ordinal }))
+}
+
+function ownerTurnOfSource(
+  ranges: readonly TurnRange[],
+  source: Record<string, unknown>,
+): TurnRange | undefined {
+  const spans = Array.isArray(source.sourceSpans) ? source.sourceSpans : []
+  let min = typeof source.coveredMinSeq === 'number' ? source.coveredMinSeq : Number.POSITIVE_INFINITY
+  let max = typeof source.coveredMaxSeq === 'number' ? source.coveredMaxSeq : Number.NEGATIVE_INFINITY
+  for (const raw of spans) {
+    if (!Array.isArray(raw) || raw.length < 2) continue
+    const start = Number(raw[0])
+    const end = Number(raw[1])
+    if (Number.isFinite(start)) min = Math.min(min, start)
+    if (Number.isFinite(end)) max = Math.max(max, end)
+  }
+  if (!Number.isFinite(min) || !Number.isFinite(max)) return undefined
+  const containing = ranges.find(range => range.startSeq <= min && range.endSeq >= max)
+  if (containing !== undefined) return containing
+  // Old malformed logs may have spans that cross a fold seq; the turn that
+  // contains the first covered raw node is still the best owner.
+  return ranges.find(range => range.startSeq <= min && range.endSeq >= min)
+    ?? ranges.find(range => range.startSeq <= max && range.endSeq >= max)
+}
+
+/**
+ * Collect every L1-N id already claimed in this session, from both formally
+ * committed `ctxlod-lod1` replacement cards and persisted per-turn brick
+ * sidecars. Legacy logs may contain the same id twice for different turns;
+ * callers keep both occupants so allocation can avoid and recall can prefer.
+ */
+export function collectLod1IdOccupants(events: readonly SessionEvent[]): Lod1IdOccupant[] {
+  const ranges = turnRangesOf(events)
+  const occupants: Lod1IdOccupant[] = []
+  for (const event of events) {
+    if (event === undefined) continue
+    if (event.type === 'user/message') {
+      const data = event.data as unknown
+      if (isRecord(data) && isRecord(data.source)) {
+        const source = data.source
+        if (source.kind === 'ctxlod-lod1' && !isInterimSegmentSource(source as unknown as LodOwnSource)) {
+          const cardId = normalizeCardId(source.cardId)
+          const parsed = parseCardId(cardId)
+          if (cardId !== undefined && parsed?.level === 1) {
+            const owner = ownerTurnOfSource(ranges, source)
+            occupants.push({
+              cardId,
+              ordinal: parsed.ordinal,
+              source: 'surface-card',
+              ...(owner === undefined ? {} : { turnStartSeq: owner.startSeq }),
+            })
+          }
+        }
+      }
+    }
+    const record = pluginRecordOf(event)
+    const rawType = (event as { readonly type?: string }).type
+    const rawData = (event as { readonly data?: unknown }).data
+    const rawBrick = record?.type === LOD1_BRICK_RECORD_TYPE
+      ? record.data
+      : rawType === LOD1_BRICK_RECORD_TYPE && isRecord(rawData) ? rawData : undefined
+    if (!isRecord(rawBrick)) continue
+    const cardId = normalizeCardId(rawBrick.cardId)
+    const parsed = parseCardId(cardId)
+    if (cardId === undefined || parsed?.level !== 1) continue
+    occupants.push({
+      cardId,
+      ordinal: parsed.ordinal,
+      source: 'brick',
+      ...(typeof rawBrick.turnStartSeq === 'number' && Number.isSafeInteger(rawBrick.turnStartSeq)
+        ? { turnStartSeq: rawBrick.turnStartSeq }
+        : {}),
+    })
+  }
+  return occupants
+}
+
+/**
+ * Allocate a globally unique L1 id for one turn. Fresh turns keep the natural
+ * ordinal; an existing persisted same-turn id is preserved, and only a legacy
+ * cross-turn collision moves this turn above every id owned by other turns.
+ */
+export function allocLod1CardId(
+  events: readonly SessionEvent[],
+  turnStartSeq: number,
+  naturalOrdinal: number,
+): string {
+  const occupants = collectLod1IdOccupants(events)
+  const otherOrdinals = new Set<number>()
+  const ownIds = new Set<string>()
+  for (const occupant of occupants) {
+    if (occupant.turnStartSeq === turnStartSeq) ownIds.add(occupant.cardId)
+    else otherOrdinals.add(occupant.ordinal)
+  }
+  const naturalCardId = formatCardId(1, naturalOrdinal)
+  if (!otherOrdinals.has(naturalOrdinal)) {
+    if (ownIds.has(naturalCardId)) return naturalCardId
+    // Preserve a legacy turn-bound id already persisted for this same turn
+    // (even when its ordinal differs from the natural one), so repeated
+    // reads/commits cannot drift away from the frozen card/brick.
+    const stableOwn = [...ownIds]
+      .map(cardId => ({ cardId, ordinal: parseCardId(cardId)?.ordinal ?? 0 }))
+      .filter(candidate => !otherOrdinals.has(candidate.ordinal))
+      .sort((a, b) => a.ordinal - b.ordinal)[0]
+    return stableOwn?.cardId ?? naturalCardId
+  }
+  const reusable = [...ownIds]
+    .map(cardId => ({ cardId, ordinal: parseCardId(cardId)?.ordinal ?? 0 }))
+    .filter(candidate => !otherOrdinals.has(candidate.ordinal))
+    .sort((a, b) => a.ordinal - b.ordinal)[0]
+  if (reusable !== undefined) return reusable.cardId
+  let maxOther = 0
+  for (const ordinal of otherOrdinals) if (ordinal > maxOther) maxOther = ordinal
+  return formatCardId(1, maxOther + 1)
 }
 
 export interface ImageAttachmentInfo {

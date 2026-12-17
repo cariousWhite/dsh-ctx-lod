@@ -215,6 +215,10 @@ export function apply(ctx: Context, config: Config = {}): void {
         event.card === undefined ? [] : [event.card.sourceSpans])
       orchestrator.recordRecall(session, returnedSeqs, cardSpans)
     },
+    backgroundTasks: session => [
+      ...baker.listTasks(String(session.id)),
+      ...turnSummarizer.listTasks(String(session.id)),
+    ],
   })), 'ctxlod.ctx_recall'))
   if (resolvedConfig.enableExpTools === true) {
     disposers.push(ctx.effect(() => ctx.tools.register(createExpTurnSummaryTool({
@@ -268,6 +272,7 @@ export * from './baker.js'
 export * from './exp-turn-summary.js'
 export * from './hot-prefix.js'
 export * from './turn-summarizer.js'
+export * from './task-registry.js'
 export * from '../core/solver.js'
 export * from '../core/token-calibrator.js'
 export * from '../core/lod1.js'

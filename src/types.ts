@@ -203,6 +203,26 @@ export interface CtxlodStateRecord {
   readonly schemaVersion: 1
   readonly managed: true
   readonly activeConfigHash: string
+  /** Last stable route calibration factor persisted by this process. */
+  readonly calibrationK?: number
+}
+
+/** Live state of one background bake job exposed by ctx_recall(list=true). */
+export type BackgroundBakeStatus = 'queued' | 'waiting-cache' | 'baking' | 'cooling-down' | 'failed'
+
+/** Read-only memory snapshot of one in-flight/waiting/failed background job. */
+export interface BackgroundBakeTask {
+  readonly kind: 'lod2' | 'turn-summary' | 'turn-segment'
+  readonly key: string
+  readonly targetLevel?: number
+  /** Canonical parent fold seqs for higher-LOD bake jobs (diagnostic matching). */
+  readonly parentFoldSeqs?: number[]
+  /** Official card ids of the target parents (fallback labels when not yet resolved). */
+  readonly parentCardIds: string[]
+  readonly status: BackgroundBakeStatus
+  readonly elapsedMs: number
+  readonly attempts: number
+  readonly lastError?: string
 }
 
 export type TurnSummaryStatus = 'not-needed' | 'pending' | 'ready' | 'failed'
@@ -401,6 +421,8 @@ export interface RecallResult {
   message?: string
   /** Present for list mode: every discoverable committed archive and background brick. */
   archives?: RecallArchiveItem[]
+  /** Present for list mode: live background bake jobs (memory-only snapshot). */
+  bakeTasks?: BackgroundBakeTask[]
 }
 
 export interface RecallArgs {

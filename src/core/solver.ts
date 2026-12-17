@@ -34,6 +34,8 @@ export interface SolverBlock {
   readonly zoomHeat: number
   /** Own frozen event seq for artifact blocks. */
   readonly foldSeq?: number
+  /** Stable short card id of this frozen artifact, when known. */
+  readonly cardId?: string
   readonly turn?: number
   readonly turnStartSeq?: number
   readonly turnEndSeq?: number
@@ -70,6 +72,8 @@ export interface SolverRules {
 
 export const DEFAULT_TURN_SUMMARY_THRESHOLD_TOKENS = 80_000
 export const DEFAULT_EMERGENCY_CEILING_RATIO = 0.85
+/** A ready/active legal prefix at least this fraction of P_k is never discarded for k drift. */
+export const SOLVER_PREFIX_TOLERANCE_RATIO = 0.70
 
 export const DEFAULT_SOLVER_RULES: SolverRules = {
   lod0PrebakeTokens: 150_000,
@@ -112,8 +116,16 @@ export interface SolverInput {
   readonly lastCachedIdx: number | null
   readonly availableArtifacts?: readonly LodArtifact[]
   readonly availableLod1Bricks?: readonly SolverLod1Brick[]
+  /** In-flight/waiting background pre-bakes that must not be re-ordered wider. */
+  readonly activePrebakes?: readonly ActivePrebake[]
   readonly measureLod1: (startIndex: number, endIndex: number) => Lod1Measurement
   readonly rules?: Partial<SolverRules>
+}
+
+/** One already-running legal prefix pre-bake, as seen on the current surface. */
+export interface ActivePrebake {
+  readonly targetLevel: number
+  readonly parentFoldSeqs: readonly number[]
 }
 
 export type SolverActionKind = 'fold-raw-to-lod1' | 'promote-artifact'
@@ -142,6 +154,8 @@ export interface PrebakeRequest {
   readonly endIndex: number
   readonly sourceSpans: readonly Span[]
   readonly parentFoldSeqs: readonly number[]
+  /** Parent card ids for diagnostics/status; falls back to seq labels when unknown. */
+  readonly parentCardIds?: readonly string[]
   readonly windowTokens: number
   readonly targetTokens: number
   readonly reason: 'brick-target' | 'pressure'
@@ -350,6 +364,7 @@ function makePrebakeRequest(
   const selected = blocks.slice(startBlock, endBlock + 1)
   const spans = unionBlockSpans(blocks, startBlock, endBlock)
   const parents = selected.map(block => block.foldSeq as number)
+  const parentCardIds = selected.map(block => block.cardId ?? ('seq:' + String(block.foldSeq)))
   return {
     key: input.sessionId + '|' + String(targetLevel) + '|' + spansText(spans) + '|' + parents.join(','),
     sessionId: input.sessionId,
@@ -358,6 +373,7 @@ function makePrebakeRequest(
     endIndex: selected[selected.length - 1]?.endIndex ?? 0,
     sourceSpans: spans,
     parentFoldSeqs: parents,
+    parentCardIds,
     windowTokens,
     targetTokens,
     reason,
@@ -390,10 +406,52 @@ function findReadyPrefix(
       if (block === undefined || !eligible(block)) return false
       total += block.currentTokens
     }
-    return total >= minimumTokens
+    return total >= minimumTokens && candidate.artifact.cardTokens < total
   })
   found.sort((a, b) => a.endBlock - b.endBlock || a.artifact.id.localeCompare(b.artifact.id))
   return found[0]
+}
+
+/**
+ * True when an active background task already covers the legal leftmost
+ * contiguous formal prefix of this layer with at least the tolerance floor.
+ * Such a task must be allowed to finish instead of being superseded wider.
+ */
+function hasActiveLeftmostPrebake(
+  blocks: readonly SolverBlock[],
+  firstIndex: number,
+  targetLevel: number,
+  minimumTokens: number,
+  active: readonly ActivePrebake[] | undefined,
+): boolean {
+  if (active === undefined || active.length === 0) return false
+  const parentLevel = targetLevel - 1
+  for (const task of active) {
+    if (task.targetLevel !== targetLevel || task.parentFoldSeqs.length === 0) continue
+    let total = 0
+    let valid = true
+    const seen = new Set<number>()
+    for (let offset = 0; offset < task.parentFoldSeqs.length; offset += 1) {
+      const seq = task.parentFoldSeqs[offset] as number
+      const block = blocks[firstIndex + offset]
+      if (
+        block === undefined
+        || block.kind !== 'artifact'
+        || block.level !== parentLevel
+        || block.interim === true
+        || isPinned(block)
+        || block.foldSeq !== seq
+        || seen.has(seq)
+      ) {
+        valid = false
+        break
+      }
+      seen.add(seq)
+      total += block.currentTokens
+    }
+    if (valid && total >= minimumTokens) return true
+  }
+  return false
 }
 
 function pushPromotion(prepared: PreparedSolve, candidate: ArtifactCandidate, actions: SolverAction[]): void {
@@ -705,10 +763,11 @@ function evaluateLevel1(
   const thresholds = layerThresholds(rules, 1)
   const formalTokens = layerTokens.get(1) ?? 0
   const replacePressure = formalTokens + lod1SegmentTokens
+  const toleranceFloor = thresholds.prebake * SOLVER_PREFIX_TOLERANCE_RATIO
   // Pre-bake and parent selection need the formal LOD1 bucket to cross P1.
   // Segment pressure alone can only trigger replacement of an already-picked
   // formal prefix whose L2 brick is ready.
-  if (formalTokens < thresholds.prebake) return
+  if (formalTokens < toleranceFloor) return
   const isFormalLod1 = (block: SolverBlock): boolean =>
     block.kind === 'artifact' && block.level === 1 && block.interim !== true
   let firstIndex = -1
@@ -722,11 +781,18 @@ function evaluateLevel1(
   const isAvailablePrefix = (block: SolverBlock): boolean => isFormalLod1(block) && !isPinned(block)
   // Check a legal ready prefix before widening the preferred window to two
   // cards. In particular, a single oversized L1 may already have its own L2.
-  const readyPrefix = findReadyPrefix(candidates, blocks, firstIndex, 2, isAvailablePrefix, thresholds.prebake)
+  // A legal already-baked leftmost prefix at >= 70% of P1 is consumed even if
+  // a small downward k recalibration moved its current price below P1.
+  const readyPrefix = findReadyPrefix(candidates, blocks, firstIndex, 2, isAvailablePrefix, toleranceFloor)
   if (readyPrefix !== undefined) {
     if (replacePressure >= thresholds.replace) pushPromotion(prepared, readyPrefix, actions)
     return
   }
+  // New bakes still require the real P1 line.
+  if (formalTokens < thresholds.prebake) return
+  // An in-flight/waiting legal leftmost prefix task must never be superseded
+  // by a wider conflicting request merely because k drifted down.
+  if (hasActiveLeftmostPrebake(blocks, firstIndex, 2, toleranceFloor, input.activePrebakes)) return
   const selected: SolverBlock[] = []
   let selectedTokens = 0
   let cursor = firstIndex
@@ -772,7 +838,8 @@ function evaluateHigherLevel(
   const { input, blocks, rules, lastCachedIdx, layerTokens, candidates } = prepared
   const thresholds = layerThresholds(rules, level)
   const tokens = layerTokens.get(level) ?? 0
-  if (tokens < thresholds.prebake) return
+  const toleranceFloor = thresholds.prebake * SOLVER_PREFIX_TOLERANCE_RATIO
+  if (tokens < toleranceFloor) return
   // Locate the leftmost formal card of this layer. Interim segments are not
   // LODk cards for any k >= 2 and never become their parents.
   let firstIndex = -1
@@ -785,11 +852,13 @@ function evaluateHigherLevel(
   if (isPinned(firstBlock)) return
   const isAvailablePrefix = (block: SolverBlock): boolean =>
     block.kind === 'artifact' && block.level === level && block.interim !== true && !isPinned(block)
-  const readyPrefix = findReadyPrefix(candidates, blocks, firstIndex, level + 1, isAvailablePrefix, thresholds.prebake)
+  const readyPrefix = findReadyPrefix(candidates, blocks, firstIndex, level + 1, isAvailablePrefix, toleranceFloor)
   if (readyPrefix !== undefined) {
     if (tokens >= thresholds.replace) pushPromotion(prepared, readyPrefix, actions)
     return
   }
+  if (tokens < thresholds.prebake) return
+  if (hasActiveLeftmostPrebake(blocks, firstIndex, level + 1, toleranceFloor, input.activePrebakes)) return
   const selected: SolverBlock[] = []
   let selectedTokens = 0
   let cursor = firstIndex

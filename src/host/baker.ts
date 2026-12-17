@@ -35,7 +35,7 @@ import {
   lodArtifactFromRecord,
 } from '../core/lod2.js'
 import { formatCardId, nextCardId, parseCardId } from '../core/card-meta.js'
-import type { LodArtifact, LodArtifactRecord } from '../types.js'
+import type { BackgroundBakeStatus, BackgroundBakeTask, LodArtifact, LodArtifactRecord } from '../types.js'
 import { replayBoundary, runHotPrefixSummary } from './hot-prefix.js'
 import { withActiveFoldLock } from './commit.js'
 import {
@@ -46,6 +46,7 @@ import {
   type SessionGuard,
 } from './guard.js'
 import { discoverForkPeers, inheritForkLodRecords, type ForkLookup } from './fork-inheritance.js'
+import { registerBackgroundTaskProvider } from './task-registry.js'
 
 export interface BakerRoute {
   readonly provider: string
@@ -80,12 +81,16 @@ export interface Lod2BakerOptions {
   readonly getProjections?: () => readonly SessionMessageProjection[]
   /** Live/persisted peers used to inherit pre-cut artifacts and share parent bakes. */
   readonly forkLookup?: ForkLookup
+  /** Injectable elapsed-time clock for status snapshots. */
+  readonly now?: () => number
 }
 
 interface SessionWarehouse {
   readonly artifacts: LodArtifact[]
   readonly byKey: Map<string, LodArtifact>
   readonly cooled: Set<string>
+  /** Permanently cooled jobs retained only for read-only status visibility. */
+  readonly failed: Map<string, BakerJob>
 }
 
 interface BakerJob {
@@ -99,6 +104,10 @@ interface BakerJob {
   readonly resolve: (artifact: LodArtifact | undefined) => void
   attempts: number
   settled: boolean
+  phase: BackgroundBakeStatus
+  readonly startedAt: number
+  lastError?: string
+  parentCardIds: readonly string[]
 }
 
 interface SessionLane {
@@ -327,6 +336,7 @@ export class Lod2Baker {
   private readonly appendRecord: AppendRecord | undefined
   private readonly getProjections: (() => readonly SessionMessageProjection[]) | undefined
   private readonly forkLookup: ForkLookup
+  private readonly now: () => number
   private readonly prepared = new Map<string, Promise<void>>()
   private readonly forkPeerIds = new Map<string, readonly string[]>()
   private readonly mirrorJobs = new Map<string, Promise<LodArtifact | undefined>>()
@@ -335,6 +345,7 @@ export class Lod2Baker {
   private readonly lanes = new Map<string, SessionLane>()
   private readonly stores = new Map<string, SessionWarehouse>()
   private readonly inFlight = new Map<string, BakerJob>()
+  private readonly statusBindings = new WeakSet<object>()
   private detachSessionDisposed: (() => void) | undefined
   private disposed = false
 
@@ -355,6 +366,7 @@ export class Lod2Baker {
     this.appendRecord = options.appendRecord
     this.getProjections = options.getProjections
     this.forkLookup = options.forkLookup ?? {}
+    this.now = options.now ?? (() => performance.now())
     if (!Number.isSafeInteger(this.maxRetries) || this.maxRetries < 0) {
       throw new RangeError('dsh-ctx-lod: maxRetries must be a non-negative integer')
     }
@@ -478,6 +490,37 @@ export class Lod2Baker {
     return store === undefined ? [] : [...store.artifacts]
   }
 
+  /** Memory-only snapshot of waiting/in-flight/cooling/failed bake jobs. */
+  listTasks(sessionId: string): BackgroundBakeTask[] {
+    if (this.disposed) return []
+    const jobs: BakerJob[] = []
+    const lane = this.lanes.get(sessionId)
+    if (lane !== undefined) {
+      if (lane.active !== undefined && !lane.active.settled) jobs.push(lane.active)
+      for (const queued of lane.queue) if (!queued.settled) jobs.push(queued)
+    }
+    const store = this.stores.get(sessionId)
+    if (store !== undefined) {
+      for (const failed of store.failed.values()) {
+        if (!jobs.includes(failed)) jobs.push(failed)
+      }
+    }
+    const now = this.now()
+    return jobs
+      .sort((a, b) => a.startedAt - b.startedAt || a.key.localeCompare(b.key))
+      .map(job => ({
+        kind: 'lod2',
+        key: job.key,
+        targetLevel: job.request.targetLevel,
+        parentFoldSeqs: [...job.request.parentFoldSeqs],
+        parentCardIds: [...job.parentCardIds],
+        status: job.phase,
+        elapsedMs: Math.max(0, Math.round(now - job.startedAt)),
+        attempts: job.attempts,
+        ...(job.lastError === undefined ? {} : { lastError: job.lastError }),
+      }))
+  }
+
   /** Called by Orchestrator whenever the main-model cached prefix boundary changes. */
   noteCachedBoundary(sessionId: string, lastCachedNodeSeq: number | null): void {
     if (this.disposed) return
@@ -537,6 +580,10 @@ export class Lod2Baker {
       return Promise.resolve(undefined)
     }
     if (this.guard !== undefined && !this.guard.isManaged(session)) return Promise.resolve(undefined)
+    if (!this.statusBindings.has(session as unknown as object)) {
+      this.statusBindings.add(session as unknown as object)
+      registerBackgroundTaskProvider(session, () => this.listTasks(String(session.id)))
+    }
     if (trigger?.lastCachedNodeSeq !== undefined) {
       this.noteCachedBoundary(sessionId, trigger.lastCachedNodeSeq ?? null)
     }
@@ -568,6 +615,11 @@ export class Lod2Baker {
       resolve: resolveJob,
       attempts: 0,
       settled: false,
+      phase: 'queued',
+      startedAt: this.now(),
+      parentCardIds: request.parentCardIds !== undefined && request.parentCardIds.length > 0
+        ? [...request.parentCardIds]
+        : request.parentFoldSeqs.map(seq => 'seq:' + String(seq)),
     }
     this.inFlight.set(key, job)
     let lane = this.lanes.get(sessionId)
@@ -625,7 +677,7 @@ export class Lod2Baker {
   private storeOf(sessionId: string): SessionWarehouse {
     let store = this.stores.get(sessionId)
     if (store === undefined) {
-      store = { artifacts: [], byKey: new Map(), cooled: new Set() }
+      store = { artifacts: [], byKey: new Map(), cooled: new Set(), failed: new Map() }
       this.stores.set(sessionId, store)
     }
     return store
@@ -664,22 +716,30 @@ export class Lod2Baker {
     while (job.attempts < maxAttempts) {
       if (this.disposed || lane.cancelled || signal.aborted) return undefined
       job.attempts += 1
+      job.phase = 'baking'
       try {
-        return await this.bakeOnce(job, signal)
+        const artifact = await this.bakeOnce(job, signal)
+        this.stores.get(lane.sessionId)?.failed.delete(job.key)
+        return artifact
       } catch (error: unknown) {
         if (this.disposed || lane.cancelled || isAbortError(error, signal)) return undefined
+        const message = errorMessage(error)
+        job.lastError = message
         const retryable = isRetryable(error, signal)
         const facts = factsOf(error)
         const store = this.stores.get(lane.sessionId)
         if (!retryable || job.attempts >= maxAttempts) {
           store?.cooled.add(job.key)
+          job.phase = 'failed'
+          store?.failed.set(job.key, job)
           this.logger.warn('dsh-ctx-lod: background bake cooled ' + job.key + ' after '
-            + String(job.attempts) + ' attempt(s): ' + errorMessage(error))
+            + String(job.attempts) + ' attempt(s): ' + message)
           return undefined
         }
         const delay = backoffDelayMs(job.attempts, this.retryBaseDelayMs, this.retryMaxDelayMs, facts.retryAfterMs)
+        job.phase = 'cooling-down'
         this.logger.warn('dsh-ctx-lod: background bake attempt ' + String(job.attempts) + ' failed for '
-          + job.key + ': ' + errorMessage(error) + '; retrying in ' + String(delay) + 'ms')
+          + job.key + ': ' + message + '; retrying in ' + String(delay) + 'ms')
         try {
           await this.wait(delay, signal)
         } catch {
@@ -702,6 +762,7 @@ export class Lod2Baker {
       throw new Lod2InputError('pre-bake parents were consumed while reading the event snapshot')
     }
     let parents = collectLod2Parents(events, job.request)
+    job.parentCardIds = parents.map(parent => parent.cardId ?? ('seq:' + String(parent.seq)))
     let prompt = buildLod2Prompt({ targetLevel: job.request.targetLevel, parents })
 
     // Default route (no explicit summaryProvider/summaryModel): reuse the exact
@@ -723,7 +784,9 @@ export class Lod2Baker {
         // automatically fall back to an independent cold call.
         useHotPrefix = false
       } else {
+        job.phase = 'waiting-cache'
         await this.waitForCachedParent(sessionId, lastParentSeq, signal)
+        job.phase = 'baking'
         signal.throwIfAborted()
         if (this.disposed || !surfaceContainsParents(job.session, job.request)) {
           throw new Lod2InputError('pre-bake parents became stale while waiting for the main-model cache boundary')
@@ -734,6 +797,7 @@ export class Lod2Baker {
           throw new Lod2InputError('pre-bake parents were consumed while waiting for the cache boundary')
         }
         parents = collectLod2Parents(events, job.request)
+        job.parentCardIds = parents.map(parent => parent.cardId ?? ('seq:' + String(parent.seq)))
         prompt = buildLod2Prompt({ targetLevel: job.request.targetLevel, parents })
         hotBoundarySeq = lastParentSeq
       }

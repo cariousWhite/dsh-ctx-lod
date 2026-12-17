@@ -1,6 +1,6 @@
 /** Canonical turn identity and natural turn order derived only from turn/start events. */
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { formatCardId } from './card-meta.js'
+import { allocLod1CardId } from './card-meta.js'
 
 export type TurnCloseReason = 'end' | 'implicit' | 'open'
 export interface CanonicalTurn {
@@ -57,8 +57,12 @@ export function turnOpenAt(events: readonly SessionEvent[], startSeq: number): b
   return turn !== undefined && !turn.closed
 }
 
-/** Official L1 id is bound at birth to the natural ordinal of its turn/start. */
+/**
+ * Official L1 id for a turn. Fresh sessions preserve the natural turn ordinal;
+ * when a migrated log already let a different turn claim that ordinal, this
+ * turn moves to the next unused L1 ordinal while remaining stable across calls.
+ */
 export function lod1CardIdForTurn(events: readonly SessionEvent[], turnStartSeq: number): string | undefined {
-  const ordinal = turnOrdinalForStart(events, turnStartSeq)
-  return ordinal === undefined ? undefined : formatCardId(1, ordinal)
+  const turn = indexTurns(events).find(item => item.startSeq === turnStartSeq)
+  return turn === undefined ? undefined : allocLod1CardId(events, turn.startSeq, turn.ordinal)
 }

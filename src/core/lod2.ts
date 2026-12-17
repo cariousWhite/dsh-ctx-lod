@@ -614,25 +614,78 @@ const LOD2_REQUIRED_SECTIONS = [
   LOD2_STAGES_SECTION,
   LOD2_OPEN_SECTION,
 ] as const
+const LOD2_CORE_SECTIONS = [
+  LOD2_DIRECTIVE_SECTION,
+  LOD2_OVERVIEW_SECTION,
+  LOD2_STAGES_SECTION,
+] as const
+const LOD2_SECTION_RANK = new Map<string, number>(LOD2_REQUIRED_SECTIONS.map((title, index) => [title, index]))
 
 interface ParsedMarkdownSection {
   readonly title: string
   readonly body: string
 }
 
-function parseH2Sections(text: string): ParsedMarkdownSection[] {
+/** Normalize harmless heading decoration/enumeration/full-width punctuation. */
+function normalizeLod2Heading(rawTitle: string): string {
+  let title = rawTitle.normalize('NFKC').trim()
+  title = title.replace(/\s+#+\s*$/, '')
+  const trimWrappers = (): void => {
+    const wrappers = new Set('*_`~"\'“”‘’「」『』【】[]()<>《》')
+    while (title.length >= 2 && wrappers.has(title[0] as string) && wrappers.has(title[title.length - 1] as string)) {
+      title = title.slice(1, -1).trim()
+    }
+  }
+  const trimPunctuation = (): void => {
+    title = title.replace(/[：:。.!！?？]+$/, '')
+  }
+  trimPunctuation()
+  trimWrappers()
+  trimPunctuation()
+  title = title.replace(/^第\s*[0-9一二三四五六七八九十百]+\s*[章节部分]?\s*[、.．:：\-—]?\s*/, '')
+  title = title.replace(/^[（(\[【]?\s*(?:[0-9]+(?:\.[0-9]+)*|[一二三四五六七八九十百]+)\s*[）)\]】]?\s*[、.．:：\-—]\s*/, '')
+  trimWrappers()
+  title = title.replace(/\s+/g, '')
+  trimPunctuation()
+  trimWrappers()
+  return title
+}
+
+function parseLod2Sections(text: string): ParsedMarkdownSection[] {
   const lines = text.replace(/\r\n/g, '\n').split('\n')
   const sections: Array<{ title: string; lines: string[] }> = []
+  const seen = new Set<string>()
+  let lastRank = -1
   let current: { title: string; lines: string[] } | undefined
   for (const line of lines) {
-    if (/^#\s+/.test(line)) {
+    if (/^\s{0,3}#(?!#)/.test(line)) {
       throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'unexpected level-1 Markdown heading in LOD2+ output')
     }
-    const heading = /^##\s+(.+?)\s*$/.exec(line)
+    const heading = /^\s{0,3}(#{2,3})\s*(.+?)\s*$/.exec(line)
     if (heading !== null) {
-      if (current !== undefined) sections.push(current)
-      current = { title: heading[1] as string, lines: [] }
-      continue
+      const level = (heading[1] as string).length
+      const rawTitle = heading[2] as string
+      const normalizedTitle = normalizeLod2Heading(rawTitle)
+      if (/^归档索引(?:\s*[（(][^()]*[）)])?$/.test(normalizedTitle)) {
+        throw new Lod2OutputError('LOD2_OUTPUT_ARCHIVE_INDEX_FORBIDDEN', 'model output must not author the generated archive index')
+      }
+      const rank = LOD2_SECTION_RANK.get(normalizedTitle)
+      if (rank !== undefined) {
+        if (seen.has(normalizedTitle)) {
+          throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'duplicate LOD2+ section "' + normalizedTitle + '"')
+        }
+        if (rank < lastRank) {
+          throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'LOD2+ sections must stay in canonical order')
+        }
+        seen.add(normalizedTitle)
+        lastRank = rank
+        if (current !== undefined) sections.push(current)
+        current = { title: normalizedTitle, lines: [] }
+        continue
+      }
+      if (level === 2) {
+        throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'unexpected level-2 heading in LOD2+ output: ' + rawTitle.trim())
+      }
     }
     if (current === undefined) {
       if (line.trim().length > 0) {
@@ -643,6 +696,13 @@ function parseH2Sections(text: string): ParsedMarkdownSection[] {
     current.lines.push(line)
   }
   if (current !== undefined) sections.push(current)
+  if (sections.length === 0) return []
+  const present = new Set(sections.map(section => section.title))
+  for (const required of LOD2_CORE_SECTIONS) {
+    if (!present.has(required)) {
+      throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'missing required LOD2+ section "' + required + '"')
+    }
+  }
   return sections.map(section => ({ title: section.title, body: section.lines.join('\n').trim() }))
 }
 
@@ -713,8 +773,9 @@ function parseDirectiveSection(body: string): LodDirective[] {
 }
 
 /**
- * Parse the model's strict four-section Chinese Markdown storyline. The open
- * section is omitted from the stored/displayed summary only when it is "无".
+ * Parse the model's four-section Chinese Markdown storyline. Headings may use
+ * ## or ### with harmless decoration/numbering; the final open-items section
+ * may be omitted (treated as none) and is omitted from the summary when '无'.
  */
 export function parseLod2Output(raw: string): Lod2ParsedOutput {
   if (typeof raw !== 'string') throw new Lod2OutputError('LOD2_OUTPUT_EMPTY', 'model output is not text')
@@ -725,30 +786,30 @@ export function parseLod2Output(raw: string): Lod2ParsedOutput {
   if (coverageBlock) {
     throw new Lod2OutputError('LOD2_OUTPUT_COVERAGE_FORBIDDEN', 'model output must not contain a <coverage> block')
   }
-  if (/(?:^|\n)###\s*归档索引\s*(?:\n|$)/.test(text)) {
+  if (/(?:^|\n)\s{0,3}#{2,3}\s*(?:[*_`~【】\[\]「」『』]*)\s*归档索引\s*(?:[（(][^\n]*[）)])?\s*(?:\n|$)/.test(text)) {
     throw new Lod2OutputError('LOD2_OUTPUT_ARCHIVE_INDEX_FORBIDDEN', 'model output must not author the generated archive index')
   }
-  const sections = parseH2Sections(text)
-  if (sections.length !== LOD2_REQUIRED_SECTIONS.length) {
-    throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'LOD2+ Markdown must contain exactly four required H2 sections')
-  }
-  for (let index = 0; index < LOD2_REQUIRED_SECTIONS.length; index += 1) {
-    const expected = LOD2_REQUIRED_SECTIONS[index]
-    const actual = sections[index] as ParsedMarkdownSection
-    if (actual.title !== expected) {
-      throw new Lod2OutputError(
-        'LOD2_OUTPUT_INVALID_MARKDOWN',
-        'expected section "## ' + String(expected) + '" but found "## ' + actual.title + '"',
-      )
+  const sections = parseLod2Sections(text)
+  const byTitle = new Map(sections.map(section => [section.title, section]))
+  for (const expected of LOD2_CORE_SECTIONS) {
+    const actual = byTitle.get(expected)
+    if (actual === undefined) {
+      throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'missing required section "' + expected + '"')
     }
     if (actual.body.trim().length === 0) {
-      throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'required section "## ' + String(expected) + '" is empty')
+      throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'required section "' + expected + '" is empty')
     }
   }
-  const directives = parseDirectiveSection((sections[0] as ParsedMarkdownSection).body)
-  const kept = [1, 2, 3]
-    .map(index => sections[index] as ParsedMarkdownSection)
-    .filter(section => !(section.title === LOD2_OPEN_SECTION && isNoneBody(section.body)))
+  const open = byTitle.get(LOD2_OPEN_SECTION)
+  if (open !== undefined && open.body.trim().length === 0) {
+    throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'section "' + LOD2_OPEN_SECTION + '" is empty')
+  }
+  const directives = parseDirectiveSection((byTitle.get(LOD2_DIRECTIVE_SECTION) as ParsedMarkdownSection).body)
+  const kept = [
+    byTitle.get(LOD2_OVERVIEW_SECTION) as ParsedMarkdownSection,
+    byTitle.get(LOD2_STAGES_SECTION) as ParsedMarkdownSection,
+    ...(open === undefined ? [] : [open]),
+  ].filter(section => !(section.title === LOD2_OPEN_SECTION && isNoneBody(section.body)))
   const summary = kept.map(section => '### ' + section.title + '\n' + section.body).join('\n\n')
   if (summary.trim().length === 0) {
     throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'LOD2+ summary sections are empty')

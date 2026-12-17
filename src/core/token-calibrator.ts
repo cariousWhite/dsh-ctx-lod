@@ -123,6 +123,18 @@ export class TokenCalibrator {
     return this.factor
   }
 
+  /**
+   * Restore a previously persisted stable route ratio after restart. The
+   * value is clamped to the configured bounds like any observed median; an
+   * invalid persisted value is ignored so a corrupt sidecar's calibration
+   * field can never poison pricing.
+   */
+  restoreFactor(value: unknown): boolean {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) return false
+    this.factor = Math.min(this.kMax, Math.max(this.kMin, value))
+    return true
+  }
+
   /** Unrounded three-class character weight for arbitrary text. */
   weigh(text: string): number {
     return weightedTokens(text)

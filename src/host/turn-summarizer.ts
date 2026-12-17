@@ -35,6 +35,8 @@ import {
 } from '../core/turn-summary.js'
 import { attachRecapSectionsToLod1Text, formatLod1RecapSections, type Lod1RecapSection } from '../core/turn-summary.js'
 import {
+  type BackgroundBakeStatus,
+  type BackgroundBakeTask,
   LOD1_BRICK_RECORD_TYPE,
   TURN_SEGMENT_RECORD_TYPE,
   TURN_SUMMARY_RECORD_TYPE,
@@ -50,6 +52,7 @@ import { safeAppendLodRecord, type AppendRecord, type GuardLogger, type SessionG
 import { runHotPrefixSummary } from './hot-prefix.js'
 import { DEFAULT_SOLVER_RULES } from '../core/solver.js'
 import { discoverForkPeers, inheritForkLodRecords, type ForkLookup, type ForkPeer } from './fork-inheritance.js'
+import { registerBackgroundTaskProvider } from './task-registry.js'
 
 export interface Lod1SegmentReplacement {
   readonly key: string
@@ -74,6 +77,8 @@ export interface Lod1BrickSource {
   list(session: Session, events: readonly SessionEvent[]): readonly Lod1BrickView[]
   /** Ready intra-turn segment bricks for the currently open turn, not yet on surface. */
   listReadySegments?(session: Session, events: readonly SessionEvent[]): readonly Lod1SegmentReplacement[]
+  /** Memory-only background summary job snapshot for ctx_recall(list=true). */
+  listTasks?(sessionId: string): readonly BackgroundBakeTask[]
   /** Mechanically backfill closed turns that have no formal or background brick yet. */
   replenishClosedTurns?(session: Session, events?: readonly SessionEvent[]): Promise<boolean>
 }
@@ -140,6 +145,10 @@ interface BrickSummaryJob {
   readonly brick: MutableBrick
   readonly controller: AbortController
   attempts: number
+  phase: BackgroundBakeStatus
+  readonly startedAt: number
+  lastError?: string
+  parentCardIds: readonly string[]
   readonly followers?: BrickFollower[]
 }
 
@@ -151,6 +160,10 @@ interface SegmentSummaryJob {
   readonly record: TurnSegmentRecord
   readonly controller: AbortController
   attempts: number
+  phase: BackgroundBakeStatus
+  readonly startedAt: number
+  lastError?: string
+  parentCardIds: readonly string[]
   readonly followers?: SegmentFollower[]
 }
 
@@ -162,6 +175,8 @@ interface FactoryState {
   readonly queue: SummaryJob[]
   active?: SummaryJob
   cancelled: boolean
+  /** Terminally failed jobs kept only for read-only status visibility. */
+  failed: Map<string, SummaryJob>
 }
 
 function finiteNonNegative(value: unknown): value is number {
@@ -342,6 +357,7 @@ export class TurnSummarizer implements Lod1BrickSource {
   private readonly prepared = new Map<string, Promise<void>>()
   /** Source peer ids discovered for a seeded child. */
   private readonly forkPeerIds = new Map<string, readonly string[]>()
+  private readonly statusBindings = new WeakSet<object>()
   private readonly listeners: (() => void)[] = []
   private disposed = false
 
@@ -550,10 +566,16 @@ export class TurnSummarizer implements Lod1BrickSource {
     try { this.logger.warn('dsh-ctx-lod: ' + message) } catch { /* logging is best-effort */ }
   }
 
+  private bindStatus(session: Session): void {
+    if (this.statusBindings.has(session as unknown as object)) return
+    this.statusBindings.add(session as unknown as object)
+    registerBackgroundTaskProvider(session, () => this.listTasks(String(session.id)))
+  }
+
   private stateOf(sessionId: string): FactoryState {
     let state = this.states.get(sessionId)
     if (state === undefined) {
-      state = { bricks: new Map(), segments: new Map(), queue: [], cancelled: false }
+      state = { bricks: new Map(), segments: new Map(), queue: [], cancelled: false, failed: new Map() }
       this.states.set(sessionId, state)
     }
     return state
@@ -635,30 +657,31 @@ export class TurnSummarizer implements Lod1BrickSource {
       if (this.disposed) return
       const state = this.stateOf(id)
       this.mergePersisted(state, events)
-      const surface = foldSurface(events, this.projections()).nodes.map(Number)
-      for (const turn of indexTurns(events)) {
+      const knownEvents = [...events]
+      const surface = foldSurface(knownEvents, this.projections()).nodes.map(Number)
+      for (const turn of indexTurns(knownEvents)) {
         if (!turn.closed) continue
         const key = turnKey(turn.startSeq, turn.endSeq)
         if (state.bricks.has(key)) continue
-        const surfaceNodes = turnSurfaceNodes(events, surface, turn.startSeq, turn.endSeq)
+        const surfaceNodes = turnSurfaceNodes(knownEvents, surface, turn.startSeq, turn.endSeq)
         if (surfaceNodes.length === 0) continue
-        const cardId = lod1CardIdForTurn(events, turn.startSeq)
+        const cardId = lod1CardIdForTurn(knownEvents, turn.startSeq)
         if (cardId === undefined) continue
         let plan
         try {
-          plan = planFoldSpan({ events, surfaceNodes }, 0, surfaceNodes.length - 1)
+          plan = planFoldSpan({ events: knownEvents, surfaceNodes }, 0, surfaceNodes.length - 1)
         } catch (error: unknown) {
           this.warn('closed-turn mechanical backfill could not plan turn ' + String(turn.startSeq) + ': ' + errorMessage(error))
           continue
         }
-        const card = renderLod1Card({ events, plan, configHash: this.configHash, cardId })
+        const card = renderLod1Card({ events: knownEvents, plan, configHash: this.configHash, cardId })
         if (card.source.kind === 'ctxlod-segment') continue
-        const measurement = measureTurnNonBodyTokens(events, turn.startSeq, turn.endSeq)
+        const measurement = measureTurnNonBodyTokens(knownEvents, turn.startSeq, turn.endSeq)
         const record: Lod1BrickRecord = {
           schemaVersion: 1,
           turnStartSeq: turn.startSeq,
           turnEndSeq: turn.endSeq,
-          lastAssistantSeq: lastAssistantSeq(events, turn.startSeq, turn.endSeq),
+          lastAssistantSeq: lastAssistantSeq(knownEvents, turn.startSeq, turn.endSeq),
           nonBodyTokens: measurement.nonBodyTokens,
           cardTokens: card.source.cardTokens,
           rawTokens: card.source.rawTokens,
@@ -675,7 +698,12 @@ export class TurnSummarizer implements Lod1BrickSource {
           files: card.source.files ?? [],
         }
         try {
-          await safeAppendLodRecord(session, LOD1_BRICK_RECORD_TYPE, record, this.appendRecord)
+          const appendedSeq = await safeAppendLodRecord(session, LOD1_BRICK_RECORD_TYPE, record, this.appendRecord)
+          const stored = (await session.readEvents(
+            appendedSeq as unknown as Parameters<Session['readEvents']>[0],
+            (appendedSeq + 1) as unknown as Parameters<Session['readEvents']>[1],
+          ))[0]
+          if (stored !== undefined) knownEvents.push(stored)
         } catch (error: unknown) {
           this.warn('could not persist mechanical closed-turn brick ' + key + ': ' + errorMessage(error))
           continue
@@ -1169,10 +1197,41 @@ export class TurnSummarizer implements Lod1BrickSource {
       a.turnStartSeq - b.turnStartSeq || a.startSeq - b.startSeq || a.endSeq - b.endSeq)
   }
 
+  /** Memory-only snapshot of active/queued/cooling/failed heavy summary jobs. */
+  listTasks(sessionId: string): BackgroundBakeTask[] {
+    if (this.disposed) return []
+    const state = this.states.get(sessionId)
+    if (state === undefined) return []
+    const jobs: SummaryJob[] = []
+    const seen = new Set<SummaryJob>()
+    const add = (job: SummaryJob): void => {
+      if (seen.has(job)) return
+      seen.add(job)
+      jobs.push(job)
+    }
+    if (state.active !== undefined) add(state.active)
+    for (const queued of state.queue) add(queued)
+    for (const failed of state.failed.values()) add(failed)
+    const now = this.now()
+    return jobs
+      .sort((a, b) => a.startedAt - b.startedAt || a.key.localeCompare(b.key))
+      .map(job => ({
+        kind: job.kind === 'brick' ? 'turn-summary' : 'turn-segment',
+        key: job.key,
+        parentCardIds: [...job.parentCardIds],
+        status: job.phase,
+        elapsedMs: Math.max(0, Math.round(now - job.startedAt)),
+        attempts: job.attempts,
+        ...(job.lastError === undefined ? {} : { lastError: job.lastError }),
+      }))
+  }
+
   private enqueueSummary(state: FactoryState, sessionId: string, session: Session, brick: MutableBrick): void {
     if (this.disposed || state.cancelled) return
+    this.bindStatus(session)
     const jobKey = 'brick:' + sessionId + ':' + turnKey(brick.record.turnStartSeq, brick.record.turnEndSeq)
     if (this.jobs.has(jobKey)) return
+    state.failed.delete(jobKey)
     const job: BrickSummaryJob = {
       kind: 'brick',
       key: jobKey,
@@ -1180,6 +1239,11 @@ export class TurnSummarizer implements Lod1BrickSource {
       brick,
       controller: new AbortController(),
       attempts: 0,
+      phase: 'queued',
+      startedAt: this.now(),
+      parentCardIds: brick.record.cardId !== undefined
+        ? [brick.record.cardId]
+        : ['turn:' + String(brick.record.turnStartSeq) + '-' + String(brick.record.turnEndSeq)],
       followers: [],
     }
     this.jobs.set(jobKey, job)
@@ -1189,9 +1253,11 @@ export class TurnSummarizer implements Lod1BrickSource {
 
   private enqueueSegmentJob(state: FactoryState, session: Session, segment: MutableSegment): void {
     if (this.disposed || state.cancelled) return
+    this.bindStatus(session)
     const record = segment.record
     const jobKey = 'segment:' + String(session.id) + ':' + segmentKey(record.turnStartSeq, record.segmentStartSeq, record.segmentEndSeq)
     if (this.jobs.has(jobKey)) return
+    state.failed.delete(jobKey)
     const job: SegmentSummaryJob = {
       kind: 'segment',
       key: jobKey,
@@ -1200,6 +1266,11 @@ export class TurnSummarizer implements Lod1BrickSource {
       record,
       controller: new AbortController(),
       attempts: 0,
+      phase: 'queued',
+      startedAt: this.now(),
+      parentCardIds: record.cardId !== undefined
+        ? [record.cardId]
+        : ['segment:' + String(record.turnStartSeq) + ':' + String(record.segmentStartSeq) + '-' + String(record.segmentEndSeq)],
       followers: [],
     }
     this.jobs.set(jobKey, job)
@@ -1230,6 +1301,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     while (job.attempts < maxAttempts) {
       if (this.disposed || state.cancelled || signal.aborted) return
       job.attempts += 1
+      job.phase = 'baking'
       try {
         if (job.kind === 'brick') {
           await this.summarizeBrickOnce(job, signal)
@@ -1238,14 +1310,19 @@ export class TurnSummarizer implements Lod1BrickSource {
           await this.summarizeSegmentOnce(job, signal)
           await this.mirrorSegmentFollowers(job)
         }
+        state.failed.delete(job.key)
         return
       } catch (error: unknown) {
         if (this.disposed || state.cancelled || signal.aborted) return
+        const message = errorMessage(error)
+        job.lastError = message
         if (job.attempts >= maxAttempts) {
+          job.phase = 'failed'
+          state.failed.set(job.key, job)
           if (job.kind === 'brick') {
             job.brick.status = 'failed'
             this.warn('turn summary failed for ' + job.key + ' after ' + String(job.attempts)
-              + ' attempt(s): ' + errorMessage(error))
+              + ' attempt(s): ' + message)
             // Persist the terminal fallback so ctx_recall/list report the true
             // status. A fresh process reclassifies this completed-turn record
             // as retryable work while this process immediately releases L1.
@@ -1259,10 +1336,11 @@ export class TurnSummarizer implements Lod1BrickSource {
           } else {
             job.segment.record = { ...job.segment.record, status: 'failed' }
             this.warn('turn segment summary failed for ' + job.key + ' after ' + String(job.attempts)
-              + ' attempt(s): ' + errorMessage(error))
+              + ' attempt(s): ' + message)
           }
           return
         }
+        job.phase = 'cooling-down'
         const delay = backoffDelayMs(job.attempts, this.retryBaseDelayMs, this.retryMaxDelayMs)
         try {
           await this.wait(delay, signal)

@@ -102,6 +102,20 @@ export function isValidStateRecord(value: unknown): value is CtxlodStateRecord {
   return record.schemaVersion === 1
     && record.managed === true
     && typeof record.activeConfigHash === 'string'
+    && (record.calibrationK === undefined
+      || (typeof record.calibrationK === 'number' && Number.isFinite(record.calibrationK) && record.calibrationK > 0))
+}
+
+/** Latest persisted stable calibration factor, ignoring older uncalibrated markers. */
+export function findCalibrationFactor(events: readonly SessionEvent[]): number | undefined {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event === undefined) continue
+    const record = pluginRecordOf(event)
+    if (record?.type !== STATE_RECORD_TYPE || !isValidStateRecord(record.data)) continue
+    if (typeof record.data.calibrationK === 'number') return record.data.calibrationK
+  }
+  return undefined
 }
 
 /** A session has historical dialogue only when it carries actual conversation messages. */

@@ -35,6 +35,7 @@ import {
   solve,
   solveLevel,
   type PrebakeRequest,
+  type ActivePrebake,
   type SolverAction,
   type SolverBlock,
   type SolverDecision,
@@ -51,6 +52,7 @@ import {
 import {
   isInterimSegmentSource,
   lodLevelOfKind,
+  type BackgroundBakeTask,
   type CtxlodStateRecord,
   type Lod1BrickView,
   type LodArtifact,
@@ -61,12 +63,14 @@ import {
   commitLod1Fold,
 } from './commit.js'
 import {
+  findCalibrationFactor,
   safeAppendLodRecord,
   type GuardLogger,
   type SessionGuard,
 } from './guard.js'
 import { restoredLodArtifacts, type BakerTrigger } from './baker.js'
 import type { Lod1BrickSource, Lod1SegmentReplacement } from './turn-summarizer.js'
+import { registerBackgroundTaskProvider } from './task-registry.js'
 
 const RAW_SURFACE_TYPES: ReadonlySet<string> = new Set([
   'user/message',
@@ -233,6 +237,8 @@ export interface ArtifactSource {
   list(sessionId: string): readonly LodArtifact[]
   /** Observe the main-model cached prefix boundary for cache-gated pre-bakes. */
   noteCachedBoundary?(sessionId: string, lastCachedNodeSeq: number | null): void
+  /** Read-only live background bake status for diagnostics and drift locking. */
+  listBakeTasks?(sessionId: string): readonly BackgroundBakeTask[]
 }
 
 export interface OrchestratorOptions {
@@ -286,6 +292,12 @@ interface SessionState {
   readonly requestedPrebakeParents: Set<number>
   /** Last emitted stall signature, to keep the invariant warning lightweight. */
   lastStallSignature?: string
+  /** Calibration restore/restart-gate state for this process. */
+  hydrated: boolean
+  calibrated: boolean
+  historicalUsage: boolean
+  lastPersistedK?: number
+  calibrationPersist?: Promise<void>
 }
 
 interface SettlementSnapshot {
@@ -526,6 +538,7 @@ function buildBlocks(input: BuildBlocksInput): SolverBlock[] {
           protected: intersects(spans, turnIndex.protectedRanges),
           zoomHeat: zoomHeatFor({ sourceSpans: spans, foldSeq: seq }, heatHits),
           foldSeq: seq,
+          ...('cardId' in own && typeof own.cardId === 'string' ? { cardId: own.cardId } : {}),
         })
       }
       index += 1
@@ -710,9 +723,66 @@ export class Orchestrator {
       foldAliases: new Map(),
       emittedPrebake: new Set(),
       requestedPrebakeParents: new Set(),
+      hydrated: false,
+      calibrated: false,
+      historicalUsage: false,
     }
     this.states.set(id, state)
+    // Recall list mode can read live background status even when invoked
+    // directly in tests without the host's explicit recall-tool wiring.
+    registerBackgroundTaskProvider(session, () => [
+      ...(this.artifactSource.listBakeTasks?.(id) ?? []),
+      ...(this.brickSource?.listTasks?.(id) ?? []),
+    ])
     return state
+  }
+
+  private async flushCalibrationPersist(state: SessionState): Promise<void> {
+    const pending = state.calibrationPersist
+    if (pending === undefined) return
+    try {
+      await pending
+    } catch {
+      // Persistence is best-effort and already logged by the scheduling path.
+    }
+  }
+
+  /**
+   * Restore the last persisted stable k and classify whether this process is
+   * looking at a previously-used session (restart gate) or a fresh one.
+   */
+  private hydrateCalibration(state: SessionState, events: readonly SessionEvent[]): void {
+    if (state.hydrated) return
+    state.hydrated = true
+    // A persisted main request/header is the durable signal that this log was
+    // already driven by a real model request before this process restarted.
+    state.historicalUsage = events.some(event =>
+      usageFromEvent(event) !== undefined || (event.type as string) === 'request/header')
+    if (!state.calibrated) {
+      const persistedK = findCalibrationFactor(events)
+      if (persistedK !== undefined && state.calibrator.restoreFactor(persistedK)) {
+        state.lastPersistedK = state.calibrator.k
+      }
+    }
+  }
+
+  private scheduleCalibrationPersist(session: Session, state: SessionState): void {
+    const previous = state.calibrationPersist ?? Promise.resolve()
+    const next = previous.catch(() => undefined).then(async () => {
+      const k = state.calibrator.k
+      if (state.lastPersistedK !== undefined && Math.abs(k - state.lastPersistedK) < 0.005) return
+      state.lastPersistedK = k
+      const record: CtxlodStateRecord = {
+        schemaVersion: 1,
+        managed: true,
+        activeConfigHash: this.configHash,
+        calibrationK: Number(k.toFixed(6)),
+      }
+      await safeAppendLodRecord(session, record)
+    }).catch((error: unknown) => {
+      this.logger.warn('dsh-ctx-lod: could not persist calibration factor: ' + errorMessage(error))
+    })
+    state.calibrationPersist = next
   }
 
   private async syncConfigHash(state: SessionState): Promise<void> {
@@ -724,6 +794,9 @@ export class Orchestrator {
         schemaVersion: 1,
         managed: true,
         activeConfigHash: this.configHash,
+        ...(state.lastPersistedK === undefined
+          ? (state.calibrated ? { calibrationK: Number(state.calibrator.k.toFixed(6)) } : {})
+          : { calibrationK: Number(state.lastPersistedK.toFixed(6)) }),
       }
       await safeAppendLodRecord(state.session, record)
     } catch (error: unknown) {
@@ -765,6 +838,7 @@ export class Orchestrator {
     signal: AbortSignal,
   ): Promise<void> {
     const state = this.ensureState(session)
+    await this.flushCalibrationPersist(state)
     await this.syncConfigHash(state)
     if (signal.aborted) return
     const contextWindow = await this.resolveContextWindow(session, selection, signal)
@@ -832,6 +906,7 @@ export class Orchestrator {
     const surfaceNodes = [...session.surface.nodes].map(Number)
     const events = await session.readEvents()
     signal.throwIfAborted()
+    this.hydrateCalibration(state, events)
     const currentSurface = [...session.surface.nodes].map(Number)
     if (currentSurface.length !== surfaceNodes.length
       || currentSurface.some((seq, index) => seq !== surfaceNodes[index])) {
@@ -954,6 +1029,9 @@ export class Orchestrator {
       contextWindow,
       lastCachedIdx,
       availableArtifacts: solverArtifacts,
+      ...(this.activePrebakesFor(String(session.id)).length === 0
+        ? {}
+        : { activePrebakes: this.activePrebakesFor(String(session.id)) }),
       ...(solverBricks === undefined ? {} : { availableLod1Bricks: solverBricks }),
       measureLod1,
       ...(this.solverRules === undefined ? {} : { rules: this.solverRules }),
@@ -1118,6 +1196,10 @@ export class Orchestrator {
 
   private emitPrebakeRequests(decision: SolverDecision, s: SettleContext): void {
     const { state, session, selection } = s
+    // Restart calibration gate: do not schedule a brand-new L2+ bake from an
+    // uncalibrated default k and a missing in-process hot boundary. The next
+    // pre-step after the first main usage will emit with a reliable target.
+    if (state.lastCachedNodeSeq === null && !state.calibrated && state.historicalUsage) return
     for (const request of decision.prebakeRequests) {
       if (state.emittedPrebake.has(request.key)) continue
       if (request.reason === 'pressure'
@@ -1136,6 +1218,19 @@ export class Orchestrator {
         }
       }
     }
+  }
+
+  private activePrebakesFor(sessionId: string): ActivePrebake[] {
+    const tasks = this.artifactSource.listBakeTasks?.(sessionId) ?? []
+    const active: ActivePrebake[] = []
+    for (const task of tasks) {
+      if (task.kind !== 'lod2' || task.targetLevel === undefined) continue
+      if (task.status !== 'queued' && task.status !== 'waiting-cache'
+        && task.status !== 'baking' && task.status !== 'cooling-down') continue
+      if (task.parentFoldSeqs === undefined || task.parentFoldSeqs.length === 0) continue
+      active.push({ targetLevel: task.targetLevel, parentFoldSeqs: task.parentFoldSeqs })
+    }
+    return active
   }
 
   private async commitSettlementActions(
@@ -1324,6 +1419,9 @@ export class Orchestrator {
       imageCount: pending.imageCount,
       usage,
     })
+    state.calibrated = true
+    state.historicalUsage = true
+    this.scheduleCalibrationPersist(session, state)
     state.baseTokens = state.calibrator.priceUnits(pending.staticWeightedUnits)
     // A successful request always provides the next round's cache boundary.
     // Some routes omit cacheWriteTokens; requiring an explicit nonzero counter
