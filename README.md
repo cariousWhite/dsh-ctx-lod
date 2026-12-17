@@ -43,6 +43,13 @@ LOD2+ cards open with short-id headers such as `LOD3级归档，id：L3-1` and `
 
 `ctx_exp_turn_summary` is registered only when `enableExpTools: true` (default `false`); the flag is excluded from the folding config hash. See `SPEC.md` for details.
 
+### Cache troubleshooting clue
+
+Each main-loop request also emits a debug-only `ctxlod:request-prefix` log line from the orchestrator's `llm/stream` observation path (`fullHash` / `prefixHash` / `systemHash`, with no request or Session side effects). If one step unexpectedly drops to a 0% cache hit, take two adjacent `ctxlod:request-prefix` log lines and compare the previous request's `fullHash` with the next request's `prefixHash`:
+
+- hashes identical → the bytes sent upstream are unchanged, so the cache miss is on the WorkBuddy/upstream side;
+- hashes differ → the prefix was changed locally before the request left the plugin/host.
+
 ## Deferred, non-blocking
 
 - `ctx_recall` reproduces the real image attachment but does not currently carry optional `originalDimensions` presentation metadata.

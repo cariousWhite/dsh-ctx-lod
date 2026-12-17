@@ -351,6 +351,10 @@ function fingerprintMessage(hash: ReturnType<typeof createHash>, message: unknow
  * Lightweight in-memory fingerprint of the request bytes sent upstream
  * (system + leading messages). Debug/observation only: never mutates options,
  * session state, or the outgoing request.
+ *
+ * Cache troubleshooting: compare the previous request's fullHash with the
+ * next request's prefixHash. Equal hashes prove the upstream bytes were
+ * unchanged (upstream cache miss); unequal hashes pinpoint a local prefix edit.
  */
 export function requestPrefixFingerprint(options: Pick<GenerateOptions, 'system' | 'messages'>): RequestPrefixFingerprint {
   const system = typeof options.system === 'string' ? options.system : ''

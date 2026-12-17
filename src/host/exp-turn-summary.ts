@@ -1175,6 +1175,7 @@ export function createExpTurnSummaryTool(deps: ExpSummaryToolDeps) {
       'and returns the complete Markdown self-summary untruncated. By default selects the latest ended turn.',
       'Use turnIndex for the 1-based ordinal among ended turns, or startSeq+endSeq for an exact log range.',
       'Set runLlm=false to run only Experiment A locally.',
+      'Cache troubleshooting clue: if a step unexpectedly reports a 0% cache hit, inspect adjacent ctxlod:request-prefix log lines and compare the previous request fullHash with the next request prefixHash. Identical hashes prove the upstream bytes did not change (WorkBuddy/upstream cache miss); different hashes pinpoint a local prefix change.',
     ].join(' '),
     host: 'independent',
     isConcurrencySafe: () => false,
