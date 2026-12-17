@@ -84,8 +84,8 @@ describe('LOD2 structured parent input and prompts', () => {
     for (const heading of ['## 刚性约定与约束', '## 阶段总览与用户诉求', '## 分阶段推进脉络', '## 未决事项与遗留问题']) {
       expect(prompt.prompt).toContain(heading)
     }
-    expect(prompt.prompt).toContain('优先从 `**用户**`、`**助手回复**`、`**子代理 (...)**`、`**父代理 (...)**` 与 `### 本轮工作复盘` 中提取真实约定')
-    expect(prompt.prompt).toContain('上述 LOD1 归档可能同时包含正文、`操作索引` 与 `### 本轮工作复盘` 复盘')
+    expect(prompt.prompt).toContain('优先从 `**用户**`、`**助手回复**`、`**子代理 (...)**`、`**父代理 (...)**` 与 `**本轮工作复盘**：` 中提取真实约定')
+    expect(prompt.prompt).toContain('上述 LOD1 归档可能同时包含正文、`操作索引` 与 `**本轮工作复盘**：` 复盘')
     expect(prompt.prompt).not.toContain('<coverage>')
     expect(prompt.prompt).not.toContain('parent_cards')
     expect(prompt.coldPrompt).toContain('以下是待压缩的 2 张已冻结 LOD1 归档')
@@ -116,8 +116,8 @@ describe('LOD2 structured parent input and prompts', () => {
     events[21].data.contentHash = sha256Text('关键结论')
     events[21].data.selfSummaryTokens = estimateTokens('关键结论')
     const parents = collectLod2Parents(events, { targetLevel: 2, sourceSpans: [[10, 12]], parentFoldSeqs: [20] })
-    expect(parents[0]?.text).toContain('### 本轮工作复盘\n\n关键结论')
-    expect(parents[0]?.text.match(/### 本轮工作复盘/g)).toHaveLength(1)
+    expect(parents[0]?.text).toContain('**本轮工作复盘**：\n\n关键结论')
+    expect(parents[0]?.text.split('**本轮工作复盘**：').length - 1).toBe(1)
   })
 })
 

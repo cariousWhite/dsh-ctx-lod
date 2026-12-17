@@ -35,7 +35,7 @@ import {
   lodArtifactFromRecord,
 } from '../core/lod2.js'
 import { formatCardId, nextCardId, parseCardId } from '../core/card-meta.js'
-import type { LodArtifact } from '../types.js'
+import type { LodArtifact, LodArtifactRecord } from '../types.js'
 import { replayBoundary, runHotPrefixSummary } from './hot-prefix.js'
 import { withActiveFoldLock } from './commit.js'
 import {
@@ -45,6 +45,7 @@ import {
   type GuardLogger,
   type SessionGuard,
 } from './guard.js'
+import { discoverForkPeers, inheritForkLodRecords, type ForkLookup } from './fork-inheritance.js'
 
 export interface BakerRoute {
   readonly provider: string
@@ -77,6 +78,8 @@ export interface Lod2BakerOptions {
   readonly appendRecord?: AppendRecord
   /** Session message projections used to replay the exact hot prefix. */
   readonly getProjections?: () => readonly SessionMessageProjection[]
+  /** Live/persisted peers used to inherit pre-cut artifacts and share parent bakes. */
+  readonly forkLookup?: ForkLookup
 }
 
 interface SessionWarehouse {
@@ -323,6 +326,10 @@ export class Lod2Baker {
   private readonly wait: (delayMs: number, signal: AbortSignal) => Promise<void>
   private readonly appendRecord: AppendRecord | undefined
   private readonly getProjections: (() => readonly SessionMessageProjection[]) | undefined
+  private readonly forkLookup: ForkLookup
+  private readonly prepared = new Map<string, Promise<void>>()
+  private readonly forkPeerIds = new Map<string, readonly string[]>()
+  private readonly mirrorJobs = new Map<string, Promise<LodArtifact | undefined>>()
   private readonly cachedBoundaries = new Map<string, number | null>()
   private readonly cacheWaiters = new Map<string, Set<() => void>>()
   private readonly lanes = new Map<string, SessionLane>()
@@ -347,6 +354,7 @@ export class Lod2Baker {
     this.wait = options.wait ?? waitForRetry
     this.appendRecord = options.appendRecord
     this.getProjections = options.getProjections
+    this.forkLookup = options.forkLookup ?? {}
     if (!Number.isSafeInteger(this.maxRetries) || this.maxRetries < 0) {
       throw new RangeError('dsh-ctx-lod: maxRetries must be a non-negative integer')
     }
@@ -367,6 +375,101 @@ export class Lod2Baker {
     this.detachSessionDisposed = ctx.on('session/disposed', (session) => {
       this.cancelSession(String(session.id))
     })
+  }
+
+  /**
+   * One-time idempotent Fork preparation: copy only ancestor artifacts whose
+   * complete source coverage precedes inheritedEventCount, then restore them
+   * into this child's warehouse. No LLM is called.
+   */
+  async prepare(session: Session): Promise<void> {
+    if (this.disposed || session.header?.isSeeded !== true || Number(session.inheritedEventCount ?? 0) <= 0) return
+    if (this.guard !== undefined && !this.guard.isManaged(session)) return
+    const id = String(session.id)
+    let pending = this.prepared.get(id)
+    if (pending === undefined) {
+      pending = this.prepareOnce(session).catch((error: unknown) => {
+        this.logger.warn('dsh-ctx-lod: Fork artifact inheritance failed for ' + id + ': ' + errorMessage(error))
+      })
+      this.prepared.set(id, pending)
+    }
+    await pending
+  }
+
+  private async prepareOnce(session: Session): Promise<void> {
+    const id = String(session.id)
+    const before = await session.readEvents()
+    if (this.disposed) return
+    const peers = await discoverForkPeers(session, before, this.forkLookup)
+    if (peers.length === 0) return
+    const appended = await inheritForkLodRecords(session, before, peers, this.appendRecord)
+    if (this.disposed) return
+    const events = appended > 0 ? await session.readEvents() : before
+    this.forkPeerIds.set(id, peers.map(peer => peer.id).filter(peerId => peerId !== id))
+    const store = this.storeOf(id)
+    for (const artifact of restoredLodArtifacts(events)) {
+      const key = bakerJobKey(id, artifact.level, artifact.parentFoldSeqs ?? [])
+      if (store.byKey.has(key)) continue
+      store.byKey.set(key, artifact)
+      store.artifacts.push(artifact)
+    }
+  }
+
+  /** Find an ancestor's already queued/running bake for exactly this parent set. */
+  private findAncestorBakerJob(childId: string, request: PrebakeRequest): BakerJob | undefined {
+    for (const parentId of this.forkPeerIds.get(childId) ?? []) {
+      const key = bakerJobKey(parentId, request.targetLevel, request.parentFoldSeqs)
+      const job = this.inFlight.get(key)
+      if (job !== undefined) return job
+    }
+    return undefined
+  }
+
+  /**
+   * Subscribe a Fork child to one parent bake. The returned promise shares
+   * the parent's exact in-flight result; only after it succeeds is the same
+   * immutable artifact sidecar mirrored into the child log.
+   */
+  private mirrorAncestorArtifact(
+    child: Session,
+    key: string,
+    parentJob: BakerJob,
+  ): Promise<LodArtifact | undefined> {
+    const existing = this.mirrorJobs.get(key)
+    if (existing !== undefined) return existing
+    const childId = String(child.id)
+    const mirrored = parentJob.promise.then(async (artifact) => {
+      if (artifact === undefined || this.disposed || !this.stores.has(childId)) return undefined
+      if (this.guard !== undefined && !this.guard.isManaged(child)) return undefined
+      const store = this.storeOf(childId)
+      const already = store.byKey.get(key)
+      if (already !== undefined) return already
+      try {
+        const parentEvents = await parentJob.session.readEvents()
+        let record: { type: string; data: unknown } | undefined
+        for (const event of parentEvents) {
+          const candidate = pluginRecordOf(event)
+          if (candidate?.type !== ARTIFACT_RECORD_TYPE) continue
+          const parsed = parseLodArtifactRecord(candidate.data)
+          if (parsed?.id === artifact.id) record = candidate
+        }
+        if (record === undefined) throw new Error('completed parent artifact sidecar is missing')
+        // Keep the validated original payload byte-for-byte (key order and
+        // optional fields included); only the child's envelope seq differs.
+        await safeAppendLodRecord(child, ARTIFACT_RECORD_TYPE, record.data as LodArtifactRecord, this.appendRecord)
+        store.byKey.set(key, artifact)
+        store.artifacts.push(artifact)
+        return artifact
+      } catch (error: unknown) {
+        this.logger.warn('dsh-ctx-lod: could not mirror parent artifact ' + artifact.id + ' to ' + childId + ': ' + errorMessage(error))
+        return undefined
+      }
+    }).catch(() => undefined)
+    const tracked = mirrored.finally(() => {
+      if (this.mirrorJobs.get(key) === tracked) this.mirrorJobs.delete(key)
+    })
+    this.mirrorJobs.set(key, tracked)
+    return tracked
   }
 
   /** Immutable artifacts currently available for a session (including unpersisted memory fallback). */
@@ -446,6 +549,11 @@ export class Lod2Baker {
     if (existingArtifact !== undefined) return Promise.resolve(existingArtifact)
     if (store.cooled.has(key)) return Promise.resolve(undefined)
 
+    // Scenario B: a Fork whose cut precedes this bake mirrors the exact parent
+    // job promise. No second LLM request is queued for the identical parents.
+    const ancestorJob = this.findAncestorBakerJob(sessionId, request)
+    if (ancestorJob !== undefined) return this.mirrorAncestorArtifact(session, key, ancestorJob)
+
     let resolveJob: (artifact: LodArtifact | undefined) => void = () => undefined
     const promise = new Promise<LodArtifact | undefined>((resolve) => { resolveJob = resolve })
     const headerAtEnqueue = headerRouteOf(session)
@@ -509,6 +617,9 @@ export class Lod2Baker {
     this.stores.clear()
     this.cachedBoundaries.clear()
     this.cacheWaiters.clear()
+    this.prepared.clear()
+    this.forkPeerIds.clear()
+    this.mirrorJobs.clear()
   }
 
   private storeOf(sessionId: string): SessionWarehouse {
@@ -725,9 +836,9 @@ export class Lod2Baker {
       if (this.disposed || !surfaceContainsParents(job.session, job.request)) {
         throw new Lod2InputError('pre-bake parents became stale before artifact acceptance')
       }
-      // Allocate the next short Ln-id from the latest append-only log while
-      // holding the per-session fold lock. Existing committed cards and sidecar
-      // reservations are both visible here, so concurrent bakes stay unique.
+      // Allocate the next short Ln-id from committed surface cards plus both
+      // restored and in-memory artifact reservations while holding the
+      // per-session fold lock, so concurrent bakes stay unique.
       const acceptanceEvents = await job.session.readEvents()
       signal.throwIfAborted()
       if (this.disposed || !surfaceContainsParents(job.session, job.request)) {
@@ -737,7 +848,10 @@ export class Lod2Baker {
       const storeForIds = this.storeOf(String(job.session.id))
       const allocatedOrdinal = parseCardId(cardId)?.ordinal ?? 0
       let maxPriorOrdinal = 0
-      for (const prior of storeForIds.artifacts) {
+      // maxCardOrdinal counts only surface-committed folds. Higher-LOD
+      // artifact sidecars still carry an id reserved at acceptance time, so
+      // include both memory and restored immutable artifacts here.
+      for (const prior of [...storeForIds.artifacts, ...restoredLodArtifacts(acceptanceEvents)]) {
         const parsed = parseCardId(prior.cardId)
         if (parsed !== undefined && parsed.level === job.request.targetLevel && parsed.ordinal > maxPriorOrdinal) {
           maxPriorOrdinal = parsed.ordinal

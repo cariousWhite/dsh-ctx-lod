@@ -9,6 +9,8 @@ import { createRecallTool } from '../src/host/recall.js'
 import { normalizeSourceSpans, type Span } from '../src/core/spans.js'
 import type { PrebakeRequest, SolverRules } from '../src/core/solver.js'
 import type { LodArtifact } from '../src/types.js'
+import { estimateTokens } from '../src/core/tokens.js'
+import { buildDescendantRanges } from '../src/core/lod2.js'
 import {
   appendAssistantMessage,
   appendToolCall,
@@ -193,7 +195,7 @@ describe('Orchestrator', () => {
     orchestrator.dispose()
   })
 
-  it('protects the open turn, fork first turn, and [From-Agent] turn; closed turns are no longer tail-pinned', async () => {
+  it('protects open/[From-Agent] turns and only delegated-subagent Fork first turns; human Fork first turn folds', async () => {
     const open = await managedSession('orchestrator-open')
     appendRichTurn(open.session, 1, 4000)
     const openTurnStart = Number(open.session.append('turn/start', { turn: 2 }).seq)
@@ -241,7 +243,7 @@ describe('Orchestrator', () => {
     fork.session.append('turn/start', { turn: 3 })
     const forkView = new Proxy(fork.session, {
       get(target, property, receiver) {
-        if (property === 'header') return { ...target.header, isSeeded: true, origin: 'subagent' }
+        if (property === 'header') return { ...target.header, isSeeded: true, origin: 'subagent', delegationDepth: 1 }
         if (property === 'inheritedEventCount') return inheritedEventCount
         const value = Reflect.get(target, property, receiver)
         return typeof value === 'function' ? value.bind(target) : value
@@ -256,7 +258,71 @@ describe('Orchestrator', () => {
     expect((forkFolds[0] as any).data.source.coveredMaxSeq).toBeLessThan(inheritedEventCount)
     expect((forkFolds[0] as any).data.source.coveredMinSeq).toBeLessThan(inheritedEventCount)
     forkOrchestrator.dispose()
+
+    const humanFork = await managedSession('orchestrator-human-fork')
+    appendRichTurn(humanFork.session, 1, 4000)
+    const humanInherited = Number(humanFork.session.seq)
+    appendRichTurn(humanFork.session, 2, 4000)
+    humanFork.session.append('turn/start', { turn: 3 })
+    const humanView = new Proxy(humanFork.session, {
+      get(target, property, receiver) {
+        if (property === 'header') return { ...target.header, isSeeded: true, origin: 'user', delegationDepth: 0 }
+        if (property === 'inheritedEventCount') return humanInherited
+        const value = Reflect.get(target, property, receiver)
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    }) as Session
+    const humanHarness = createHarness()
+    const humanOrchestrator = makeOrchestrator(humanHarness.ctx, humanFork.guard)
+    humanOrchestrator.attach(humanHarness.ctx)
+    await humanHarness.preStep(humanView)
+    await humanHarness.preStep(humanView)
+    const humanFoldSources = (await humanFork.session.readEvents())
+      .map((event: any) => event.data?.source)
+      .filter((source: any) => source?.kind === 'ctxlod-lod1')
+    expect(humanFoldSources).toHaveLength(2)
+    expect(humanFoldSources.some((source: any) => source.coveredMaxSeq >= humanInherited)).toBe(true)
+    humanOrchestrator.dispose()
   })
+
+  it('assigns same-batch L1 ids in ascending surface order and keeps LOD2 descendant ranges truthful', async () => {
+    const { session, guard } = await managedSession('orchestrator-surface-order')
+    for (let turn = 1; turn <= 3; turn += 1) appendRichTurn(session, turn, 4000)
+    session.append('turn/start', { turn: 4 })
+    const harness = createHarness()
+    const orchestrator = makeOrchestrator(harness.ctx, guard, {
+      solverRules: { ...RULES, lod0PrebakeTokens: 1_000_000 },
+    })
+    orchestrator.attach(harness.ctx)
+    try {
+      await harness.preStep(session)
+      const events: any[] = await session.readEvents()
+      const surfaceCards = session.surface.nodes
+        .map(seq => events[Number(seq)])
+        .filter(event => event?.data?.source?.kind === 'ctxlod-lod1')
+      expect(surfaceCards.map(event => event.data.source.cardId)).toEqual(['L1-1', 'L1-2', 'L1-3'])
+      expect(surfaceCards.map(event => event.data.source.coveredMinSeq))
+        .toEqual([...surfaceCards.map(event => event.data.source.coveredMinSeq)].sort((a, b) => a - b))
+      for (const event of surfaceCards) {
+        const source = event.data.source
+        const text = event.data.content[0].text
+        expect(text.startsWith('LOD1级归档，id：' + source.cardId + '\n')).toBe(true)
+        expect(source.cardTokens).toBe(estimateTokens(text))
+      }
+      // Higher-LOD range labels use the same ascending first/last surface ids.
+      const parents = surfaceCards.map(event => ({
+        seq: Number(event.seq), level: 1, cardId: event.data.source.cardId, text: event.data.content[0].text,
+        sourceSpans: event.data.source.sourceSpans, rawTokens: event.data.source.rawTokens,
+        mediaRefs: event.data.source.mediaRefs, skills: event.data.source.skills, files: event.data.source.files,
+      }))
+      expect(buildDescendantRanges(2, parents as any)).toEqual([
+        { level: 1, firstId: 'L1-1', lastId: 'L1-3' },
+      ])
+    } finally {
+      orchestrator.dispose()
+    }
+  })
+
 
   it('pins a block after two real ctx_recall hits and folds it when only hit once', async () => {
     const pinned = await managedSession('orchestrator-heat-pin')

@@ -205,7 +205,8 @@ describe('real-device regressions: mid-turn formal folds never belong to the clo
       const bricks = restoredLod1Bricks(events)
       expect(bricks).toHaveLength(1)
       const brick = bricks[0] as Lod1BrickRecord
-      expect(brick.cardId).toBe('L1-5')
+      expect(brick.cardId).toBeUndefined()
+      expect(brick.text.startsWith('LOD1级归档，id：未分配\n')).toBe(true)
       expect(brick.turnStartSeq).toBe(turn5Start)
       expect(brick.turnEndSeq).toBe(turn5End)
 

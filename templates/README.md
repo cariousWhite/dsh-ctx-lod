@@ -16,7 +16,7 @@ These UTF-8 (no BOM) text files are the editable, persistent prompt/format templ
   `closing-heading-*.txt`, `closing-open.md`, `closing-ended-single.md`, `closing-ended-tail.md`).
 - `lod2-summary.md`: unified four-section Markdown LOD2+ storyline prompt targeting short ids.
   Placeholders: `{{firstTargetCardId}}`, `{{lastTargetCardId}}`, `{{targetCount}}`, `{{parentLevel}}`, `{{targetLevel}}`, `{{recursiveDirectiveRule}}`, `{{sourceSynthesisHint}}`.
-  Discipline #3 now filters the generated Markdown headers / `操作索引` / `### 本轮工作复盘` / `### 归档索引`, never old XML tags.
+  Discipline #3 now filters the generated Markdown headers / `操作索引` / `**本轮工作复盘**：` / `### 归档索引`, never old XML tags.
 - `lod2-slots/`: dynamic Markdown slot fragments + minimal cold-start data wrapper:
   - `recursive-directive-lod2.txt`, `recursive-directive-recursive.txt` (extract from natural Markdown labels; preserve parent `### 刚性约定与约束`)
   - `source-synthesis-lod2.txt`, `source-synthesis-recursive.txt`

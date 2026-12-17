@@ -339,9 +339,9 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       }
       const summary = [...restoredTurnSummaries(events).values()][0]!
       expect(summary.summaryMarkdown).toBe([
-        '### 本轮工作复盘 · 阶段 1\n\n' + segA,
-        '### 本轮工作复盘 · 阶段 2\n\n' + segB,
-        '### 尾段收口\n\n' + tail,
+        '**本轮工作复盘 · 阶段 1**：\n\n' + segA,
+        '**本轮工作复盘 · 阶段 2**：\n\n' + segB,
+        '**尾段收口**：\n\n' + tail,
       ].join('\n\n'))
       expect(summary.turnStartSeq).toBe(1)
       expect(summary.turnEndSeq).toBe(Number(turnEnd.seq))
@@ -393,11 +393,11 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
     const summary = [...summaries.values()][0]!
     expect(summary.turnStartSeq).toBe(turnStartSeq)
     expect(summary.turnEndSeq).toBe(Number(turnEnd.seq))
-    expect(summary.summaryMarkdown).toBe('### 本轮工作复盘 · 阶段 1\n\n' + SEGMENT_MD)
+    expect(summary.summaryMarkdown).toBe('**本轮工作复盘 · 阶段 1**：\n\n' + SEGMENT_MD)
     expect(segmentEndSeq).toBeGreaterThan(0)
     const view = buildLod1BrickView(bricks[0]!, summary)
     expect(view.status).toBe('ready')
-    expect(view.effectiveText).toContain('### 本轮工作复盘 · 阶段 1\n\n' + SEGMENT_MD)
+    expect(view.effectiveText).toContain('**本轮工作复盘 · 阶段 1**：\n\n' + SEGMENT_MD)
     expect(view.effectiveText).toContain('SEGMENT_A_MARKDOWN')
     // Front never replaced the just-ended turn before LOD0 reaches its M0.
     expect(events.some(event => (event.data as any)?.source?.kind === 'ctxlod-lod1')).toBe(false)
@@ -421,8 +421,8 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       expect(card.data.content[0].text).toContain('SUPER_USER_INPUT_MARKER')
       expect(card.data.content[0].text).toContain('FINAL_REPLY_LIGHT')
       expect(card.data.content[0].text).toContain('SEGMENT_A_MARKDOWN')
-      expect(card.data.content[0].text).toContain('### 本轮工作复盘 · 阶段 1\n\n' + SEGMENT_MD)
-      expect(card.data.content[0].text.indexOf('### 本轮工作复盘')).toBeLessThan(card.data.content[0].text.indexOf('**助手回复**：'))
+      expect(card.data.content[0].text).toContain('**本轮工作复盘 · 阶段 1**：\n\n' + SEGMENT_MD)
+      expect(card.data.content[0].text.indexOf('**本轮工作复盘**：')).toBeLessThan(card.data.content[0].text.indexOf('**助手回复**：'))
       expect(session.surface.nodes.length).toBe(1)
       expect(Number(session.surface.nodes[0])).toBe(Number(card.seq))
       expect(fake.calls).toHaveLength(1)
@@ -472,8 +472,8 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
     expect(bricks[0]!.lastAssistantSeq).toBe(Number(finalAssistant.seq))
     const summary = [...restoredTurnSummaries(events).values()][0]!
     expect(summary.summaryMarkdown).toBe([
-      '### 本轮工作复盘 · 阶段 1\n\n' + SEGMENT_MD,
-      '### 尾段收口\n\n' + TAIL_MD,
+      '**本轮工作复盘 · 阶段 1**：\n\n' + SEGMENT_MD,
+      '**尾段收口**：\n\n' + TAIL_MD,
     ].join('\n\n'))
     expect(summary.selfSummaryTokens).toBe(estimateTokens(summary.summaryMarkdown))
     const view = buildLod1BrickView(bricks[0]!, summary)

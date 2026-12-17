@@ -48,6 +48,7 @@ import { backoffDelayMs, waitForRetry } from './baker.js'
 import { safeAppendLodRecord, type AppendRecord, type GuardLogger, type SessionGuard } from './guard.js'
 import { runHotPrefixSummary } from './hot-prefix.js'
 import { DEFAULT_SOLVER_RULES } from '../core/solver.js'
+import { discoverForkPeers, inheritForkLodRecords, type ForkLookup, type ForkPeer } from './fork-inheritance.js'
 
 export interface Lod1SegmentReplacement {
   readonly key: string
@@ -67,6 +68,8 @@ export interface Lod1SegmentReplacement {
 }
 
 export interface Lod1BrickSource {
+  /** One-time Fork inheritance/subscription preparation before reading views. */
+  prepare?(session: Session): Promise<void>
   list(session: Session, events: readonly SessionEvent[]): readonly Lod1BrickView[]
   /** Ready intra-turn segment bricks for the currently open turn, not yet on surface. */
   listReadySegments?(session: Session, events: readonly SessionEvent[]): readonly Lod1SegmentReplacement[]
@@ -88,6 +91,8 @@ export interface TurnSummarizerOptions {
   readonly wait?: (delayMs: number, signal: AbortSignal) => Promise<void>
   readonly now?: () => number
   readonly appendRecord?: AppendRecord
+  /** Live/persisted peers used to inherit pre-cut sidecars on a seeded Fork. */
+  readonly forkLookup?: ForkLookup
 }
 
 export const DEFAULT_TURN_SUMMARY_MAX_RETRIES = 1
@@ -100,12 +105,29 @@ interface MutableBrick {
   status: TurnSummaryStatus
   summaryMarkdown?: string
   summaryRecord?: TurnSummaryRecord
+  /** Parent job this inherited pending brick subscribes to (never a second call). */
+  waitingOnParentJob?: string
 }
 
 interface MutableSegment {
   record: TurnSegmentRecord
   completion?: Promise<void>
   resolveCompletion?: () => void
+  waitingOnParentJob?: string
+}
+
+interface BrickFollower {
+  readonly key: string
+  readonly session: Session
+  readonly state: FactoryState
+  readonly brick: MutableBrick
+}
+
+interface SegmentFollower {
+  readonly key: string
+  readonly session: Session
+  readonly state: FactoryState
+  readonly segment: MutableSegment
 }
 
 interface BrickSummaryJob {
@@ -115,6 +137,7 @@ interface BrickSummaryJob {
   readonly brick: MutableBrick
   readonly controller: AbortController
   attempts: number
+  readonly followers?: BrickFollower[]
 }
 
 interface SegmentSummaryJob {
@@ -125,6 +148,7 @@ interface SegmentSummaryJob {
   readonly record: TurnSegmentRecord
   readonly controller: AbortController
   attempts: number
+  readonly followers?: SegmentFollower[]
 }
 
 type SummaryJob = BrickSummaryJob | SegmentSummaryJob
@@ -312,6 +336,11 @@ export class TurnSummarizer implements Lod1BrickSource {
   private readonly handledEnds = new Map<string, Set<number>>()
   private readonly inProgressEnds = new Set<string>()
   private readonly eventChains = new Map<string, Promise<void>>()
+  private readonly forkLookup: ForkLookup
+  /** One idempotent prepare promise per session. */
+  private readonly prepared = new Map<string, Promise<void>>()
+  /** Source peer ids discovered for a seeded child. */
+  private readonly forkPeerIds = new Map<string, readonly string[]>()
   private readonly listeners: (() => void)[] = []
   private disposed = false
 
@@ -330,6 +359,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     this.wait = options.wait ?? waitForRetry
     this.now = options.now ?? (() => performance.now())
     this.appendRecord = options.appendRecord
+    this.forkLookup = options.forkLookup ?? {}
     if (!finiteNonNegative(this.thresholdTokens)) {
       throw new RangeError('dsh-ctx-lod: turnSummaryThresholdTokens must be finite and non-negative')
     }
@@ -379,6 +409,123 @@ export class TurnSummarizer implements Lod1BrickSource {
     this.eventChains.set(id, next)
   }
 
+  /**
+   * One-time, idempotent Fork preparation. Copies only pre-cut sidecars,
+   * restores memory factories, and subscribes inherited pending bricks/segments
+   * to their parent's existing in-flight Promise instead of re-running an LLM.
+   */
+  async prepare(session: Session): Promise<void> {
+    if (this.disposed || !this.guard.isManaged(session)) return
+    if (session.header?.isSeeded !== true || Number(session.inheritedEventCount ?? 0) <= 0) return
+    const id = String(session.id)
+    let pending = this.prepared.get(id)
+    if (pending === undefined) {
+      pending = this.prepareOnce(session).catch((error: unknown) => {
+        this.warn('Fork inheritance prepare failed for ' + id + ': ' + errorMessage(error))
+      })
+      this.prepared.set(id, pending)
+    }
+    await pending
+  }
+
+  private async prepareOnce(session: Session): Promise<void> {
+    const id = String(session.id)
+    const before = await session.readEvents()
+    if (this.disposed) return
+    const peers = await discoverForkPeers(session, before, this.forkLookup)
+    if (peers.length === 0) {
+      this.mergePersisted(this.stateOf(id), before)
+      return
+    }
+    const appended = await inheritForkLodRecords(session, before, peers, this.appendRecord)
+    if (this.disposed) return
+    const events = appended > 0 ? await session.readEvents() : before
+    const ids = peers.map(peer => peer.id).filter(peerId => peerId !== id)
+    this.forkPeerIds.set(id, ids)
+    const state = this.stateOf(id)
+    this.mergePersisted(state, events)
+    await this.ensureParentFactoryJobs(peers)
+    if (this.disposed) return
+    // A fast parent job may finish while we are awaiting the ensure pass. Pick
+    // up any newly persisted pre-cut sidecars before attaching followers.
+    const beforeFollow = await session.readEvents()
+    const lateAppended = await inheritForkLodRecords(session, beforeFollow, peers, this.appendRecord)
+    if (this.disposed) return
+    if (lateAppended > 0) this.mergePersisted(state, await session.readEvents())
+    for (const brick of state.bricks.values()) {
+      if (brick.status !== 'pending' || brick.record.turnSummaryStatus !== 'pending') continue
+      this.followParentBrickJob(state, session, brick)
+    }
+    for (const segment of state.segments.values()) {
+      if (segment.record.status !== 'pending') continue
+      this.followParentSegmentJob(state, session, segment)
+    }
+  }
+
+  /** Make sure a live parent has actually enqueued its resumable pending jobs. */
+  private async ensureParentFactoryJobs(peers: readonly ForkPeer[]): Promise<void> {
+    for (const peer of peers) {
+      const parent = peer.session
+      if (parent === undefined) continue
+      const parentId = peer.id
+      let events: readonly SessionEvent[]
+      try { events = await parent.readEvents() } catch { continue }
+      if (this.disposed) return
+      const state = this.stateOf(parentId)
+      this.mergePersisted(state, events)
+      for (const brick of state.bricks.values()) {
+        if (brick.status === 'pending' && brick.record.needsTurnSummary
+          && turnEndCompletedAt(events, brick.record.turnEndSeq)) {
+          this.enqueueSummary(state, parentId, parent, brick)
+        }
+      }
+      for (const segment of state.segments.values()) {
+        if (segment.record.status === 'pending') this.enqueueSegmentJob(state, parent, segment)
+      }
+    }
+  }
+
+  private followParentBrickJob(state: FactoryState, session: Session, brick: MutableBrick): boolean {
+    const childId = String(session.id)
+    const suffix = turnKey(brick.record.turnStartSeq, brick.record.turnEndSeq)
+    if (brick.waitingOnParentJob !== undefined) {
+      const waiting = this.jobs.get(brick.waitingOnParentJob)
+      if (waiting?.kind === 'brick') return true
+      brick.waitingOnParentJob = undefined
+    }
+    for (const parentId of this.forkPeerIds.get(childId) ?? []) {
+      const key = 'brick:' + parentId + ':' + suffix
+      const job = this.jobs.get(key)
+      if (job?.kind !== 'brick') continue
+      const follower: BrickFollower = { key: 'brick:' + childId + ':' + suffix, session, state, brick }
+      if (!job.followers?.some(item => item.key === follower.key)) job.followers?.push(follower)
+      brick.waitingOnParentJob = key
+      return true
+    }
+    return false
+  }
+
+  private followParentSegmentJob(state: FactoryState, session: Session, segment: MutableSegment): boolean {
+    const childId = String(session.id)
+    const record = segment.record
+    const suffix = segmentKey(record.turnStartSeq, record.segmentStartSeq, record.segmentEndSeq)
+    if (segment.waitingOnParentJob !== undefined) {
+      const waiting = this.jobs.get(segment.waitingOnParentJob)
+      if (waiting?.kind === 'segment') return true
+      segment.waitingOnParentJob = undefined
+    }
+    for (const parentId of this.forkPeerIds.get(childId) ?? []) {
+      const key = 'segment:' + parentId + ':' + suffix
+      const job = this.jobs.get(key)
+      if (job?.kind !== 'segment') continue
+      const follower: SegmentFollower = { key: 'segment:' + childId + ':' + suffix, session, state, segment }
+      if (!job.followers?.some(item => item.key === follower.key)) job.followers?.push(follower)
+      segment.waitingOnParentJob = key
+      return true
+    }
+    return false
+  }
+
   dispose(): void {
     if (this.disposed) return
     this.disposed = true
@@ -394,6 +541,8 @@ export class TurnSummarizer implements Lod1BrickSource {
     this.handledEnds.clear()
     this.inProgressEnds.clear()
     this.eventChains.clear()
+    this.prepared.clear()
+    this.forkPeerIds.clear()
   }
 
   private warn(message: string): void {
@@ -611,7 +760,7 @@ export class TurnSummarizer implements Lod1BrickSource {
       const surfaceNodes = turnSurfaceNodes(events, surface.nodes.map(Number), range.startSeq, range.endSeq)
       if (surfaceNodes.length === 0) return
       const plan = planFoldSpan({ events, surfaceNodes }, 0, surfaceNodes.length - 1)
-      const card = renderLod1Card({ events, plan, configHash: this.configHash })
+      const card = renderLod1Card({ events, plan, configHash: this.configHash, cardId: null })
       const measurement = measureTurnNonBodyTokens(events, range.startSeq, range.endSeq)
       const needsTurnSummary = measurement.nonBodyTokens > this.thresholdTokens
       const record: Lod1BrickRecord = {
@@ -628,9 +777,8 @@ export class TurnSummarizer implements Lod1BrickSource {
         text: card.text,
         sourceSpans: normalizeSourceSpans(card.source.sourceSpans).map(span => [span[0], span[1]] as [number, number]),
         configHash: this.configHash,
-        ...(card.source.kind === 'ctxlod-segment' || card.source.cardId === undefined
-          ? {}
-          : { cardId: card.source.cardId }),
+        // A background brick is deliberately unnumbered: L1-N is allocated
+        // from the committed surface order only at atomic fold time.
         mediaRefs: card.source.mediaRefs ?? [],
         skills: card.source.skills ?? [],
         files: card.source.files ?? [],
@@ -696,7 +844,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     const surfaceNodes = turnSurfaceNodes(events, surface.nodes.map(Number), range.startSeq, range.endSeq)
     if (surfaceNodes.length === 0) return
     const plan = planFoldSpan({ events, surfaceNodes }, 0, surfaceNodes.length - 1)
-    const card = renderLod1Card({ events, plan, configHash: this.configHash })
+    const card = renderLod1Card({ events, plan, configHash: this.configHash, cardId: null })
     if (card.source.kind === 'ctxlod-segment') throw new Error('super-turn closure requires a formal LOD1 render')
     const source = card.source
     const measurement = measureTurnNonBodyTokens(events, range.startSeq, range.endSeq)
@@ -714,7 +862,7 @@ export class TurnSummarizer implements Lod1BrickSource {
       text: card.text,
       sourceSpans: normalizeSourceSpans(source.sourceSpans).map(span => [span[0], span[1]] as [number, number]),
       configHash: this.configHash,
-      ...(source.cardId === undefined ? {} : { cardId: source.cardId }),
+      // Unnumbered brick; final L1-N is stamped during surface commit.
       mediaRefs: source.mediaRefs ?? [],
       skills: source.skills ?? [],
       files: source.files ?? [],
@@ -869,7 +1017,14 @@ export class TurnSummarizer implements Lod1BrickSource {
       if (brick.status === 'pending' && brick.summaryRecord === undefined && brick.record.needsTurnSummary
         && turnEndCompletedAt(events, turnEndSeq)) {
         const jobKey = 'brick:' + sessionId + ':' + key
-        if (!this.jobs.has(jobKey)) this.enqueueSummary(state, sessionId, session, brick)
+        const waiting = brick.waitingOnParentJob === undefined
+          ? undefined
+          : this.jobs.get(brick.waitingOnParentJob)
+        if (waiting?.kind === 'brick') {
+          // Shared single-flight: the parent job will mirror its summary here.
+        } else if (!this.jobs.has(jobKey) && !this.followParentBrickJob(state, session, brick)) {
+          this.enqueueSummary(state, sessionId, session, brick)
+        }
       }
       const view = buildLod1BrickView(brick.record, brick.summaryRecord)
       views.push(brick.summaryRecord === undefined && view.status !== brick.status
@@ -926,6 +1081,7 @@ export class TurnSummarizer implements Lod1BrickSource {
       brick,
       controller: new AbortController(),
       attempts: 0,
+      followers: [],
     }
     this.jobs.set(jobKey, job)
     state.queue.push(job)
@@ -945,6 +1101,7 @@ export class TurnSummarizer implements Lod1BrickSource {
       record,
       controller: new AbortController(),
       attempts: 0,
+      followers: [],
     }
     this.jobs.set(jobKey, job)
     state.queue.push(job)
@@ -960,6 +1117,7 @@ export class TurnSummarizer implements Lod1BrickSource {
         this.warn('turn summary worker failed: ' + errorMessage(error))
       })
       .finally(() => {
+        this.failWaitingFollowers(job)
         this.jobs.delete(job.key)
         if (job.kind === 'segment') job.segment.resolveCompletion?.()
         if (state.active === job) state.active = undefined
@@ -974,8 +1132,13 @@ export class TurnSummarizer implements Lod1BrickSource {
       if (this.disposed || state.cancelled || signal.aborted) return
       job.attempts += 1
       try {
-        if (job.kind === 'brick') await this.summarizeBrickOnce(job, signal)
-        else await this.summarizeSegmentOnce(job, signal)
+        if (job.kind === 'brick') {
+          await this.summarizeBrickOnce(job, signal)
+          await this.mirrorBrickFollowers(job)
+        } else {
+          await this.summarizeSegmentOnce(job, signal)
+          await this.mirrorSegmentFollowers(job)
+        }
         return
       } catch (error: unknown) {
         if (this.disposed || state.cancelled || signal.aborted) return
@@ -1116,17 +1279,75 @@ export class TurnSummarizer implements Lod1BrickSource {
     job.segment.record = updated
   }
 
+  /**
+   * Fan a completed parent brick summary out to subscribed Fork children.
+   * This is the only write: one shared LLM request, independent child logs.
+   */
+  private async mirrorBrickFollowers(job: BrickSummaryJob): Promise<void> {
+    const summary = job.brick.summaryRecord
+    if (summary === undefined) return
+    for (const follower of job.followers ?? []) {
+      if (this.disposed || follower.state.cancelled) continue
+      try {
+        await safeAppendLodRecord(follower.session, TURN_SUMMARY_RECORD_TYPE, summary, this.appendRecord)
+        follower.brick.summaryRecord = summary
+        follower.brick.summaryMarkdown = summary.summaryMarkdown
+        follower.brick.status = 'ready'
+        follower.brick.waitingOnParentJob = undefined
+      } catch (error: unknown) {
+        follower.brick.status = 'failed'
+        follower.brick.waitingOnParentJob = undefined
+        this.warn('could not mirror inherited turn-summary to ' + follower.key + ': ' + errorMessage(error))
+      }
+    }
+  }
+
+  /** Mirror a completed parent interim-summary segment into subscribed children. */
+  private async mirrorSegmentFollowers(job: SegmentSummaryJob): Promise<void> {
+    const updated = job.segment.record
+    if (updated.status !== 'ready') return
+    for (const follower of job.followers ?? []) {
+      if (this.disposed || follower.state.cancelled) continue
+      try {
+        await safeAppendLodRecord(follower.session, TURN_SEGMENT_RECORD_TYPE, updated, this.appendRecord)
+        follower.segment.record = updated
+        follower.segment.waitingOnParentJob = undefined
+      } catch (error: unknown) {
+        follower.segment.waitingOnParentJob = undefined
+        this.warn('could not mirror inherited turn-segment to ' + follower.key + ': ' + errorMessage(error))
+      }
+    }
+  }
+
+  /** A failed/aborted parent job must never leave a child waiting forever. */
+  private failWaitingFollowers(job: SummaryJob): void {
+    if (job.kind === 'brick') {
+      for (const follower of job.followers ?? []) {
+        if (follower.brick.waitingOnParentJob !== job.key) continue
+        follower.brick.waitingOnParentJob = undefined
+        if (follower.brick.status === 'pending') follower.brick.status = 'failed'
+      }
+    } else {
+      for (const follower of job.followers ?? []) {
+        if (follower.segment.waitingOnParentJob !== job.key) continue
+        follower.segment.waitingOnParentJob = undefined
+      }
+    }
+  }
+
   private cancelSession(sessionId: string): void {
     const state = this.states.get(sessionId)
     if (state === undefined) return
     state.cancelled = true
     this.states.delete(sessionId)
     for (const job of state.queue.splice(0)) {
+      this.failWaitingFollowers(job)
       job.controller.abort(new Error('dsh-ctx-lod: session disposed'))
       this.jobs.delete(job.key)
       if (job.kind === 'segment') job.segment.resolveCompletion?.()
     }
     if (state.active !== undefined) {
+      this.failWaitingFollowers(state.active)
       state.active.controller.abort(new Error('dsh-ctx-lod: session disposed'))
       this.jobs.delete(state.active.key)
       if (state.active.kind === 'segment') state.active.segment.resolveCompletion?.()

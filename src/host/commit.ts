@@ -21,7 +21,7 @@ import {
   type LodMediaRef,
   type LodSkillRef,
 } from '../types.js'
-import { renderLod1Card } from '../core/lod1.js'
+import { renderLod1Card, withLod1CardId } from '../core/lod1.js'
 import { collectLod1Anchors } from '../core/lod2.js'
 import { buildMediaRegistry, nextCardId, normalizeCardId, normalizeFileRefs, normalizeMediaRefs, normalizeSkillRefs } from '../core/card-meta.js'
 import { estimateTokens } from '../core/tokens.js'
@@ -63,6 +63,8 @@ export interface CommitLod1FoldOptions {
   readonly startIndex: number
   readonly endIndex: number
   readonly configHash: string
+  /** Commit-order L1 id allocated by the batch for a formal surface fold. */
+  readonly cardId?: string
   /** Prebuilt per-turn brick bytes; committed verbatim even when a summary was attached. */
   readonly prebuilt?: {
     readonly text: string
@@ -280,89 +282,107 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
     let rawTokens: number
     let hasTurnSummary: boolean
     let source: LodOwnSource
-    if (options.prebuilt === undefined) {
-      const card = renderLod1Card({ events, plan, configHash })
-      text = card.text
-      rawTokens = card.source.rawTokens
-      hasTurnSummary = card.source.hasTurnSummary === true
-      source = card.source
+    let prebuilt: NonNullable<CommitLod1FoldOptions['prebuilt']> | undefined = options.prebuilt
+    if (prebuilt === undefined) {
+      // Render an unnumbered deterministic brick first; the final L1-N is
+      // stamped only below, at the same synchronous append that puts it on the
+      // model-visible surface.
+      const card = renderLod1Card({ events, plan, configHash, cardId: null })
+      if (card.source.kind === 'ctxlod-segment') throw new FoldConflictError('direct LOD1 fold rendered an interim segment')
+      prebuilt = {
+        text: card.text,
+        rawTokens: card.source.rawTokens,
+        ...(card.source.hasTurnSummary === true ? { hasTurnSummary: true } : {}),
+        ...(card.source.mediaRefs === undefined ? {} : { mediaRefs: card.source.mediaRefs }),
+        ...(card.source.skills === undefined ? {} : { skills: card.source.skills }),
+        ...(card.source.files === undefined ? {} : { files: card.source.files }),
+      }
+    }
+    if (typeof prebuilt.text !== 'string' || prebuilt.text.trim().length === 0) {
+      throw new FoldConflictError('prebuilt LOD1 card text must be a non-empty string')
+    }
+    if (!finiteNonNegative(prebuilt.rawTokens)) {
+      throw new FoldConflictError('prebuilt LOD1 rawTokens must be non-negative')
+    }
+    rawTokens = prebuilt.rawTokens
+    hasTurnSummary = prebuilt.hasTurnSummary === true
+    if (prebuilt.cardId !== undefined && normalizeCardId(prebuilt.cardId) === undefined) {
+      throw new FoldConflictError('prebuilt LOD1 cardId must match L1-{n}')
+    }
+    // Explicit cardId is a commit-order allocation made by the orchestrator.
+    // Legacy background bricks' reserved cardId is never forwarded here.
+    const explicitCardId = options.cardId
+    if (explicitCardId !== undefined && normalizeCardId(explicitCardId) === undefined) {
+      throw new FoldConflictError('LOD1 commit cardId must match L1-{n}')
+    }
+    const requestedCardId = normalizeCardId(explicitCardId) ?? normalizeCardId(prebuilt.cardId)
+    const anchors = collectLod1Anchors(events, plan.sourceSpans)
+    const registry = buildMediaRegistry(events)
+    const fallbackMedia: LodMediaRef[] = []
+    for (const image of anchors.images) {
+      const ref = registry.byAttachment.get(image.attachmentId)
+      if (ref !== undefined) fallbackMedia.push({ ...ref })
+    }
+    const mediaRefs = prebuilt.mediaRefs === undefined ? fallbackMedia : normalizeMediaRefs(prebuilt.mediaRefs)
+    const skills = prebuilt.skills === undefined
+      ? anchors.skills.map(skill => ({ seq: skill.seq, name: skill.name }))
+      : normalizeSkillRefs(prebuilt.skills)
+    const files = prebuilt.files === undefined
+      ? anchors.files.map(file => ({ seq: file.seq, path: file.path }))
+      : normalizeFileRefs(prebuilt.files)
+    if (prebuilt.segmentId !== undefined) {
+      const segmentId = prebuilt.segmentId.trim()
+      if (segmentId.length === 0) throw new FoldConflictError('prebuilt segmentId must be a non-empty string')
+      text = prebuilt.text
+      source = {
+        kind: 'ctxlod-segment',
+        form: 'notice',
+        summary: 'ctxlod LOD1 interim segment ' + segmentId + ' seq '
+          + String(plan.coveredMinSeq) + '-' + String(plan.coveredMaxSeq),
+        schemaVersion: 1,
+        configHash,
+        segmentId,
+        level: 1,
+        stage: 'in-turn-segment',
+        ...(prebuilt.turnStartSeq === undefined
+          ? {}
+          : { turnStartSeq: prebuilt.turnStartSeq }),
+        coveredMinSeq: plan.coveredMinSeq,
+        coveredMaxSeq: plan.coveredMaxSeq,
+        sourceSpans: plan.sourceSpans.map(([start, end]) => [start, end] as [number, number]),
+        mediaRefs,
+        skills,
+        files,
+        rawTokens,
+        cardTokens: estimateTokens(text),
+        nodeCount: plan.nodeCount,
+        ...(hasTurnSummary ? { hasTurnSummary: true } : {}),
+      }
     } else {
-      if (typeof options.prebuilt.text !== 'string' || options.prebuilt.text.trim().length === 0) {
-        throw new FoldConflictError('prebuilt LOD1 card text must be a non-empty string')
-      }
-      if (!finiteNonNegative(options.prebuilt.rawTokens)) {
-        throw new FoldConflictError('prebuilt LOD1 rawTokens must be non-negative')
-      }
-      text = options.prebuilt.text
-      rawTokens = options.prebuilt.rawTokens
-      hasTurnSummary = options.prebuilt.hasTurnSummary === true
-      if (options.prebuilt.cardId !== undefined && normalizeCardId(options.prebuilt.cardId) === undefined) {
-        throw new FoldConflictError('prebuilt LOD1 cardId must match L1-{n}')
-      }
-      const cardId = normalizeCardId(options.prebuilt.cardId) ?? nextCardId(events, 1)
-      const anchors = collectLod1Anchors(events, plan.sourceSpans)
-      const registry = buildMediaRegistry(events)
-      const fallbackMedia: LodMediaRef[] = []
-      for (const image of anchors.images) {
-        const ref = registry.byAttachment.get(image.attachmentId)
-        if (ref !== undefined) fallbackMedia.push({ ...ref })
-      }
-      const mediaRefs = options.prebuilt.mediaRefs === undefined ? fallbackMedia : normalizeMediaRefs(options.prebuilt.mediaRefs)
-      const skills = options.prebuilt.skills === undefined
-        ? anchors.skills.map(skill => ({ seq: skill.seq, name: skill.name }))
-        : normalizeSkillRefs(options.prebuilt.skills)
-      const files = options.prebuilt.files === undefined
-        ? anchors.files.map(file => ({ seq: file.seq, path: file.path }))
-        : normalizeFileRefs(options.prebuilt.files)
-      if (options.prebuilt.segmentId !== undefined) {
-        const segmentId = options.prebuilt.segmentId.trim()
-        if (segmentId.length === 0) throw new FoldConflictError('prebuilt segmentId must be a non-empty string')
-        source = {
-          kind: 'ctxlod-segment',
-          form: 'notice',
-          summary: 'ctxlod LOD1 interim segment ' + segmentId + ' seq '
-            + String(plan.coveredMinSeq) + '-' + String(plan.coveredMaxSeq),
-          schemaVersion: 1,
-          configHash,
-          segmentId,
-          level: 1,
-          stage: 'in-turn-segment',
-          ...(options.prebuilt.turnStartSeq === undefined
-            ? {}
-            : { turnStartSeq: options.prebuilt.turnStartSeq }),
-          coveredMinSeq: plan.coveredMinSeq,
-          coveredMaxSeq: plan.coveredMaxSeq,
-          sourceSpans: plan.sourceSpans.map(([start, end]) => [start, end] as [number, number]),
-          mediaRefs,
-          skills,
-          files,
-          rawTokens,
-          cardTokens: estimateTokens(text),
-          nodeCount: plan.nodeCount,
-          ...(hasTurnSummary ? { hasTurnSummary: true } : {}),
-        }
-      } else {
-        source = {
-          kind: 'ctxlod-lod1',
-          form: 'notice',
-          summary: 'ctxlod LOD1 archive ' + cardId + ' seq ' + String(plan.coveredMinSeq) + '-' + String(plan.coveredMaxSeq),
-          schemaVersion: 1,
-          configHash,
-          cardId,
-          level: 1,
-          coveredMinSeq: plan.coveredMinSeq,
-          coveredMaxSeq: plan.coveredMaxSeq,
-          sourceSpans: plan.sourceSpans.map(([start, end]) => [start, end] as [number, number]),
-          childCardIds: [],
-          descendantRanges: [],
-          mediaRefs,
-          skills,
-          files,
-          rawTokens,
-          cardTokens: estimateTokens(text),
-          nodeCount: plan.nodeCount,
-          ...(hasTurnSummary ? { hasTurnSummary: true } : {}),
-        }
+      const cardId = requestedCardId ?? nextCardId(events, 1)
+      // The brick may be unnumbered (new) or carry a legacy sidecar id. In
+      // both cases the surface commit is the single source of final numbering.
+      text = withLod1CardId(prebuilt.text, cardId)
+      source = {
+        kind: 'ctxlod-lod1',
+        form: 'notice',
+        summary: 'ctxlod LOD1 archive ' + cardId + ' seq ' + String(plan.coveredMinSeq) + '-' + String(plan.coveredMaxSeq),
+        schemaVersion: 1,
+        configHash,
+        cardId,
+        level: 1,
+        coveredMinSeq: plan.coveredMinSeq,
+        coveredMaxSeq: plan.coveredMaxSeq,
+        sourceSpans: plan.sourceSpans.map(([start, end]) => [start, end] as [number, number]),
+        childCardIds: [],
+        descendantRanges: [],
+        mediaRefs,
+        skills,
+        files,
+        rawTokens,
+        cardTokens: estimateTokens(text),
+        nodeCount: plan.nodeCount,
+        ...(hasTurnSummary ? { hasTurnSummary: true } : {}),
       }
     }
     const appended = appendFrozenReplacement(session, baseline, text, source)

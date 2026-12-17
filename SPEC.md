@@ -33,7 +33,7 @@
 ## 2. 以“轮”为主骨架的时间线完整性 + 「一轮严格唯一 LOD1」不变量
 
 > **持久不变量（v3.1）**：一轮完整问答无论多大（45 万、100 万 token），最终永远只有且仅有 **1 块正式 LOD1**（`kind: 'ctxlod-lod1'`，按会话严格单调 `L1-1`、`L1-2`、`L1-3`…）。
-> 单轮运行中途因超过 15 万/20 万而临时替换上屏的，只是**中途过程减压段 `ctxlod-segment`**：不消耗 `L1-N` 编号（内部标号 `S1-1`、`S1-2`…），也不是独立的 LOD1 层卡片（LOD1 配额审计中与轮内 raw 合成整轮后计为 LOD0）。轮末 `turn/end` 收口后归档时，把该轮 `[User] + 所有 ctxlod-segment + 剩余 raw + [Assistant]` 一次性原子收束为唯一那块正式 `L1-N`（正文按时间顺序：`用户提问 → ### 本轮工作复盘 · 阶段 1 → ### 本轮工作复盘 · 阶段 2 → ### 尾段收口 → 助手最终回复 → **操作索引**：`）。
+> 单轮运行中途因超过 15 万/20 万而临时替换上屏的，只是**中途过程减压段 `ctxlod-segment`**：不消耗 `L1-N` 编号（内部标号 `S1-1`、`S1-2`…），也不是独立的 LOD1 层卡片（LOD1 配额审计中与轮内 raw 合成整轮后计为 LOD0）。轮末 `turn/end` 收口后归档时，把该轮 `[User] + 所有 ctxlod-segment + 剩余 raw + [Assistant]` 一次性原子收束为唯一那块正式 `L1-N`（正文按时间顺序：`用户提问 → **本轮工作复盘 · 阶段 1**： → **本轮工作复盘 · 阶段 2**： → **尾段收口**： → 助手最终回复 → **操作索引**：`）。
 
 为了**同时**解决“多轮常规对话零成本保原文”与“单轮狂跑几十万 token 中途撑爆”，同时绝不破坏时间线（绝不让 `[模型输出1]` 和 `[用户输入2]` 与砖块位置打架），LOD0 层严格遵循以下两态闭环：
 
@@ -62,7 +62,7 @@
 
 **C. `turn/end` 收口与唯一正式 LOD1 合成**
 * 收口最后一个段之后的剩余尾段：尾段 `nonBodyTokens > turnSummaryThresholdTokens (50,000)` → 增量趁热自总结；`<= 50,000` → 0 成本纯机械收口（随完整机械正文保留）。
-* 将本轮所有 `ctxlod-segment` 摘要按时间顺序拼入该轮唯一一份完整 LOD1 砖：`[用户提问] → ### 本轮工作复盘 · 阶段 1 → ### 本轮工作复盘 · 阶段 2 → ### 尾段收口（若有） → [助手最终回复] → **操作索引**：`。砖记录本身即最终文本（`summaryEmbedded`），`L1-N` 由会话日志严格单调分配。
+* 将本轮所有 `ctxlod-segment` 摘要按时间顺序拼入该轮唯一一份完整 LOD1 砖：`[用户提问] → **本轮工作复盘 · 阶段 1**： → **本轮工作复盘 · 阶段 2**： → **尾段收口**（若有）： → [助手最终回复] → **操作索引**：`。砖记录本身即最终文本（`summaryEmbedded`），`L1-N` 由会话日志严格单调分配。
 * 前台此时依然不替换，直到后续 `agent/pre-step` 的全局 LOD0 撞上 M0，才由 `commitLod1Fold()` 把该闭合轮次整轮原子替换为唯一 `L1-N`（`sourceEventSeqs` 含 `[User]` 与全部 `ctxlod-segment` 节点，`sourceSpans` 记录全部甲层原始区间）。
 * 旧版 `ctxlod-lod1` + `stage: 'in-turn-segment'` 仅作为旧日志兼容按临时段识别；新产生的临时段一律为 `kind: 'ctxlod-segment'`，无 `cardId`，不消耗 `L1-N` 编号。
 
@@ -107,15 +107,15 @@
   - 常规回合头两行固定为 `LOD1级归档，id：L1-n` 与 `原始步骤seq范围：a-b`；
   - 单轮中途临时段 `ctxlod-segment` 第一行为 `LOD1级阶段归档，id：S1-1（不含开头用户提问）`，第二行同上；其 `source.kind` 为 `ctxlod-segment`，无 `cardId`，`segmentId` 仅作内部标号，不消耗 `L1-N`。
 * **全量正文与自然角色标签（绝不截断超长粘贴与外发代理提示词）**：使用 `**用户**：`、`**助手回复**：`、`**子代理 (name)**：`、`**父代理 (name)**：`、`**发往子代理 (name)**：`、`**发往代理 (name)**：`、`**定时任务 (title)**：`、`**上下文 (kind)**：`；周期提醒剔除，非提醒类上下文保留锚点。
-* **可选趁热自总结**：常规回合标题固定 `### 本轮工作复盘`，直接展开 Markdown，放在本轮用户提问与助手回复之间。中途临时段就绪后用阶段复盘正文替换机械正文并保留 `**操作索引**：`；`turn/end` 最终合一时，把该轮所有阶段摘要按序写成 `### 本轮工作复盘 · 阶段 1`、`### 本轮工作复盘 · 阶段 2`…（尾段 `### 尾段收口`），一次性嵌入唯一正式 LOD1（`summaryEmbedded`）的唯一 `**操作索引**：` 之前。
+* **可选趁热自总结**：常规回合标题固定 `**本轮工作复盘**：`，直接展开 Markdown，放在本轮用户提问与助手回复之间。中途临时段就绪后用阶段复盘正文替换机械正文并保留 `**操作索引**：`；`turn/end` 最终合一时，把该轮所有阶段摘要按序写成 `**本轮工作复盘 · 阶段 1**：`、`**本轮工作复盘 · 阶段 2**：`…（尾段 `**尾段收口**：`），一次性嵌入唯一正式 LOD1（`summaryEmbedded`）的唯一 `**操作索引**：` 之前。
 * **媒体短编号与内联**：会话内按首次出现顺序分配 `M-1`、`M-2`…（`attachmentId` 去重保留最早 `seq` 与编号）；正文中的图片内联写为 `（附图片 [M-1]）`，工具有结果图片在索引中以 `- 媒体：[M-1]（image/png）` 标注。
 * **操作索引**：全文唯一的 `**操作索引**：` 尾部汇总；`- 动作：` 保留通用字段筛选（意图：`description/desc/purpose/intent/summary/reason/title/label`；标的：`path/file_path/filePath/file/target/url/query/pattern/command/cmd`），同资源合并取最后 outcome，单行 ≤240 字符；`- 已读：` 仅列只读去重文件，只读 `read` 等绝不重复进入 `动作`；`skill`/非提醒类 `developer` 锚点与工具失败亦列此处。
 
 ### 4.2 LOD 2 / LOD 3+ 归档（纯 Markdown 分节 + 结构化元数据）
 * **纯原生 Markdown 外壳**：第一行 `LOD{k}级归档，id：L{k}-n`；第二行动态列出直接下级直到 LOD1 的短编号范围与原始步骤范围（例如 `下级LOD2范围：L2-1 - L2-3，下级LOD1范围：L1-1 - L1-10，原始步骤seq范围：100-300`）；正文直接呈现 `### 刚性约定与约束`、`### 阶段总览与用户诉求`、`### 分阶段推进脉络`、`### 未决事项与遗留问题`（仅“无”时省略该节）；仅当有媒体/文件/技能时追加 `### 归档索引`（`- 媒体：[M-1]（image/png）`、`- 关键文件：...`、`- 技能：...`）；以 `---` 收尾。不再输出 `<directives>/<summary>/<coverage>`、`parent_cards` 或 JSON 覆盖块。
 * **结构化数据全沉入 `event.data.source`**：正式卡用 `ctxlod-lodN` + `cardId`；临时段用 `ctxlod-segment` + `segmentId`（无 `cardId`，不占 LOD1 配额层级）。两者都带 `level`、`sourceSpans`、`coveredMinSeq/MaxSeq`、`mediaRefs`、`skills`、`files`；LOD2+ 额外持久化 `parentFoldSeqs`、`childCardIds`、`descendantRanges`、`directives` 与 `summary`。代码递归、覆盖合并和预热截断全部直接读取这些字段，绝不正则解析卡片 Markdown 正文。
-* **短编号单调持久化**：`cardId` 按同级日志内已提交卡片与持久化侧车预留的最大编号 +1 分配；`mediaId` 由追加日志确定性排序得到，重启与 Fork 继承前缀后自然单调唯一。
-* **LOD2+ 摘要提示词与烘焙**：统一中文 Markdown 四节，严格输出纪律改为屏蔽新旧 Markdown 头/`操作索引`/`### 本轮工作复盘`/`### 归档索引`；热前缀截断精确引用 `firstTargetCardId`…`lastTargetCardId`，原四节结构与 85% 压缩有效性门保持不变。
+* **短编号按上屏顺序单调持久化**：后台 `lod1-brick` / `turn-segment` 不提前占用正式 `L1-N`；LOD1 正文先以 `id：未分配` 机械落盘，`cardId` 可省略（旧日志里带 `cardId` 的砖仍兼容读取，但其预留号不再计入）。`maxCardOrdinal` 只统计已正式提交的 `ctxlod-lod*` 替换事件；同批提交由 orchestrator 按表面 `startIndex` 正序预留 `L1-(max+1)…`，`commitLod1Fold` 用最终编号覆写砖首行并重算 `cardTokens`，随后仍按原降序原子写日志。旧已冻结乱序卡不改写；重启/Fork 从已提交最大号自然续增，LOD2 的 `descendantRanges` 因表面编号连续而准确。`mediaId` 仍由追加日志确定性排序。
+* **LOD2+ 摘要提示词与烘焙**：统一中文 Markdown 四节，严格输出纪律改为屏蔽新旧 Markdown 头/`操作索引`/`**本轮工作复盘**：`/`### 归档索引`；热前缀截断精确引用 `firstTargetCardId`…`lastTargetCardId`，原四节结构与 85% 压缩有效性门保持不变。
 
 ### 4.3 短编号下钻 / 媒体直达 / 关键词搜索（`ctx_recall`）
 * **零全局 System Prompt 注入**：`index.ts` 不再注册任何 `ctx.systemPrompt.section()`；未折叠会话与原生 DSH 完全一致，零干扰、零降智。全部查阅指南仅保留在 `ctx_recall` 的中性 `description`（仅当上下文出现归档且确需核对时按需使用）。
@@ -140,7 +140,12 @@
     emergencyCeilingRatio: 0.85         # 全局物理防爆应急底线（不做小窗口配额缩放）
     enableExpTools: false               # 实验工具默认关闭且不进 configHash
 
-`tailTurns` / `tailMaxTokens` 已废弃并移出配置；最近闭合轮不再额外 Pin，5 万热尾完全由 `M0 - P0` 与前缀截断自然产生。开放轮、Fork 首轮、`[From-Agent]` 轮与 `zoomHeat >= 2` 的保护仍保留。
+`tailTurns` / `tailMaxTokens` 已废弃并移出配置；最近闭合轮不再额外 Pin，5 万热尾完全由 `M0 - P0` 与前缀截断自然产生。开放轮、`[From-Agent]` 轮与 `zoomHeat >= 2` 的保护仍保留。Fork 首轮的永久保护仅限 `delegationDepth > 0` 的真正委托子代理；普通桌面人类 Fork（`isSeeded: true` 且 `delegationDepth === 0`）的首个自有轮正常参与折页。
+
+### 5.1 Fork 零重烤侧车继承与在途共享
+
+* seeded Fork 准备时只读发现祖先（优先 `header.parentSession`，普通 Fork 缺省时按继承前缀字节匹配 live peers，必要时经官方持久化只读 handle 回退）；只复制覆盖终点严格 `< inheritedEventCount` 的合法 `lod1-brick` / `turn-summary` / `turn-segment` / `artifact` 侧车，绝不复制触及或越过切点的未来记录。复制走 `safeAppendLodRecord`（`ignorable: true`）写入子日志，重复 prepare 幂等。
+* 切点前已完成的砖和摘要毫秒级继承，零 LLM；仍在途的父级单轮摘要/阶段段摘要/更高层烘焙由进程内 Single-Flight 表按父任务键订阅同一 Promise，完成后把摘要或不可变 artifact 侧车镜像写入子会话，不发起第二次调用。父任务失败/取消时清理等待标记，子侧按既有失败语义降级。
 
 *(后续如需扩展“缓存命中优先 / 精度优先 / 性能优先”三模式滑块，只需在配置层为上述各层阈值提供预设组，底层工厂、侧车与投影引擎零改动。)*
 

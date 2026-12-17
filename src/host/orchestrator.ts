@@ -28,6 +28,7 @@ import {
   surfaceNodeBelongsToTurn,
 } from '../core/spans.js'
 import { renderLod1Card, rawEventText } from '../core/lod1.js'
+import { maxCardOrdinal } from '../core/card-meta.js'
 import {
   DEFAULT_SOLVER_RULES,
   coalesceLogicalTurnBlocks,
@@ -103,6 +104,7 @@ function readTurnIndex(
   events: readonly SessionEvent[],
   isForkChild: boolean,
   inheritedEventCount = 0,
+  delegationDepth = 0,
 ): TurnIndex {
   // Key turns by their durable start seq, not by the loop's numeric label, so
   // resumed/forked logs with overlapping labels can never merge two turns.
@@ -139,7 +141,10 @@ function readTurnIndex(
   const ordered = [...turns.entries()].sort((a, b) => a[1].startSeq - b[1].startSeq)
   const protectedTurns = new Set<number>()
   if (openTurn !== undefined) protectedTurns.add(openTurn)
-  if (isForkChild) {
+  // A fork's first own turn is protected only for a real delegated subagent.
+  // An ordinary human desktop fork (delegationDepth 0) must fold normally;
+  // turns carrying [From-Agent] agent-message briefs remain protected below.
+  if (isForkChild && delegationDepth > 0) {
     const firstOwn = ordered.find(([, turn]) => turn.startSeq >= inheritedEventCount)
     if (firstOwn !== undefined) protectedTurns.add(firstOwn[0])
     else if (inheritedEventCount === 0 && ordered.length > 0) protectedTurns.add(ordered[0]![0])
@@ -216,6 +221,8 @@ export function selectAvailableLodArtifacts(
 }
 
 export interface ArtifactSource {
+  /** One-time Fork sidecar inheritance before artifact views are read. */
+  prepare?(session: Session): Promise<void>
   /** Return immutable ready higher-LOD bricks for one session. */
   list(sessionId: string): readonly LodArtifact[]
   /** Observe the main-model cached prefix boundary for cache-gated pre-bakes. */
@@ -271,6 +278,8 @@ interface SessionState {
   readonly foldAliases: Map<number, readonly Span[]>
   readonly emittedPrebake: Set<string>
   readonly requestedPrebakeParents: Set<number>
+  /** L1 ordinals reserved by in-flight ascending surface batches in this process. */
+  readonly reservedLod1Ordinals: Set<number>
   /** Last emitted stall signature, to keep the invariant warning lightweight. */
   lastStallSignature?: string
 }
@@ -670,6 +679,7 @@ export class Orchestrator {
       foldAliases: new Map(),
       emittedPrebake: new Set(),
       requestedPrebakeParents: new Set(),
+      reservedLod1Ordinals: new Set(),
     }
     this.states.set(id, state)
     return state
@@ -730,6 +740,14 @@ export class Orchestrator {
     const contextWindow = await this.resolveContextWindow(session, selection, signal)
     if (contextWindow === undefined || signal.aborted) return
 
+    // Fork children first copy only inherited-prefix sidecars from an ancestor
+    // and subscribe to matching in-flight parent jobs. This can append plugin
+    // records (never surface changes); capture the surface only afterwards.
+    await this.brickSource?.prepare?.(session)
+    if (signal.aborted) return
+    await this.artifactSource?.prepare?.(session)
+    if (signal.aborted) return
+
     // Capture the surface before the async log read; if the surface moves
     // while the snapshot is pending, skip this projection rather than pair
     // newer surface nodes with an older event snapshot.
@@ -754,6 +772,7 @@ export class Orchestrator {
       events,
       session.header?.isSeeded === true,
       Number(session.inheritedEventCount ?? 0),
+      Number(session.header?.delegationDepth ?? 0),
     )
     const brickViews = this.brickSource?.list(session, events) ?? []
     const rawBlocks = buildBlocks({
@@ -857,7 +876,7 @@ export class Orchestrator {
       if (plan.startIndex !== startIndex || plan.endIndex !== endIndex) {
         throw new Error('orchestrator: LOD1 measurement range expanded beyond the raw run')
       }
-      const card = renderLod1Card({ events, plan, configHash: this.configHash })
+      const card = renderLod1Card({ events, plan, configHash: this.configHash, cardId: null })
       return {
         cardTokens: calibrator.priceMeasured(card.source.cardTokens),
         rawTokens: calibrator.priceMeasured(card.source.rawTokens),
@@ -892,7 +911,8 @@ export class Orchestrator {
           text: view.effectiveText,
           hasTurnSummary: view.hasTurnSummary,
           turnSummaryStatus: view.status,
-          ...(view.record.cardId === undefined ? {} : { cardId: view.record.cardId }),
+          // Background bricks never reserve a formal L1 id. Legacy sidecar
+          // cardIds are ignored here and restamped at surface commit.
           ...(view.record.mediaRefs === undefined ? {} : { mediaRefs: view.record.mediaRefs }),
           ...(view.record.skills === undefined ? {} : { skills: view.record.skills }),
           ...(view.record.files === undefined ? {} : { files: view.record.files }),
@@ -992,47 +1012,74 @@ export class Orchestrator {
 
     if (decision.actions.length === 0) return
     const actions = [...decision.actions].sort((a, b) => b.startIndex - a.startIndex)
-    for (const action of actions) {
-      signal.throwIfAborted()
-      let committedSeq: number
-      let committedSpans: readonly (readonly [number, number])[]
-      if (action.kind === 'fold-raw-to-lod1') {
-        const brick = action.lod1Brick
-        const committed = await commitLod1Fold({
-          session,
-          startIndex: action.startIndex,
-          endIndex: action.endIndex,
-          configHash: this.configHash,
-          ...(brick === undefined ? {} : {
-            prebuilt: {
-              text: brick.text,
-              rawTokens: brick.sourceRawTokens,
-              hasTurnSummary: brick.hasTurnSummary,
-              ...(brick.cardId === undefined ? {} : { cardId: brick.cardId }),
-              ...(brick.mediaRefs === undefined ? {} : { mediaRefs: brick.mediaRefs }),
-              ...(brick.skills === undefined ? {} : { skills: brick.skills }),
-              ...(brick.files === undefined ? {} : { files: brick.files }),
-            },
-          }),
-        })
-        committedSeq = Number(committed.seq)
-        committedSpans = committed.source.sourceSpans
-      } else {
-        if (action.artifact === undefined) throw new Error('orchestrator: promotion action has no artifact')
-        const original = originalsById.get(action.artifact.id)
-        if (original === undefined) throw new Error('orchestrator: promotion action references an unknown artifact')
-        const committed = await commitHigherLodFold({
-          session,
-          startIndex: action.startIndex,
-          endIndex: action.endIndex,
-          configHash: this.configHash,
-          artifact: original,
-        })
-        committedSeq = Number(committed.seq)
-        committedSpans = committed.source.sourceSpans
+    // Formal L1 ids follow model-visible surface order, never the physical
+    // descending commit order needed to keep earlier startIndex values valid.
+    // Reserve the whole batch first so an overlapping projection cannot reuse
+    // an ordinal while these asynchronous commits are in flight.
+    const assignedIds = new Map<(typeof actions)[number], string>()
+    let nextOrdinal = maxCardOrdinal(events, 1)
+    for (const ordinal of state.reservedLod1Ordinals) {
+      if (ordinal > nextOrdinal) nextOrdinal = ordinal
+    }
+    for (const action of [...actions].sort((a, b) => a.startIndex - b.startIndex)) {
+      if (action.kind !== 'fold-raw-to-lod1') continue
+      nextOrdinal += 1
+      state.reservedLod1Ordinals.add(nextOrdinal)
+      assignedIds.set(action, 'L1-' + String(nextOrdinal))
+    }
+    try {
+      for (const action of actions) {
+        signal.throwIfAborted()
+        let committedSeq: number
+        let committedSpans: readonly (readonly [number, number])[]
+        if (action.kind === 'fold-raw-to-lod1') {
+          const brick = action.lod1Brick
+          const cardId = assignedIds.get(action)
+          if (cardId === undefined) throw new Error('orchestrator: LOD1 action has no surface-order cardId')
+          const committed = await commitLod1Fold({
+            session,
+            startIndex: action.startIndex,
+            endIndex: action.endIndex,
+            configHash: this.configHash,
+            cardId,
+            ...(brick === undefined ? {} : {
+              prebuilt: {
+                text: brick.text,
+                rawTokens: brick.sourceRawTokens,
+                hasTurnSummary: brick.hasTurnSummary,
+                // `brick.cardId` may belong to a legacy background reservation;
+                // only this surface-order allocation is authoritative.
+                cardId,
+                ...(brick.mediaRefs === undefined ? {} : { mediaRefs: brick.mediaRefs }),
+                ...(brick.skills === undefined ? {} : { skills: brick.skills }),
+                ...(brick.files === undefined ? {} : { files: brick.files }),
+              },
+            }),
+          })
+          committedSeq = Number(committed.seq)
+          committedSpans = committed.source.sourceSpans
+        } else {
+          if (action.artifact === undefined) throw new Error('orchestrator: promotion action has no artifact')
+          const original = originalsById.get(action.artifact.id)
+          if (original === undefined) throw new Error('orchestrator: promotion action references an unknown artifact')
+          const committed = await commitHigherLodFold({
+            session,
+            startIndex: action.startIndex,
+            endIndex: action.endIndex,
+            configHash: this.configHash,
+            artifact: original,
+          })
+          committedSeq = Number(committed.seq)
+          committedSpans = committed.source.sourceSpans
+        }
+        state.foldAliases.set(committedSeq, normalizeSourceSpans(committedSpans))
+        this.adjustCacheAfterCommit(state, action.startIndex)
       }
-      state.foldAliases.set(committedSeq, normalizeSourceSpans(committedSpans))
-      this.adjustCacheAfterCommit(state, action.startIndex)
+    } finally {
+      for (const cardId of assignedIds.values()) {
+        const ordinal = Number(cardId.slice(3))
+        state.reservedLod1Ordinals.delete(ordinal)
+      }
     }
   }
 

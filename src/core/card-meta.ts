@@ -5,7 +5,6 @@
  */
 
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import {
   lodLevelOfKind,
   type LodFileRef,
@@ -62,9 +61,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Highest ordinal already committed or reserved by a persisted sidecar for one
- * level. Reservations include LOD1 turn/segment bricks and pre-baked higher
- * artifacts, so ids stay unique across concurrent bakes, restart, and Fork.
+ * Highest ordinal already committed to the model-visible surface for one
+ * level. Only formal `ctxlod-lodN` replacement messages count. Background
+ * bricks/sidecars are unnumbered parts inventory: L1 ids are assigned from
+ * this committed maximum in surface order at atomic fold time. Legacy logs
+ * keep their existing committed ids untouched.
  */
 export function maxCardOrdinal(events: readonly SessionEvent[], level: number): number {
   let max = 0
@@ -79,8 +80,6 @@ export function maxCardOrdinal(events: readonly SessionEvent[], level: number): 
       const kindLevel = lodLevelOfKind(data.source.kind)
       if (kindLevel !== undefined && kindLevel === level) note(data.source.cardId)
     }
-    const record = pluginRecordOf(event)
-    if (record !== undefined && isRecord(record.data)) note(record.data.cardId)
   }
   return max
 }

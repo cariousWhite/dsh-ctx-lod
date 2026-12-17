@@ -447,7 +447,7 @@ export interface Lod1RecapSection {
 /** Deterministic Markdown for the combined per-stage recap sidecar. */
 export function formatLod1RecapSections(sections: readonly Lod1RecapSection[]): string {
   return sections
-    .map(section => '### ' + section.heading + '\n\n' + escapeTurnSummaryText(section.markdown.trim()))
+    .map(section => '**' + section.heading + '**：\n\n' + escapeTurnSummaryText(section.markdown.trim()))
     .join('\n\n')
 }
 
@@ -472,7 +472,7 @@ export function attachTurnSummaryToLod1Text(
   void startSeq
   void endSeq
   const summary = escapeTurnSummaryText(markdown.trim())
-  return insertRecapBlock(cardText, '### 本轮工作复盘\n\n' + summary)
+  return insertRecapBlock(cardText, '**本轮工作复盘**：\n\n' + summary)
 }
 
 const TURN_SUMMARY_STATUSES: ReadonlySet<string> = new Set(['not-needed', 'pending', 'ready', 'failed'])

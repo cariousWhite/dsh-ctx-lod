@@ -29,8 +29,12 @@ export interface Lod1RenderInput {
   readonly configHash: string
   /** Optional ready hot-prefix self-summary attached deterministically inside this card. */
   readonly turnSummaryMarkdown?: string
-  /** Stable short id; omitted callers allocate the next free L1 id from the log. */
-  readonly cardId?: string
+  /**
+   * Stable short id. `null` explicitly renders an unnumbered mechanical brick
+   * whose final L1-N is assigned only when it is atomically committed to the
+   * surface. Omitted callers still get the legacy next-free id convenience.
+   */
+  readonly cardId?: string | null
   /** Present only for an intra-turn Segment_A/B... brick. */
   readonly stage?: 'in-turn-segment'
   /** Internal label for an intra-turn segment (required when `stage` is set). */
@@ -44,6 +48,21 @@ export interface Lod1RenderResult {
   readonly text: string
   readonly source: LodOwnSource
   readonly transcript: TranscriptBuild
+}
+
+/** Header placeholder stored in background bricks until surface commit. */
+export const UNASSIGNED_LOD1_CARD_ID = '未分配' as const
+
+/**
+ * Stamp the final monotonic L1 id into an unnumbered (or legacy-numbered)
+ * mechanical brick at commit time. Only the first Markdown header line changes.
+ */
+export function withLod1CardId(text: string, rawCardId: string): string {
+  const cardId = normalizeCardId(rawCardId)
+  if (cardId === undefined) throw new RangeError('withLod1CardId: cardId must match L1-{n}')
+  const match = /^LOD1级归档，id：[^\r\n]*/.exec(text)
+  if (match === null) throw new RangeError('withLod1CardId: LOD1 card has no archive id header')
+  return 'LOD1级归档，id：' + cardId + text.slice(match[0].length)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -152,7 +171,7 @@ export function renderLod1Card(input: Lod1RenderInput): Lod1RenderResult {
     if (segmentId.length === 0) throw new RangeError('renderLod1Card: an intra-turn segment requires a segmentId')
   } else if (input.cardId === undefined) {
     cardId = nextCardId(input.events, 1)
-  } else {
+  } else if (input.cardId !== null) {
     cardId = normalizeCardId(input.cardId)
     if (cardId === undefined) throw new RangeError('renderLod1Card: cardId must match L1-{n}')
   }
@@ -162,7 +181,11 @@ export function renderLod1Card(input: Lod1RenderInput): Lod1RenderResult {
   const body = transcript.lines.length > 0 ? escapeLodMarkers(transcript.lines.join('\n')) : ''
   const mechanicalText = renderTemplate(
     stage ? LOD1_SEGMENT_TEMPLATE : LOD1_CARD_TEMPLATE,
-    { cardId: stage ? (segmentId as string) : (cardId as string), seqRange: range, body },
+    {
+      cardId: stage ? (segmentId as string) : (cardId ?? UNASSIGNED_LOD1_CARD_ID),
+      seqRange: range,
+      body,
+    },
     stage ? 'formats/lod1-segment-card.txt' : 'formats/lod1-card.txt',
   )
   let text = mechanicalText
@@ -189,7 +212,7 @@ export function renderLod1Card(input: Lod1RenderInput): Lod1RenderResult {
   const files: LodFileRef[] = anchors.files.map(file => ({ seq: file.seq, path: file.path }))
   const summary = stage
     ? 'ctxlod LOD1 interim segment ' + (segmentId as string) + ' seq ' + range
-    : 'ctxlod LOD1 archive ' + (cardId as string) + ' seq ' + range
+    : 'ctxlod LOD1 archive ' + (cardId ?? UNASSIGNED_LOD1_CARD_ID) + ' seq ' + range
   if (stage) {
     const source: LodSegmentSource = {
       kind: 'ctxlod-segment',
@@ -221,7 +244,7 @@ export function renderLod1Card(input: Lod1RenderInput): Lod1RenderResult {
     summary,
     schemaVersion: 1,
     configHash: input.configHash,
-    cardId,
+    ...(cardId === undefined ? {} : { cardId }),
     level: 1,
     coveredMinSeq: input.plan.coveredMinSeq,
     coveredMaxSeq: input.plan.coveredMaxSeq,

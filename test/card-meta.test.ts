@@ -12,14 +12,14 @@ function appendTurnWithImage(session: any, label: string, imageId: string): void
 }
 
 describe('short card id and media id persistence', () => {
-  it('reserves monotonic ids from persisted sidecar records as well as committed cards', () => {
+  it('allocates ids from committed surface replacements, never background sidecar reservations', () => {
     const events: any[] = [
       { seq: 0, time: 0, type: 'plugin:ctxlod/artifact', ignorable: true, data: { cardId: 'L2-4' } },
       { seq: 1, time: 0, type: 'plugin:ctxlod/lod1-brick', ignorable: true, data: { cardId: 'L1-7' } },
       { seq: 2, time: 0, type: 'plugin:ctxlod/turn-segment', ignorable: true, data: { cardId: 'L1-2' } },
     ]
-    expect(nextCardId(events, 1)).toBe('L1-8')
-    expect(nextCardId(events, 2)).toBe('L2-5')
+    expect(nextCardId(events, 1)).toBe('L1-1')
+    expect(nextCardId(events, 2)).toBe('L2-1')
     expect(nextCardId(events, 3)).toBe('L3-1')
   })
 

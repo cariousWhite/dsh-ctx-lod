@@ -18,6 +18,7 @@ import { Lod2Baker } from './baker.js'
 import { createExpTurnSummaryTool } from './exp-turn-summary.js'
 import { DEFAULT_SOLVER_RULES, type SolverRules } from '../core/solver.js'
 import { TurnSummarizer } from './turn-summarizer.js'
+import type { ForkLookup, ForkPersistenceLike } from './fork-inheritance.js'
 
 export const name = 'ctxlod'
 export const inject = ['tools', 'sessions', 'agents', 'llm'] as const
@@ -160,11 +161,27 @@ export function apply(ctx: Context, config: Config = {}): void {
     logger: ctx.logger,
     appendRecord: undefined,
   })
+  const forkLookup: ForkLookup = {
+    resolveSession: sessionId => ctx.sessions.get(sessionId as Parameters<typeof ctx.sessions.get>[0]),
+    listSessions: () => ctx.sessions.list(),
+    getPersistence: () => {
+      try {
+        const getter = (ctx as unknown as { get?: (name: string) => unknown }).get
+        const service = typeof getter === 'function'
+          ? getter.call(ctx, 'sessionPersistence')
+          : (ctx as unknown as { sessionPersistence?: unknown }).sessionPersistence
+        return service as ForkPersistenceLike | undefined
+      } catch {
+        return undefined
+      }
+    },
+  }
   const baker = new Lod2Baker(ctx, {
     guard,
     logger: ctx.logger,
     getProjections: () => ctx.sessions.messageProjections,
     resolveSession: sessionId => ctx.sessions.get(sessionId as Parameters<typeof ctx.sessions.get>[0]),
+    forkLookup,
     ...(resolvedConfig.summaryProvider !== undefined && resolvedConfig.summaryModel !== undefined
       ? { route: { provider: resolvedConfig.summaryProvider, model: resolvedConfig.summaryModel } }
       : {}),
@@ -176,6 +193,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     getProjections: () => ctx.sessions.messageProjections,
     thresholdTokens: resolvedConfig.rules.turnSummaryThresholdTokens,
     lod0PrebakeTokens: resolvedConfig.rules.lod0PrebakeTokens,
+    forkLookup,
   })
   const orchestrator = new Orchestrator(ctx, {
     configHash,

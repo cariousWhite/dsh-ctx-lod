@@ -245,11 +245,12 @@ export function fakeAgent(session: AnyRecord): FakeRestrictionAgent {
 /** Minimal SessionData adapter: enough for real Session.fromData create/restore replay. */
 export class MemorySessionData {
   readonly header: AnyRecord
-  readonly inheritedEventCount = 0
+  readonly inheritedEventCount: number
   events: AnyRecord[]
 
-  constructor(id = 'real-session', events: AnyRecord[] = [], isSeeded = false) {
+  constructor(id = 'real-session', events: AnyRecord[] = [], isSeeded = false, inheritedEventCount = 0) {
     this.header = { version: 4, id, createdAt: 0, isSeeded }
+    this.inheritedEventCount = inheritedEventCount
     this.events = [...events]
   }
 
@@ -269,8 +270,8 @@ export function createRealSession(id = 'real-session'): { session: Session; data
   return { session, data }
 }
 
-export function restoreRealSession(id: string, events: AnyRecord[], isSeeded = false): { session: Session; data: MemorySessionData } {
-  const data = new MemorySessionData(id, events, isSeeded)
+export function restoreRealSession(id: string, events: AnyRecord[], isSeeded = false, inheritedEventCount = 0): { session: Session; data: MemorySessionData } {
+  const data = new MemorySessionData(id, events, isSeeded, inheritedEventCount)
   const session = Session.fromData(data as any, { mode: 'restore' })
   return { session, data }
 }

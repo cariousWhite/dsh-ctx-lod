@@ -12,7 +12,7 @@ Clean-room LOD context management plugin for DeepSeek Harness (`0.3.0-rc.2`).
   - keyword search by `query` (whole raw log) or `id + query` (one archive's raw span), with `seq` / type / owning archive / local context hits, and `offset` / `nextOffset` paging;
   - media direct access `id="M-1"` returning a real image attachment block;
   - exact raw lookup by `seq` (single, inclusive range or list) with pairing, real images, `offset` and single-seq `grep`.
-- Per-turn LOD1 brick sidecars and intra-turn `turn-segment` sidecars carry `cardId` and coverage metadata; restart / Fork continue ids monotonically.
+- Background per-turn LOD1 bricks and intra-turn `turn-segment` sidecars carry coverage metadata without reserving a formal `L1-N`; ids are stamped in surface order at the atomic LOD1 commit. Legacy numbered bricks remain readable. Seeded Forks inherit only pre-cut completed sidecars and share matching in-flight parent jobs without a second LLM call.
 - LOD2/LOD3+ bake via hot-prefix truncation or cold fallback; structured directives + summary are persisted and validated, with the 85% compression gate.
 
 ## Session classification (managed vs legacy)
@@ -23,14 +23,19 @@ Anything else is legacy: sessions with history from before the plugin was active
 
 Forks inherit the parent's decision: a fork whose inherited prefix carries the state record is managed; a seeded fork of an unmarked legacy session stays legacy (`header.isSeeded === true`). Enabling or reinstalling the plugin never adopts existing unmarked sessions. After toggling the plugin on, verify in a brand-new session (not a fork or a resumed old session): look for `plugin:ctxlod/state` in its first events, and in `run_code` check `typeof tools.ctx_recall === 'function'` (or call `await tools.ctx_recall({ seq: '0' })`).
 
+## Fork inheritance and fold protection
+
+On first projection of a managed seeded Fork, the plugin copies only ancestor LOD sidecars whose complete original coverage is strictly before `inheritedEventCount` (completed bricks, turn summaries, interim segments, higher-LOD artifacts). Missing sidecars written after the cut in the parent are copied without calling the LLM; identical in-flight parent summary/segment/bake jobs are joined by Promise and mirrored into the child after success. Records reaching the cut are never inherited. Ordinary desktop human Forks (`delegationDepth === 0`) no longer pin their first own turn; only delegated subagents (`delegationDepth > 0`) retain that Fork protection, while `[From-Agent]` turns remain protected.
+
 ## Module map
 
 - `src/core/card-meta.ts`: `L1-n` / `M-n` parsing, monotonic `nextCardId` allocation and deterministic session-wide media registry.
 - `src/core/lod1.ts` + `src/core/transcript.ts` + `src/core/tools-anchor.ts`: pure-Markdown LOD1 rendering, natural role labels, inline `（附图片 [M-n]）`, consolidated `**操作索引**：` with `- 动作：` / `- 已读：` bullets.
-- `src/core/turn-summary.ts`: optional self-summary attachment as `### 本轮工作复盘` between user prompt and assistant reply (or replacing mechanical stage body), plus interval-based late-summary matching.
+- `src/core/turn-summary.ts`: optional self-summary attachment as `**本轮工作复盘**：` between user prompt and assistant reply (or replacing mechanical stage body), plus interval-based late-summary matching.
 - `src/core/lod2.ts`: structured parent collection, short-id LOD2+ prompt, strict Markdown parser, deterministic coverage from metadata and pure-Markdown archive rendering.
 - `src/host/commit.ts`: atomic frozen replacement carrying full structured `data.source`.
-- `src/host/turn-summarizer.ts`, `src/host/orchestrator.ts`, `src/host/baker.ts`: brick/segment factories, solver projection, higher-LOD pre-bake and id reservation.
+- `src/host/turn-summarizer.ts`, `src/host/orchestrator.ts`, `src/host/baker.ts`: unnumbered brick/segment factories, ascending surface-order L1 allocation at commit, solver projection and higher-LOD pre-bake.
+- `src/host/fork-inheritance.ts`: read-only ancestor discovery, strict pre-cut sidecar copying and shared in-flight job plumbing.
 - `src/host/recall.ts`: `ctx_recall` modes (`seq` / `id` / `query`) and tool description.
 - `src/host/index.ts`: registers tools only (no static prompt section).
 - `templates/`: persistent UTF-8 no-BOM text templates; see `templates/README.md`.

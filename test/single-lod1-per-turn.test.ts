@@ -234,7 +234,7 @@ describe('one formal LOD1 per closed turn (interim ctxlod-segment final merger)'
       const turn1Bricks = restoredLod1Bricks(afterTurn1)
       expect(turn1Bricks).toHaveLength(1)
       const brick = turn1Bricks[0]!
-      expect(brick.cardId).toBe('L1-1')
+      expect(brick.cardId).toBeUndefined()
       expect(brick.turnSummaryStatus).toBe('ready')
       expect(brick.summaryEmbedded).toBe(true)
       expect(brick.lastAssistantSeq).toBe(Number(finalAssistant.seq))
@@ -242,11 +242,11 @@ describe('one formal LOD1 per closed turn (interim ctxlod-segment final merger)'
       const text = brick.text
       const ordered = [
         'TURN1_QUESTION_MARKER',
-        '### 本轮工作复盘 · 阶段 1',
+        '**本轮工作复盘 · 阶段 1**：',
         'STAGE1_RECAP_MARKER',
-        '### 本轮工作复盘 · 阶段 2',
+        '**本轮工作复盘 · 阶段 2**：',
         'STAGE2_RECAP_MARKER',
-        '### 尾段收口',
+        '**尾段收口**：',
         'TAIL_RECAP_MARKER',
         'FINAL_REPLY_MARKER',
         '**操作索引**：',
@@ -307,13 +307,13 @@ describe('one formal LOD1 per closed turn (interim ctxlod-segment final merger)'
       expect(surfaceLod0Tokens(session, afterArchive)).toBeLessThan(200_000)
       expect(restoredTurnSegments(afterArchive).filter(seg => seg.turnStartSeq === turn2Start)).toHaveLength(0)
 
-      // Turn 2 closes normally: no interim segment, next formal brick is L1-2.
+      // Turn 2 closes normally: no interim segment; both background bricks stay unnumbered.
       appendAssistantMessage(session, 'TURN2_FINAL_REPLY')
       const turnEnd2 = session.append('turn/end', { turn: 2, reason: { kind: 'completed' } } as any)
       await summarizer.handleTurnEnd(session, turnEnd2)
       const afterTurn2 = await session.readEvents()
       const allBricks = restoredLod1Bricks(afterTurn2)
-      expect(allBricks.map(item => item.cardId)).toEqual(['L1-1', 'L1-2'])
+      expect(allBricks.map(item => item.cardId)).toEqual([undefined, undefined])
       expect(allBricks[1]!.turnStartSeq).toBe(turn2Start)
       expect(allBricks[1]!.text).toContain('TURN2_SMALL_QUESTION')
       expect(restoredTurnSegments(afterTurn2).filter(seg => seg.turnStartSeq === turn2Start)).toHaveLength(0)
