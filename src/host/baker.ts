@@ -34,6 +34,7 @@ import {
   renderLod2Artifact,
   lodArtifactFromRecord,
 } from '../core/lod2.js'
+import { formatCardId, nextCardId, parseCardId } from '../core/card-meta.js'
 import type { LodArtifact } from '../types.js'
 import { replayBoundary, runHotPrefixSummary } from './hot-prefix.js'
 import { withActiveFoldLock } from './commit.js'
@@ -713,21 +714,44 @@ export class Lod2Baker {
       parsed = parseLod2Output(textParts.join(''))
     }
 
-    const rendered = renderLod2Artifact({
-      level: job.request.targetLevel,
-      parents,
-      parsed,
-    })
     signal.throwIfAborted()
 
     // Acceptance, memory publication, and sidecar append share the fold lock:
     // a fold cannot consume these parents between the liveness check and the
     // append of a now-dead artifact.
+    let rendered: ReturnType<typeof renderLod2Artifact> | undefined
     await withActiveFoldLock(job.session, async () => {
       signal.throwIfAborted()
       if (this.disposed || !surfaceContainsParents(job.session, job.request)) {
         throw new Lod2InputError('pre-bake parents became stale before artifact acceptance')
       }
+      // Allocate the next short Ln-id from the latest append-only log while
+      // holding the per-session fold lock. Existing committed cards and sidecar
+      // reservations are both visible here, so concurrent bakes stay unique.
+      const acceptanceEvents = await job.session.readEvents()
+      signal.throwIfAborted()
+      if (this.disposed || !surfaceContainsParents(job.session, job.request)) {
+        throw new Lod2InputError('pre-bake parents became stale while allocating the artifact id')
+      }
+      let cardId = nextCardId(acceptanceEvents, job.request.targetLevel)
+      const storeForIds = this.storeOf(String(job.session.id))
+      const allocatedOrdinal = parseCardId(cardId)?.ordinal ?? 0
+      let maxPriorOrdinal = 0
+      for (const prior of storeForIds.artifacts) {
+        const parsed = parseCardId(prior.cardId)
+        if (parsed !== undefined && parsed.level === job.request.targetLevel && parsed.ordinal > maxPriorOrdinal) {
+          maxPriorOrdinal = parsed.ordinal
+        }
+      }
+      if (maxPriorOrdinal >= allocatedOrdinal) {
+        cardId = formatCardId(job.request.targetLevel, maxPriorOrdinal + 1)
+      }
+      rendered = renderLod2Artifact({
+        level: job.request.targetLevel,
+        parents,
+        parsed,
+        cardId,
+      })
       // Memory availability comes first: a sidecar failure must not discard a
       // fully validated artifact from the current process.
       const store = this.storeOf(String(job.session.id))
@@ -750,6 +774,7 @@ export class Lod2Baker {
     })
     signal.throwIfAborted()
     if (this.disposed) throw abortReason(signal)
+    if (rendered === undefined) throw new Lod2InputError('pre-bake produced no artifact')
     return rendered.artifact
   }
 

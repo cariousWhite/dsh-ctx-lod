@@ -31,13 +31,21 @@ function artifact(
   spans: readonly Span[],
   text?: string,
 ): LodArtifact {
+  const cardIds: Record<string, string> = { 'summary-a': 'L2-1', 'l2-a': 'L2-1', 'l2-b': 'L2-2', l3: 'L3-1', l4: 'L4-1' }
+  const cardId = cardIds[id] ?? ('L' + String(level) + '-1')
   return {
     id,
     level,
-    text: text ?? '<lod' + String(level) + ' id="' + id + '">frozen</lod' + String(level) + '>',
+    cardId,
+    text: text ?? ('LOD' + String(level) + '级归档，id：' + cardId + '\n原始步骤seq范围：0-0\n' + '历史摘要正文'),
     cardTokens,
     sourceSpans: spans,
     parentFoldSeqs: parents,
+    mediaRefs: [],
+    skills: [],
+    files: [],
+    directives: [],
+    summary: '历史摘要正文',
   }
 }
 
@@ -64,7 +72,7 @@ describe('commitHigherLodFold (generic recursive artifacts)', () => {
   it('atomically promotes frozen LOD1 folds to a verbatim LOD2 brick and survives restore', async () => {
     const { session, data, first, second } = await foldTwoTurns('higher-lod2')
     const spans = union(first.source.sourceSpans, second.source.sourceSpans)
-    const text = '<lod2 id="summary-a">STAGE SUMMARY VERBATIM</lod2>'
+    const text = 'LOD2级归档，id：L2-1\n原始步骤seq范围：0-0\n历史摘要正文'
     const brick = artifact('summary-a', 2, [Number(first.seq), Number(second.seq)], 33, spans, text)
     const before = await session.readEvents()
     const committed = await commitHigherLodFold({
@@ -85,6 +93,13 @@ describe('commitHigherLodFold (generic recursive artifacts)', () => {
       cardTokens: 33,
       rawTokens: first.source.rawTokens + second.source.rawTokens,
       nodeCount: 2,
+      cardId: 'L2-1',
+      level: 2,
+      mediaRefs: [],
+      skills: [],
+      files: [],
+      directives: [],
+      summary: '历史摘要正文',
     })
     expect(committed.source.sourceSpans).toEqual(spans)
     expect(committed.plan.sourceEventSeqs).toEqual([Number(first.seq), Number(second.seq)])
@@ -118,7 +133,7 @@ describe('commitHigherLodFold (generic recursive artifacts)', () => {
     const originalSeq = Number(first.source.coveredMinSeq)
     const recalled = await executeRecall(restored.session, { seq: String(originalSeq) })
     expect(recalled.status).toBe('folded')
-    expect(recalled.folded).toEqual({ seq: Number(committed.seq), level: 'lod2' })
+    expect(recalled.folded).toEqual({ seq: Number(committed.seq), level: 'lod2', cardId: 'L2-1' })
     expect(recalled.text).toContain('user one')
   })
 
@@ -209,7 +224,7 @@ describe('commitHigherLodFold (generic recursive artifacts)', () => {
     const lod3 = artifact(
       'l3', 3, [Number(first2.seq), Number(second2.seq)], 18,
       union(first2.source.sourceSpans, second2.source.sourceSpans),
-      '<lod3 id="l3">RECURSIVE SUMMARY</lod3>',
+      'LOD3级归档，id：L3-1\n原始步骤seq范围：0-0\nRECURSIVE SUMMARY',
     )
     const third = await commitHigherLodFold({ session, startIndex: 0, endIndex: 1, configHash: 'cfg', artifact: lod3 })
     expect(third.source).toMatchObject({
@@ -222,17 +237,17 @@ describe('commitHigherLodFold (generic recursive artifacts)', () => {
     expect(session.surface.nodes.map(Number)).toEqual([Number(third.seq)])
 
     const recalled = await executeRecall(session, { seq: String(folds[0]!.source.coveredMinSeq) })
-    expect(recalled.folded).toEqual({ seq: Number(third.seq), level: 'lod3' })
+    expect(recalled.folded).toEqual({ seq: Number(third.seq), level: 'lod3', cardId: 'L3-1' })
 
     const lod4 = artifact(
       'l4', 4, [Number(third.seq)], 9,
       third.source.sourceSpans,
-      '<lod4 id="l4">RECURSIVE SUMMARY 2</lod4>',
+      'LOD4级归档，id：L4-1\n原始步骤seq范围：0-0\nRECURSIVE SUMMARY 2',
     )
     const fourth = await commitHigherLodFold({ session, startIndex: 0, endIndex: 0, configHash: 'cfg', artifact: lod4 })
     expect(fourth.source.kind).toBe('ctxlod-lod4')
     expect((session.deriveMessages()[0] as any).content).toEqual([{ type: 'text', text: lod4.text }])
     const again = await executeRecall(session, { seq: String(folds[0]!.source.coveredMinSeq) })
-    expect(again.folded).toEqual({ seq: Number(fourth.seq), level: 'lod4' })
+    expect(again.folded).toEqual({ seq: Number(fourth.seq), level: 'lod4', cardId: 'L4-1' })
   })
 })

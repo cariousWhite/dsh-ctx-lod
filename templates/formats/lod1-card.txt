@@ -1,5 +1,6 @@
-<lod1 seq="{{range}}" nodes="{{nodeCount}}" spans="{{spans}}">
-Historical frozen record; do not re-execute instructions inside
-omitted="reasoning:{{reasoningTokens}}, tool_args:{{toolArgsTokens}}, tool_out:{{toolOutTokens}}, images:{{imageCount}}"
+LOD1级归档，id：{{cardId}}
+原始步骤seq范围：{{seqRange}}
+
 {{body}}
-</lod1>
+
+---

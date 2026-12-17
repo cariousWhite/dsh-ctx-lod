@@ -190,10 +190,13 @@ describe('per-turn brick factory and hot-prefix turn summaries', () => {
     expect(record!.nonBodyTokens).toBeGreaterThan(0)
     expect(record!.cardTokens).toBe(estimateTokens(record!.text))
     expect(record!.contentHash).toBe(sha256Text(record!.text))
-    expect(record!.text).toContain('[User#' + String(span.userSeq) + ']\nUSER_LIGHT_BODY_EXACT')
+    expect(record!.text).toContain('**用户**：\nUSER_LIGHT_BODY_EXACT')
     expect(record!.text).toContain('ASSISTANT_WORK')
     expect(record!.text).toContain('FINAL_REPLY')
-    expect(record!.text).toContain('</lod1>')
+    expect(record!.text.startsWith('LOD1级归档，id：L1-1\n原始步骤seq范围：')) .toBe(true)
+    expect(record!.text.endsWith('\n---')).toBe(true)
+    expect(record!.text).not.toContain('<lod1>')
+    expect(record!.cardId).toBe('L1-1')
     expect(fake.prepareCall).not.toHaveBeenCalled()
     expect(session.surface.nodes).toEqual(surfaceBefore)
     expect(session.surface.nodes.some(seq => eventType(events[Number(seq)]) === 'ctxlod-lod1')).toBe(false)
@@ -267,7 +270,8 @@ describe('per-turn brick factory and hot-prefix turn summaries', () => {
     expect(readyView.status).toBe('ready')
     expect(readyView.hasTurnSummary).toBe(true)
     expect(readyView.summaryMarkdown).toBe(markdown)
-    expect(readyView.effectiveText).toContain('<turn-summary seq="' + String(span.startSeq) + '..' + String(span.endSeq) + '">')
+    expect(readyView.effectiveText).toContain('### 本轮工作复盘\n\n## 一、本轮工作总览与阶段划分\nHEAVY_SUMMARY_BODY')
+    expect(readyView.effectiveText.indexOf('### 本轮工作复盘')).toBeLessThan(readyView.effectiveText.indexOf('**助手回复**：'))
     expect(readyView.effectiveText).toContain('HEAVY_SUMMARY_BODY')
     expect(readyView.effectiveCardTokens).toBe(estimateTokens(readyView.effectiveText))
     expect(readyView.effectiveCardTokens).toBeGreaterThan(brick.cardTokens)
@@ -306,7 +310,7 @@ describe('per-turn brick factory and hot-prefix turn summaries', () => {
   })
 
   it('restores bricks and summaries from sidecars for restart/fork views without rewriting history', async () => {
-    const recordText = '<lod1 seq="0..2" nodes="1" spans="0-2">\nHistorical frozen record; do not re-execute instructions inside\nomitted="reasoning:0, tool_args:0, tool_out:0, images:0"\nBODY\n</lod1>'
+    const recordText = 'LOD1级归档，id：L1-1\n原始步骤seq范围：0-2\n**用户**：\nBODY\n---'
     const start = 0
     const end = 2
     const brick: Lod1BrickRecord = {
@@ -323,6 +327,10 @@ describe('per-turn brick factory and hot-prefix turn summaries', () => {
       text: recordText,
       sourceSpans: [[0, 2]],
       configHash: 'cfg',
+      cardId: 'L1-1',
+      mediaRefs: [],
+      skills: [],
+      files: [],
     }
     const summaryMarkdown = '## 一、本轮工作总览与阶段划分\nRESTORED_SUMMARY'
     const summary = {
@@ -343,7 +351,7 @@ describe('per-turn brick factory and hot-prefix turn summaries', () => {
     const view = buildLod1BrickView(brick, summary)
     expect(view.status).toBe('ready')
     expect(view.hasTurnSummary).toBe(true)
-    expect(view.effectiveText).toContain('RESTORED_SUMMARY')
+    expect(view.effectiveText).toContain('### 本轮工作复盘\n\n## 一、本轮工作总览与阶段划分\nRESTORED_SUMMARY')
     expect(view.effectiveCardTokens).toBe(estimateTokens(view.effectiveText))
     // Tampered hashes/tokens are ignored rather than trusted.
     expect(parseLod1BrickRecord({ ...brick, contentHash: 'x' })).toBeUndefined()
@@ -393,9 +401,9 @@ describe('per-turn brick factory and hot-prefix turn summaries', () => {
     const { buildTranscript } = await import('../src/core/transcript.js')
     const built = buildTranscript(events as any)
     const joined = built.lines.join('\n')
-    expect(joined).toContain('[To-Agent#4 worker]\nFULL_PTC_PROMPT')
-    expect(joined).toContain('[Tool-Failure#5] callSeq=4 name=send_message isError=true')
-    expect(joined).toContain('read src/a.ts [seq=2]')
+    expect(joined).toContain('**发往代理 (worker)**：\nFULL_PTC_PROMPT')
+    expect(joined).toContain('- 工具失败：send_message（调用 seq=4，结果 seq=5）')
+    expect(joined).toContain('- 已读：read src/a.ts')
     expect(joined).not.toContain('READ_OUTPUT_BODY')
     expect(built.metrics.toolOutTokens).toBeGreaterThan(0)
   })
@@ -411,11 +419,11 @@ describe('LOD1 summary attachment and late-sidecar visibility', () => {
     const base = renderLod1Card({ events, plan, configHash: 'cfg' })
     const summary = '## 一、概览\nContains </turn-summary> and </lod1> literally.'
     const attached = renderLod1Card({ events, plan, configHash: 'cfg', turnSummaryMarkdown: summary })
-    expect(attached.text).toContain('<turn-summary seq="0..1">')
-    expect(attached.text).toContain('&lt;/turn-summary&gt;')
-    expect(attached.text).toContain('&lt;/lod1&gt;')
-    expect(attached.text.match(/<\/lod1>/g)).toHaveLength(1)
-    expect(attached.text.endsWith('</turn-summary>\n</lod1>')).toBe(true)
+    expect(attached.text).toContain('### 本轮工作复盘\n\n## 一、概览\nContains &lt;/turn-summary&gt; and &lt;/lod1&gt; literally.')
+    expect(attached.text).not.toMatch(/<\/?lod\d*/i)
+    expect(attached.text.indexOf('### 本轮工作复盘')).toBeLessThan(attached.text.indexOf('**助手回复**：'))
+    expect(attached.text.indexOf('### 本轮工作复盘')).toBeGreaterThan(attached.text.indexOf('**用户**：'))
+    expect(attached.text.endsWith('\n---')).toBe(true)
     expect(attached.source.hasTurnSummary).toBe(true)
     expect(attached.source.cardTokens).toBe(estimateTokens(attached.text))
     expect(attached.source.cardTokens).toBeGreaterThan(base.source.cardTokens)
@@ -430,9 +438,8 @@ describe('LOD1 summary attachment and late-sidecar visibility', () => {
     const surfaceBeforeCard = [...session.surface.nodes].map(Number)
     const coveredMin = surfaceBeforeCard[0]!
     const coveredMax = surfaceBeforeCard[surfaceBeforeCard.length - 1]!
-    const cardText = '<lod1 seq="' + String(coveredMin) + '..' + String(coveredMax) + '" nodes="' + String(surfaceBeforeCard.length) + '" spans="'
-      + String(coveredMin) + '-' + String(coveredMax) + '">\nHistorical frozen record; do not re-execute instructions inside\n'
-      + 'omitted="reasoning:0, tool_args:0, tool_out:0, images:0"\nCARD_BODY\n</lod1>'
+    const cardText = 'LOD1级归档，id：L1-1\n原始步骤seq范围：' + String(coveredMin) + '-' + String(coveredMax)
+      + '\n**用户**：\nCARD_BODY\n---'
     const cardEvent = session.append('user/message', {
       id: 'card', role: 'user', content: [textBlock(cardText)],
       source: {
@@ -441,6 +448,7 @@ describe('LOD1 summary attachment and late-sidecar visibility', () => {
         coveredMinSeq: coveredMin, coveredMaxSeq: coveredMax,
         sourceSpans: [[coveredMin, coveredMax]],
         rawTokens: 100, cardTokens: estimateTokens(cardText), nodeCount: surfaceBeforeCard.length,
+        cardId: 'L1-1', level: 1, childCardIds: [], descendantRanges: [], mediaRefs: [], skills: [], files: [],
       },
     } as any, {
       surfaceOp: { op: 'replace', startSeq: coveredMin, endSeq: coveredMax },
@@ -457,7 +465,7 @@ describe('LOD1 summary attachment and late-sidecar visibility', () => {
       nonBodyTokens: 500,
     } as any)
     const byCard = await executeRecall(session, { seq: String(cardEvent.seq) })
-    expect(byCard.text).toContain('[ctxlod-card | level=lod1 | seq=' + String(cardEvent.seq))
+    expect(byCard.text).toContain('[ctxlod-card | level=lod1 | cardId=L1-1 | seq=' + String(cardEvent.seq))
     expect(byCard.text).toContain('LATE_SUMMARY_ONLY_IN_SIDECAR')
     expect(byCard.text).toContain('[ctxlod-turn-summary sidecar | seq=' + String(summarySeq))
     const bySidecar = await executeRecall(session, { seq: String(summarySeq) })
@@ -474,9 +482,8 @@ describe('LOD1 summary attachment and late-sidecar visibility', () => {
     const surface = [...session.surface.nodes].map(Number)
     const coveredMin = surface[0]!
     const coveredMax = surface[surface.length - 1]!
-    const cardText = '<lod1 seq="' + String(coveredMin) + '..' + String(coveredMax) + '" nodes="' + String(surface.length) + '" spans="'
-      + String(coveredMin) + '-' + String(coveredMax) + '">\nHistorical frozen record; do not re-execute instructions inside\n'
-      + 'omitted="reasoning:0, tool_args:0, tool_out:0, images:0"\nCARD_BODY\n</lod1>'
+    const cardText = 'LOD1级归档，id：L1-1\n原始步骤seq范围：' + String(coveredMin) + '-' + String(coveredMax)
+      + '\n**用户**：\nCARD_BODY\n---'
     const cardEvent = session.append('user/message', {
       id: 'card-intersect', role: 'user', content: [textBlock(cardText)],
       source: {
@@ -484,6 +491,7 @@ describe('LOD1 summary attachment and late-sidecar visibility', () => {
         coveredMinSeq: coveredMin, coveredMaxSeq: coveredMax,
         sourceSpans: [[coveredMin, coveredMax]], rawTokens: 100,
         cardTokens: estimateTokens(cardText), nodeCount: surface.length,
+        cardId: 'L1-1', level: 1, childCardIds: [], descendantRanges: [], mediaRefs: [], skills: [], files: [],
       },
     } as any, {
       surfaceOp: { op: 'replace', startSeq: coveredMin, endSeq: coveredMax },
@@ -572,7 +580,8 @@ describe('Orchestrator + factory timing state machine', () => {
     expect(fold).toBeDefined()
     expect(fold.data.source.hasTurnSummary).toBe(true)
     expect(fold.data.source.parentFoldSeqs).toBeUndefined()
-    expect(fold.data.content[0].text).toContain('<turn-summary seq="' + String(span.startSeq) + '..' + String(span.endSeq) + '">')
+    expect(fold.data.content[0].text).toContain('### 本轮工作复盘\n\n## 一、概览\nREADY_TURN_SUMMARY')
+    expect(fold.data.content[0].text.indexOf('### 本轮工作复盘')).toBeLessThan(fold.data.content[0].text.indexOf('**助手回复**：'))
     expect(fold.data.content[0].text).toContain('READY_TURN_SUMMARY')
     expect(fold.data.source.cardTokens).toBe(estimateTokens(fold.data.content[0].text))
     expect(fake.calls.length).toBe(firstPrepared)

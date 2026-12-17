@@ -114,26 +114,30 @@ describe('persistent unified self-summary template', () => {
     ]
     const plan = planFoldSpan({ events, surfaceNodes: [0] }, 0, 0)
     const lod1Template = readTemplate('formats/lod1-card.txt')
-    expect(lod1Template).toContain('{{range}}')
+    expect(lod1Template).toContain('{{cardId}}')
+    expect(lod1Template).toContain('{{seqRange}}')
+    expect(lod1Template).toContain('{{body}}')
     const lod1 = renderLod1Card({ events, plan, configHash: 'cfg' })
-    expect(lod1.text).toContain('<lod1 seq="0..0" nodes="1" spans="0">')
-    expect(lod1.text).toContain('omitted="reasoning:0, tool_args:0, tool_out:0, images:0"')
+    expect(lod1.text.startsWith('LOD1级归档，id：L1-1\n原始步骤seq范围：0-0\n')).toBe(true)
+    expect(lod1.text).toContain('**用户**：')
     expect(lod1.text).not.toContain('{{')
-    expect(lod1.text.endsWith('</lod1>')).toBe(true)
+    expect(lod1.text.endsWith('\n---')).toBe(true)
+    expect(lod1.text).not.toMatch(/<\/?lod/i)
 
     const parent = {
-      seq: 20, level: 1, text: lod1.text, sourceSpans: [[0, 0]] as [number, number][], rawTokens: 10,
+      seq: 20, level: 1, cardId: 'L1-1', text: lod1.text, sourceSpans: [[0, 0]] as [number, number][], rawTokens: 10,
     }
     const lod2 = renderLod2Artifact({
       level: 2,
       parents: [parent],
-      parsed: { directives: [{ seq: 0, rule: 'Keep threshold 0.85.' }], summary: 'Template rendered LOD2 summary. '.repeat(20) },
+      parsed: { directives: [{ seq: 0, rule: 'Keep threshold 0.85.' }], summary: '### 阶段总览与用户诉求\nTemplate rendered LOD2 summary. '.repeat(20) },
+      cardId: 'L2-1',
     })
-    expect(lod2.artifact.text).toContain('<lod2 seq="0..0" nodes="1" spans="0" recall="ctx_recall(seq)">')
-    expect(lod2.artifact.text).toContain('<directives>')
-    expect(lod2.artifact.text).toContain('<summary>')
-    expect(lod2.artifact.text).toContain('<coverage>')
-    expect(lod2.artifact.text).toContain('parent_cards (LOD1): seq=20[0..0]')
+    expect(lod2.artifact.text.startsWith('LOD2级归档，id：L2-1\n下级LOD1范围：L1-1，原始步骤seq范围：0-0\n')).toBe(true)
+    expect(lod2.artifact.text).toContain('### 刚性约定与约束\n- [seq=0] Keep threshold 0.85.')
+    expect(lod2.artifact.text).toContain('### 阶段总览与用户诉求')
+    expect(lod2.artifact.text.endsWith('\n---')).toBe(true)
+    expect(lod2.artifact.text).not.toMatch(/<\/?lod|coverage/i)
     expect(lod2.artifact.text).not.toContain('{{')
   })
 })

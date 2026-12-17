@@ -2,7 +2,6 @@ import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { CompactionConflictError } from '../src/host/guard.js'
 import { Orchestrator, apply, inject, name } from '../src/host/index.js'
-import { RECALL_PROMPT_SECTION } from '../src/host/prompt.js'
 import { FakeSession, userEvent } from './fixtures.js'
 
 function createPluginContext(compaction?: unknown): any {
@@ -91,7 +90,7 @@ describe('Cordis host entry', () => {
 
   it('declares the expected plugin name and required services', () => {
     expect(name).toBe('ctxlod')
-    expect(inject).toEqual(['tools', 'systemPrompt', 'sessions', 'agents', 'llm'])
+    expect(inject).toEqual(['tools', 'sessions', 'agents', 'llm'])
   })
 
   it('accepts the default recursive mode and rejects unsupported modes', () => {
@@ -167,7 +166,7 @@ describe('Cordis host entry', () => {
     const on = createPluginContext()
     expect(() => apply(on.ctx, { enableExpTools: true })).not.toThrow()
     expect(on.tools.map(tool => tool.name)).toEqual(['ctx_recall', 'ctx_exp_turn_summary'])
-    expect(on.sections).toHaveLength(1)
+    expect(on.sections).toHaveLength(0)
     on.ctx.dispose()
     expect(on.tools).toEqual([])
     expect(on.sections).toEqual([])
@@ -177,14 +176,13 @@ describe('Cordis host entry', () => {
     expect(rejected.tools).toEqual([])
   })
 
-  it('registers the single ctx_recall tool and static prompt section', () => {
+  it('registers only ctx_recall and injects zero global System Prompt sections', () => {
     const { ctx, tools, sections } = createPluginContext()
     apply(ctx, {})
     expect(tools.map(tool => tool.name)).toEqual(['ctx_recall'])
-    expect(tools[0].description).toContain('Losslessly recall')
-    expect(sections).toHaveLength(1)
-    expect(sections[0].name).toBe(RECALL_PROMPT_SECTION)
-    expect(sections[0].text({ session: new FakeSession('unknown') })).toBe('')
+    expect(tools[0].description).toContain('仅当上下文中出现')
+    expect(tools[0].description).toContain('ctx_recall(id="L3-1")')
+    expect(sections).toHaveLength(0)
     ctx.dispose()
     expect(tools).toEqual([])
     expect(sections).toEqual([])

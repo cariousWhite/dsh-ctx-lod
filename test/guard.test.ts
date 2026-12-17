@@ -12,13 +12,6 @@ import {
   safeAppendLodRecord,
 } from '../src/host/guard.js'
 import {
-  RECALL_PROMPT_RETIREMENT,
-  RECALL_PROMPT_SECTION,
-  RECALL_PROMPT_TEXT,
-  recallPromptText,
-  registerRecallPrompt,
-} from '../src/host/prompt.js'
-import {
   FakeSession,
   event,
   fakeAgent,
@@ -301,44 +294,5 @@ describe('native compaction ownership and overflow bridge', () => {
     expect(result).toBeUndefined()
     expect(nextCalls).toBe(1)
     expect(logger.warnings.join('\n')).toContain('summary exploded')
-  })
-})
-
-describe('static recall prompt', () => {
-  it('is the same literal for every managed session and empty for legacy/unknown', () => {
-    const managed = new FakeSession('managed-prompt')
-    const legacy = new FakeSession('legacy-prompt')
-    const text = recallPromptText(managed as any, id => id?.id === 'managed-prompt')
-    expect(text).toBe(RECALL_PROMPT_TEXT)
-    expect(text).toContain('ctx_recall(seq)')
-    expect(recallPromptText(legacy as any, id => id?.id === 'managed-prompt')).toBe('')
-    expect(recallPromptText(undefined, () => true)).toBe('')
-    expect(recallPromptText(managed as any, () => true)).toBe(recallPromptText(managed as any, () => true))
-  })
-
-  it('registers one fixed-order non-interpolated prompt section', () => {
-    const sections: any[] = []
-    const cleanups: any[] = []
-    const ctx: any = {
-      systemPrompt: {
-        section(section: any) {
-          sections.push(section)
-          return () => {}
-        },
-      },
-      effect(callback: () => any) {
-        const cleanup = callback()
-        cleanups.push(cleanup)
-        return () => { cleanup?.() }
-      },
-    }
-    registerRecallPrompt(ctx, () => true)
-    expect(sections).toHaveLength(1)
-    expect(sections[0].name).toBe(RECALL_PROMPT_SECTION)
-    expect(sections[0].order).toBe(100)
-    expect(sections[0].interpolate).toBe(false)
-    expect(sections[0].retirement).toBe(RECALL_PROMPT_RETIREMENT)
-    expect(sections[0].text({ session: { id: 'x' } })).toBe(RECALL_PROMPT_TEXT)
-    expect(sections[0].text({ session: { id: 'x' } })).toBe(sections[0].text({ session: { id: 'x' } }))
   })
 })

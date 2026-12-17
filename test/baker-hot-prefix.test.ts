@@ -98,11 +98,13 @@ describe('Lod2Baker hot-prefix truncation with cache gate', () => {
       expect(serialized).toContain('Requirement 2')
       const appendedPrompt = messages[messages.length - 1]?.content[0]?.text ?? ''
       expect(appendedPrompt).toContain('## 刚性约定与约束')
-      expect(appendedPrompt).toContain('共 2 张已冻结的 LOD1 卡片')
+      expect(appendedPrompt).toContain('共 2 段已归档的 LOD1 记录')
       expect(appendedPrompt).not.toContain(fixture.folds[1].text)
-      expect(artifact?.text).toContain('<directives>')
+      expect(artifact?.text).toContain('LOD2级归档，id：L2-1')
+      expect(artifact?.text).toContain('### 刚性约定与约束')
       expect(artifact?.text).toContain('Keep main-model route and threshold 0.85.')
-      expect(artifact?.text).toContain('<coverage>')
+      expect(artifact?.text).toContain('### 阶段总览与用户诉求')
+      expect(artifact?.text).not.toContain('<coverage>')
     } finally {
       baker.dispose()
     }
@@ -164,7 +166,7 @@ describe('Lod2Baker hot-prefix truncation with cache gate', () => {
       expect(options.tools).toBeUndefined()
       expect(options.sessionId).toBeUndefined()
       const cold = options.messages[0]?.content?.[0]?.text as string
-      expect(cold).toContain('以下是待压缩的 2 张已冻结 LOD1 卡片')
+      expect(cold).toContain('以下是待压缩的 2 张已冻结 LOD1 归档')
       expect(cold).toContain('## 刚性约定与约束')
       expect(cold).toContain(fixture.folds[0].text)
       expect(cold).not.toContain('FUTURE_AFTER_TARGET_SECRET')
@@ -195,7 +197,7 @@ describe('Lod2Baker hot-prefix truncation with cache gate', () => {
       const options = fake.calls[0]?.options as any
       expect(options.tools).toBeUndefined()
       expect(options.system).toBeUndefined()
-      expect(options.messages[0]?.content?.[0]?.text).toContain('以下是待压缩的 2 张已冻结 LOD1 卡片')
+      expect(options.messages[0]?.content?.[0]?.text).toContain('以下是待压缩的 2 张已冻结 LOD1 归档')
     } finally {
       baker.dispose()
     }

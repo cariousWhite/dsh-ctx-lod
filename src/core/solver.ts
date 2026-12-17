@@ -14,7 +14,7 @@
  * emergency ceiling, which permits mechanical LOD1 folding of raw turns.
  */
 
-import type { LodArtifact, TurnSummaryStatus } from '../types.js'
+import type { LodArtifact, LodFileRef, LodMediaRef, LodSkillRef, TurnSummaryStatus } from '../types.js'
 import { normalizeSourceSpans, type Span } from './spans.js'
 
 export type SolverMode = 'default'
@@ -91,6 +91,10 @@ export interface SolverLod1Brick {
   readonly text: string
   readonly hasTurnSummary: boolean
   readonly turnSummaryStatus: TurnSummaryStatus
+  readonly cardId?: string
+  readonly mediaRefs?: readonly LodMediaRef[]
+  readonly skills?: readonly LodSkillRef[]
+  readonly files?: readonly LodFileRef[]
 }
 
 export interface SolverInput {

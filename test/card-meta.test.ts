@@ -1,0 +1,105 @@
+import { describe, expect, it } from 'vitest'
+import { commitHigherLodFold, commitLod1Fold } from '../src/host/commit.js'
+import { renderLod2Artifact } from '../src/core/lod2.js'
+import { buildMediaRegistry, nextCardId } from '../src/core/card-meta.js'
+import {
+  appendAssistantMessage, appendUserMessage, createRealSession, imageBlock, restoreRealSession, textBlock,
+} from './fixtures.js'
+
+function appendTurnWithImage(session: any, label: string, imageId: string): void {
+  appendUserMessage(session, [textBlock('request ' + label + ' exact identifier deepseek-v4.1-flash. ' + 'detail '.repeat(180)), imageBlock(imageId, imageId + '.png')])
+  appendAssistantMessage(session, 'reply ' + label + ' threshold 0.85. ' + 'done '.repeat(30))
+}
+
+describe('short card id and media id persistence', () => {
+  it('reserves monotonic ids from persisted sidecar records as well as committed cards', () => {
+    const events: any[] = [
+      { seq: 0, time: 0, type: 'plugin:ctxlod/artifact', ignorable: true, data: { cardId: 'L2-4' } },
+      { seq: 1, time: 0, type: 'plugin:ctxlod/lod1-brick', ignorable: true, data: { cardId: 'L1-7' } },
+      { seq: 2, time: 0, type: 'plugin:ctxlod/turn-segment', ignorable: true, data: { cardId: 'L1-2' } },
+    ]
+    expect(nextCardId(events, 1)).toBe('L1-8')
+    expect(nextCardId(events, 2)).toBe('L2-5')
+    expect(nextCardId(events, 3)).toBe('L3-1')
+  })
+
+  it('assigns M-n by first raw appearance, dedupes attachments, and keeps ids stable after restore and fork', async () => {
+    const firstEvents = [
+      { seq: 0, time: 0, type: 'user/message', data: { content: [imageBlock('a'), imageBlock('b')] } },
+      { seq: 1, time: 0, type: 'user/message', data: { content: [imageBlock('b'), imageBlock('c')] } },
+    ]
+    const registry = buildMediaRegistry(firstEvents as any)
+    expect(registry.refs).toEqual([
+      { mediaId: 'M-1', seq: 0, attachmentId: 'sha256:a', mime: 'image/png' },
+      { mediaId: 'M-2', seq: 0, attachmentId: 'sha256:b', mime: 'image/png' },
+      { mediaId: 'M-3', seq: 1, attachmentId: 'sha256:c', mime: 'image/png' },
+    ])
+
+    const { session } = createRealSession('ids-original')
+    appendTurnWithImage(session, 'one', 'a')
+    const first = await commitLod1Fold({ session, startIndex: 0, endIndex: 1, configHash: 'cfg' })
+    expect(first.source.cardId).toBe('L1-1')
+    expect(first.source.mediaRefs).toEqual([{ mediaId: 'M-1', seq: Number(first.source.coveredMinSeq), attachmentId: 'sha256:a', mime: 'image/png' }])
+    expect(first.text).toContain('（附图片 [M-1]）')
+    expect(first.text).toContain('LOD1级归档，id：L1-1')
+
+    appendTurnWithImage(session, 'two', 'b')
+    const second = await commitLod1Fold({ session, startIndex: 1, endIndex: 2, configHash: 'cfg' })
+    expect(second.source.cardId).toBe('L1-2')
+    expect(second.source.mediaRefs).toEqual([{ mediaId: 'M-2', seq: Number(second.source.coveredMinSeq), attachmentId: 'sha256:b', mime: 'image/png' }])
+    expect(second.text).toContain('（附图片 [M-2]）')
+
+    const parents = [first, second].map(fold => ({
+      seq: Number(fold.seq), level: 1, cardId: fold.source.cardId as string, text: fold.text,
+      sourceSpans: fold.source.sourceSpans, rawTokens: fold.source.rawTokens,
+      mediaRefs: fold.source.mediaRefs, skills: fold.source.skills, files: fold.source.files,
+    }))
+    const parsedSummary = { directives: [{ rule: 'Keep exact identifier deepseek-v4.1-flash.' }], summary: '### 阶段总览与用户诉求\nTwo turns were archived.' }
+    const l2 = renderLod2Artifact({ level: 2, parents, parsed: parsedSummary, cardId: 'L2-1' })
+    expect(l2.artifact.text).toContain('下级LOD1范围：L1-1 - L1-2')
+    expect(l2.artifact.mediaRefs?.map(ref => ref.mediaId)).toEqual(['M-1', 'M-2'])
+    const promoted = await commitHigherLodFold({ session, startIndex: 0, endIndex: 1, configHash: 'cfg', artifact: l2.artifact })
+    expect(promoted.source.cardId).toBe('L2-1')
+    expect(promoted.source.level).toBe(2)
+    expect(promoted.source.childCardIds).toEqual(['L1-1', 'L1-2'])
+    expect(promoted.source.descendantRanges).toEqual([{ level: 1, firstId: 'L1-1', lastId: 'L1-2' }])
+    expect(promoted.source.mediaRefs).toEqual(l2.artifact.mediaRefs)
+    expect(promoted.source.directives).toEqual(parsedSummary.directives)
+    expect(promoted.source.summary).toBe(parsedSummary.summary)
+
+    appendTurnWithImage(session, 'three', 'c')
+    const third = await commitLod1Fold({ session, startIndex: 1, endIndex: 2, configHash: 'cfg' })
+    expect(third.source.cardId).toBe('L1-3')
+    expect(third.source.mediaRefs?.[0]?.mediaId).toBe('M-3')
+    expect(third.text).toContain('（附图片 [M-3]）')
+
+    // Restart from the complete append-only log: ids continue monotonically.
+    const eventsAtRestart = await session.readEvents()
+    const restored = restoreRealSession('ids-restart', eventsAtRestart)
+    expect(nextCardId(eventsAtRestart, 1)).toBe('L1-4')
+    expect(nextCardId(eventsAtRestart, 2)).toBe('L2-2')
+    const l2Raw = (await restored.session.readEvents()).find((event: any) => event.data?.source?.cardId === 'L2-1') as any
+    expect(l2Raw.data.source).toMatchObject({
+      cardId: 'L2-1', level: 2, childCardIds: ['L1-1', 'L1-2'], directives: parsedSummary.directives, summary: parsedSummary.summary,
+    })
+    appendTurnWithImage(restored.session, 'four', 'd')
+    const fourthStart = restored.session.surface.nodes.length - 2
+    const fourth = await commitLod1Fold({ session: restored.session, startIndex: fourthStart, endIndex: fourthStart + 1, configHash: 'cfg' })
+    expect(fourth.source.cardId).toBe('L1-4')
+    expect(fourth.source.mediaRefs?.[0]?.mediaId).toBe('M-4')
+    expect(fourth.text).toContain('（附图片 [M-4]）')
+
+    // Fork inherits the same prefix and continues with the next free L1 id and M id.
+    const forkEvents = await restored.session.readEvents()
+    const fork = restoreRealSession('ids-fork', forkEvents, true)
+    expect(nextCardId(forkEvents, 1)).toBe('L1-5')
+    appendTurnWithImage(fork.session, 'five', 'e')
+    const fifthStart = fork.session.surface.nodes.length - 2
+    const fifth = await commitLod1Fold({ session: fork.session, startIndex: fifthStart, endIndex: fifthStart + 1, configHash: 'cfg' })
+    expect(fifth.source.cardId).toBe('L1-5')
+    expect(fifth.source.mediaRefs?.[0]?.mediaId).toBe('M-5')
+    expect(fifth.text).toContain('（附图片 [M-5]）')
+    // The original branch stays untouched by fork-only events.
+    expect((await restored.session.readEvents()).some((event: any) => event.data?.source?.cardId === 'L1-5')).toBe(false)
+  })
+})

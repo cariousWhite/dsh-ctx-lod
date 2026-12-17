@@ -57,6 +57,10 @@ export interface Lod1SegmentReplacement {
   readonly text: string
   readonly rawTokens: number
   readonly hasTurnSummary: boolean
+  readonly cardId?: string
+  readonly mediaRefs?: readonly import('../types.js').LodMediaRef[]
+  readonly skills?: readonly import('../types.js').LodSkillRef[]
+  readonly files?: readonly import('../types.js').LodFileRef[]
 }
 
 export interface Lod1BrickSource {
@@ -414,7 +418,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     if (plan.coveredMinSeq <= previousBoundary) return
     const userIndex = surfaceNodes.indexOf(userSeq)
     if (userIndex >= 0 && plan.startIndex <= userIndex) return
-    const card = renderLod1Card({ events, plan, configHash: this.configHash })
+    const card = renderLod1Card({ events, plan, configHash: this.configHash, stage: 'in-turn-segment' })
     const measurement = measureTurnNonBodyTokens(events, plan.coveredMinSeq, plan.coveredMaxSeq)
     const record: TurnSegmentRecord = {
       schemaVersion: 1,
@@ -438,6 +442,10 @@ export class TurnSummarizer implements Lod1BrickSource {
       status: 'pending',
       sourceSpans: normalizeSourceSpans(card.source.sourceSpans).map(span => [span[0], span[1]] as [number, number]),
       configHash: this.configHash,
+      ...(card.source.cardId === undefined ? {} : { cardId: card.source.cardId }),
+      mediaRefs: card.source.mediaRefs ?? [],
+      skills: card.source.skills ?? [],
+      files: card.source.files ?? [],
     }
     try {
       await safeAppendLodRecord(session, TURN_SEGMENT_RECORD_TYPE, record, this.appendRecord)
@@ -528,6 +536,10 @@ export class TurnSummarizer implements Lod1BrickSource {
         text: card.text,
         sourceSpans: normalizeSourceSpans(card.source.sourceSpans).map(span => [span[0], span[1]] as [number, number]),
         configHash: this.configHash,
+        ...(card.source.cardId === undefined ? {} : { cardId: card.source.cardId }),
+        mediaRefs: card.source.mediaRefs ?? [],
+        skills: card.source.skills ?? [],
+        files: card.source.files ?? [],
       }
       try {
         await safeAppendLodRecord(session, LOD1_BRICK_RECORD_TYPE, record, this.appendRecord)
@@ -607,6 +619,10 @@ export class TurnSummarizer implements Lod1BrickSource {
       text: card.text,
       sourceSpans: normalizeSourceSpans(card.source.sourceSpans).map(span => [span[0], span[1]] as [number, number]),
       configHash: this.configHash,
+      ...(card.source.cardId === undefined ? {} : { cardId: card.source.cardId }),
+      mediaRefs: card.source.mediaRefs ?? [],
+      skills: card.source.skills ?? [],
+      files: card.source.files ?? [],
     }
     try {
       await safeAppendLodRecord(session, LOD1_BRICK_RECORD_TYPE, record, this.appendRecord)
@@ -759,6 +775,10 @@ export class TurnSummarizer implements Lod1BrickSource {
         text: record.text,
         rawTokens: record.rawTokens,
         hasTurnSummary: true,
+        ...(record.cardId === undefined ? {} : { cardId: record.cardId }),
+        ...(record.mediaRefs === undefined ? {} : { mediaRefs: record.mediaRefs }),
+        ...(record.skills === undefined ? {} : { skills: record.skills }),
+        ...(record.files === undefined ? {} : { files: record.files }),
       })
     }
     return result.sort((a, b) =>

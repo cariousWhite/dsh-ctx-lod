@@ -11,10 +11,17 @@ import {
   lodKindForLevel,
   lodLevelOfKind,
   lodNameForLevel,
+  type LodDescendantRange,
+  type LodDirective,
+  type LodFileRef,
   type LodArtifact,
   type LodFoldSource,
+  type LodMediaRef,
+  type LodSkillRef,
 } from '../types.js'
 import { renderLod1Card } from '../core/lod1.js'
+import { collectLod1Anchors } from '../core/lod2.js'
+import { buildMediaRegistry, nextCardId, normalizeCardId, normalizeFileRefs, normalizeMediaRefs, normalizeSkillRefs } from '../core/card-meta.js'
 import { estimateTokens } from '../core/tokens.js'
 import { normalizeSourceSpans, ownFoldSourceOf, planFoldSpan, type FoldSpanPlan, type Span } from '../core/spans.js'
 
@@ -52,6 +59,11 @@ export interface CommitLod1FoldOptions {
     readonly text: string
     readonly rawTokens: number
     readonly hasTurnSummary?: boolean
+    readonly cardId?: string
+    readonly mediaRefs?: readonly LodMediaRef[]
+    readonly skills?: readonly LodSkillRef[]
+    readonly files?: readonly LodFileRef[]
+    readonly stage?: 'in-turn-segment'
   }
 }
 
@@ -186,11 +198,13 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
     let text: string
     let rawTokens: number
     let hasTurnSummary: boolean
+    let source: LodFoldSource
     if (options.prebuilt === undefined) {
       const card = renderLod1Card({ events, plan, configHash })
       text = card.text
       rawTokens = card.source.rawTokens
       hasTurnSummary = card.source.hasTurnSummary === true
+      source = card.source
     } else {
       if (typeof options.prebuilt.text !== 'string' || options.prebuilt.text.trim().length === 0) {
         throw new FoldConflictError('prebuilt LOD1 card text must be a non-empty string')
@@ -201,21 +215,47 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
       text = options.prebuilt.text
       rawTokens = options.prebuilt.rawTokens
       hasTurnSummary = options.prebuilt.hasTurnSummary === true
-    }
-    const source: LodFoldSource = {
-      kind: 'ctxlod-lod1',
-      form: 'notice',
-      summary: 'ctxlod-lod1 frozen history seq ' + String(plan.coveredMinSeq) + '..' + String(plan.coveredMaxSeq)
-        + ' (' + String(plan.nodeCount) + ' nodes)',
-      schemaVersion: 1,
-      configHash,
-      coveredMinSeq: plan.coveredMinSeq,
-      coveredMaxSeq: plan.coveredMaxSeq,
-      sourceSpans: plan.sourceSpans.map(([start, end]) => [start, end] as [number, number]),
-      rawTokens,
-      cardTokens: estimateTokens(text),
-      nodeCount: plan.nodeCount,
-      ...(hasTurnSummary ? { hasTurnSummary: true } : {}),
+      if (options.prebuilt.cardId !== undefined && normalizeCardId(options.prebuilt.cardId) === undefined) {
+        throw new FoldConflictError('prebuilt LOD1 cardId must match L1-{n}')
+      }
+      const cardId = normalizeCardId(options.prebuilt.cardId) ?? nextCardId(events, 1)
+      const anchors = collectLod1Anchors(events, plan.sourceSpans)
+      const registry = buildMediaRegistry(events)
+      const fallbackMedia: LodMediaRef[] = []
+      for (const image of anchors.images) {
+        const ref = registry.byAttachment.get(image.attachmentId)
+        if (ref !== undefined) fallbackMedia.push({ ...ref })
+      }
+      const mediaRefs = options.prebuilt.mediaRefs === undefined ? fallbackMedia : normalizeMediaRefs(options.prebuilt.mediaRefs)
+      const skills = options.prebuilt.skills === undefined
+        ? anchors.skills.map(skill => ({ seq: skill.seq, name: skill.name }))
+        : normalizeSkillRefs(options.prebuilt.skills)
+      const files = options.prebuilt.files === undefined
+        ? anchors.files.map(file => ({ seq: file.seq, path: file.path }))
+        : normalizeFileRefs(options.prebuilt.files)
+      const stage = options.prebuilt.stage === 'in-turn-segment'
+      source = {
+        kind: 'ctxlod-lod1',
+        form: 'notice',
+        summary: 'ctxlod LOD1 archive ' + cardId + ' seq ' + String(plan.coveredMinSeq) + '-' + String(plan.coveredMaxSeq),
+        schemaVersion: 1,
+        configHash,
+        cardId,
+        level: 1,
+        ...(stage ? { stage: 'in-turn-segment' as const } : {}),
+        coveredMinSeq: plan.coveredMinSeq,
+        coveredMaxSeq: plan.coveredMaxSeq,
+        sourceSpans: plan.sourceSpans.map(([start, end]) => [start, end] as [number, number]),
+        childCardIds: [],
+        descendantRanges: [],
+        mediaRefs,
+        skills,
+        files,
+        rawTokens,
+        cardTokens: estimateTokens(text),
+        nodeCount: plan.nodeCount,
+        ...(hasTurnSummary ? { hasTurnSummary: true } : {}),
+      }
     }
     const appended = appendFrozenReplacement(session, baseline, text, source)
     return {
@@ -310,17 +350,36 @@ export async function commitHigherLodFold(options: CommitHigherLodFoldOptions): 
     }
 
     const levelName = lodNameForLevel(artifact.level)
-    const range = String(plan.coveredMinSeq) + '..' + String(plan.coveredMaxSeq)
+    const range = String(plan.coveredMinSeq) + '-' + String(plan.coveredMaxSeq)
+    if (artifact.cardId !== undefined && normalizeCardId(artifact.cardId) === undefined) {
+      throw new FoldConflictError('higher-LOD artifact cardId must match L{n}-{n}')
+    }
+    const cardId = normalizeCardId(artifact.cardId) ?? nextCardId(events, artifact.level)
+    const childCardIds = (artifact.childCardIds ?? []).map(id => normalizeCardId(id)).filter((id): id is string => id !== undefined)
+    const descendantRanges: LodDescendantRange[] = (artifact.descendantRanges ?? []).map(item => ({ ...item }))
+    const mediaRefs: LodMediaRef[] = normalizeMediaRefs(artifact.mediaRefs)
+    const skills: LodSkillRef[] = normalizeSkillRefs(artifact.skills)
+    const files: LodFileRef[] = normalizeFileRefs(artifact.files)
+    const directives: LodDirective[] = (artifact.directives ?? []).map(item => ({ ...item }))
+    const summary = artifact.summary ?? ''
     const source: LodFoldSource = {
       kind: lodKindForLevel(artifact.level),
       form: 'notice',
-      summary: 'ctxlod-' + levelName + ' frozen history seq ' + range + ' (' + String(plan.nodeCount) + ' nodes)',
       schemaVersion: 1,
       configHash,
+      cardId,
+      level: artifact.level,
       coveredMinSeq: plan.coveredMinSeq,
       coveredMaxSeq: plan.coveredMaxSeq,
       sourceSpans: plan.sourceSpans.map(([start, end]) => [start, end] as [number, number]),
       parentFoldSeqs: actualParents,
+      childCardIds,
+      descendantRanges,
+      mediaRefs,
+      skills,
+      files,
+      directives,
+      summary,
       rawTokens,
       cardTokens: artifact.cardTokens,
       nodeCount: plan.nodeCount,

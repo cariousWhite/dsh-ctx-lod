@@ -5,7 +5,6 @@ import type {} from '@deepseek-ai/dsh-agent'
 import type {} from '@deepseek-ai/dsh-compaction'
 import type {} from '@deepseek-ai/dsh-llm'
 import type {} from '@deepseek-ai/dsh-session'
-import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import {
   SessionGuard,
@@ -13,7 +12,6 @@ import {
   computeConfigHash,
   createOverflowBridge,
 } from './guard.js'
-import { registerRecallPrompt } from './prompt.js'
 import { createRecallTool } from './recall.js'
 import { Orchestrator } from './orchestrator.js'
 import { Lod2Baker } from './baker.js'
@@ -22,7 +20,7 @@ import { DEFAULT_SOLVER_RULES, type SolverRules } from '../core/solver.js'
 import { TurnSummarizer } from './turn-summarizer.js'
 
 export const name = 'ctxlod'
-export const inject = ['tools', 'systemPrompt', 'sessions', 'agents', 'llm'] as const
+export const inject = ['tools', 'sessions', 'agents', 'llm'] as const
 
 /** Phase 3B keeps the single default recursive mode and adds an optional paired summary route. */
 export interface Config {
@@ -206,7 +204,6 @@ export function apply(ctx: Context, config: Config = {}): void {
       getMessageProjections: () => ctx.sessions.messageProjections,
     })), 'ctxlod.ctx_exp_turn_summary'))
   }
-  disposers.push(registerRecallPrompt(ctx, session => guard.isManaged(session)))
   guard.attach(ctx)
   orchestrator.attach(ctx)
   turnSummarizer.attach(ctx)
@@ -246,7 +243,6 @@ export function apply(ctx: Context, config: Config = {}): void {
 }
 
 export * from './guard.js'
-export * from './prompt.js'
 export * from './recall.js'
 export * from './commit.js'
 export * from './orchestrator.js'

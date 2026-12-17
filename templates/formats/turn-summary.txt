@@ -1,3 +1,0 @@
-<turn-summary seq="{{startSeq}}..{{endSeq}}">
-{{markdown}}
-</turn-summary>

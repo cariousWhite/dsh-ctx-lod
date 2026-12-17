@@ -24,6 +24,36 @@ export const RECALL_INCLUDE_VALUES: readonly RecallInclude[] = [
   'image',
 ]
 
+/** Stable short id of one archived media occurrence, e.g. `M-1`. */
+export interface LodMediaRef {
+  readonly mediaId: string
+  readonly seq: number
+  readonly attachmentId: string
+  readonly mime?: string
+}
+
+export interface LodSkillRef {
+  readonly seq: number
+  readonly name: string
+}
+
+export interface LodFileRef {
+  readonly seq: number
+  readonly path: string
+}
+
+/** Deterministic contiguous short-id range summary for one lower level. */
+export interface LodDescendantRange {
+  readonly level: number
+  readonly firstId: string
+  readonly lastId: string
+}
+
+export interface LodDirective {
+  readonly seq?: number
+  readonly rule: string
+}
+
 /** Recursive LOD level name (`lod1`, `lod2`, `lod3`, ...). */
 export type LodLevel = `lod${number}`
 /** Recursive frozen fold source kind (`ctxlod-lod1`, `ctxlod-lod2`, ...). */
@@ -60,14 +90,27 @@ export function lodNameForLevel(level: number): LodLevel {
 export interface LodFoldSource {
   readonly kind: LodSourceKind
   readonly form: 'notice'
-  /** Required by the host's `ContextFormed` notice form. */
+  /** Required by the host's `ContextFormed` notice form; for LOD2+ this is the structured model narrative summary. */
   readonly summary: string
   readonly schemaVersion: 1
   readonly configHash: string
   readonly coveredMinSeq: number
   readonly coveredMaxSeq: number
   readonly sourceSpans: readonly (readonly [number, number])[]
+  /** Stable short archive id (`L1-1`, `L2-1`, ...), persisted on the replacement event. */
+  readonly cardId?: string
+  /** Numeric LOD level, mirrored from `kind` for structured drill-down. */
+  readonly level?: number
+  /** Present only for an intra-turn segment LOD1 card. */
+  readonly stage?: 'in-turn-segment'
   readonly parentFoldSeqs?: readonly number[]
+  readonly childCardIds?: readonly string[]
+  readonly descendantRanges?: readonly LodDescendantRange[]
+  readonly mediaRefs?: readonly LodMediaRef[]
+  readonly skills?: readonly LodSkillRef[]
+  readonly files?: readonly LodFileRef[]
+  /** Structured model-authored rules for LOD2+ only. */
+  readonly directives?: readonly LodDirective[]
   readonly rawTokens: number
   readonly cardTokens: number
   readonly nodeCount: number
@@ -89,6 +132,14 @@ export interface LodArtifact {
   readonly rawTokens?: number
   readonly sourceSpans: readonly (readonly [number, number])[]
   readonly parentFoldSeqs?: readonly number[]
+  readonly cardId?: string
+  readonly childCardIds?: readonly string[]
+  readonly descendantRanges?: readonly LodDescendantRange[]
+  readonly mediaRefs?: readonly LodMediaRef[]
+  readonly skills?: readonly LodSkillRef[]
+  readonly files?: readonly LodFileRef[]
+  readonly directives?: readonly LodDirective[]
+  readonly summary?: string
 }
 
 /** Sidecar payload for one validated, immutable higher-LOD artifact. */
@@ -102,6 +153,14 @@ export interface LodArtifactRecord {
   readonly sourceSpans: readonly (readonly [number, number])[]
   readonly parentFoldSeqs: readonly number[]
   readonly contentHash: string
+  readonly cardId?: string
+  readonly childCardIds?: readonly string[]
+  readonly descendantRanges?: readonly LodDescendantRange[]
+  readonly mediaRefs?: readonly LodMediaRef[]
+  readonly skills?: readonly LodSkillRef[]
+  readonly files?: readonly LodFileRef[]
+  readonly directives?: readonly LodDirective[]
+  readonly summary?: string
 }
 
 /** Sidecar marker proving a session was admitted while this plugin was active. */
@@ -129,6 +188,10 @@ export interface Lod1BrickRecord {
   readonly text: string
   readonly sourceSpans: readonly (readonly [number, number])[]
   readonly configHash: string
+  readonly cardId?: string
+  readonly mediaRefs?: readonly LodMediaRef[]
+  readonly skills?: readonly LodSkillRef[]
+  readonly files?: readonly LodFileRef[]
 }
 
 export interface TurnSummaryUsageRecord {
@@ -203,6 +266,10 @@ export interface TurnSegmentRecord {
   readonly selfSummaryTokens?: number
   readonly sourceSpans: readonly (readonly [number, number])[]
   readonly configHash: string
+  readonly cardId?: string
+  readonly mediaRefs?: readonly LodMediaRef[]
+  readonly skills?: readonly LodSkillRef[]
+  readonly files?: readonly LodFileRef[]
   readonly usage?: TurnSummaryUsageRecord
   readonly durationMs?: number
   readonly route?: {
@@ -214,6 +281,7 @@ export interface TurnSegmentRecord {
 export type FoldedInfo = {
   readonly seq: number
   readonly level: LodLevel
+  readonly cardId?: string
 }
 
 export type RecallImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
@@ -237,6 +305,13 @@ export interface RecallCardInfo {
   readonly sourceSpans: [number, number][]
   /** Direct lower-level card seqs absorbed by this card; empty for LOD1. */
   readonly parentFoldSeqs: number[]
+  readonly cardId?: string
+  readonly stage?: 'in-turn-segment'
+  readonly childCardIds?: string[]
+  readonly descendantRanges?: LodDescendantRange[]
+  readonly mediaRefs?: LodMediaRef[]
+  readonly directives?: LodDirective[]
+  readonly hasTurnSummary?: boolean
 }
 
 export interface RecallEventMeta {
@@ -260,7 +335,9 @@ export interface RecallResult {
 }
 
 export interface RecallArgs {
-  seq: string
+  seq?: string
+  id?: string
+  query?: string
   offset?: number
   limit?: number
   grep?: string

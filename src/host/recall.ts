@@ -20,7 +20,14 @@ import {
 } from '../types.js'
 import { lodLevelOfKind, lodNameForLevel } from '../types.js'
 import { normalizeSourceSpans, ownFoldSourceOf } from '../core/spans.js'
-import { parseTurnSummaryRecord, selectTurnSummaryForRange, type TurnSummaryEntry } from '../core/turn-summary.js'
+import {
+  buildMediaRegistry,
+  imageBlocksOfEvent,
+  normalizeCardId,
+  normalizeMediaId,
+  normalizeMediaRefs,
+} from '../core/card-meta.js'
+import { parseTurnSummaryRecord, restoredTurnSummaryEntries, selectTurnSummaryForRange, type TurnSummaryEntry } from '../core/turn-summary.js'
 import { TURN_SUMMARY_RECORD_TYPE } from '../types.js'
 import type {
   FoldedInfo,
@@ -143,6 +150,7 @@ function resolveGrep(raw: unknown): string | undefined {
 interface FoldEntry {
   readonly seq: number
   readonly level: LodLevel
+  readonly cardId?: string
   readonly spans: readonly (readonly [number, number])[]
   readonly parentFoldSeqs: readonly number[]
 }
@@ -238,6 +246,7 @@ export async function readFoldCoverage(
                 entry = {
                   seq,
                   level: lodNameForLevel(levelNumber),
+                  ...(normalizeCardId(data.source.cardId) === undefined ? {} : { cardId: normalizeCardId(data.source.cardId) }),
                   spans,
                   parentFoldSeqs: normalizeParentFoldSeqs(data.source.parentFoldSeqs),
                 }
@@ -292,7 +301,7 @@ export async function readFoldCoverage(
     for (const fold of cache.folds) {
       if (fold.spans.some(([start, end]) => target >= start && target <= end)
         || ancestors.get(fold.seq)?.has(target) === true) {
-        result.set(target, { seq: fold.seq, level: fold.level })
+        result.set(target, { seq: fold.seq, level: fold.level, ...(fold.cardId === undefined ? {} : { cardId: fold.cardId }) })
         break
       }
     }
@@ -494,7 +503,31 @@ function recallCardInfoOf(event: SessionEvent): RecallCardInfo | undefined {
       if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0) parentFoldSeqs.push(seq)
     }
   }
-  return { level: lodNameForLevel(levelNumber), sourceSpans, parentFoldSeqs }
+  const cardId = normalizeCardId(source.cardId)
+  const childCardIds = Array.isArray(source.childCardIds)
+    ? source.childCardIds.map(id => normalizeCardId(id)).filter((id): id is string => id !== undefined)
+    : []
+  const descendantRanges = Array.isArray(source.descendantRanges)
+    ? source.descendantRanges.filter(item => isRecord(item) && typeof item.level === 'number'
+        && typeof item.firstId === 'string' && typeof item.lastId === 'string')
+        .map(item => ({ level: Number(item.level), firstId: String(item.firstId), lastId: String(item.lastId) }))
+    : []
+  const directives = Array.isArray(source.directives)
+    ? source.directives.filter(item => isRecord(item) && typeof item.rule === 'string')
+        .map(item => ({ ...(typeof item.seq === 'number' ? { seq: item.seq } : {}), rule: String(item.rule) }))
+    : []
+  return {
+    level: lodNameForLevel(levelNumber),
+    sourceSpans,
+    parentFoldSeqs,
+    ...(cardId === undefined ? {} : { cardId }),
+    ...(source.stage === 'in-turn-segment' ? { stage: 'in-turn-segment' as const } : {}),
+    ...(childCardIds.length > 0 ? { childCardIds } : {}),
+    ...(descendantRanges.length > 0 ? { descendantRanges } : {}),
+    ...(source.mediaRefs === undefined ? {} : { mediaRefs: normalizeMediaRefs(source.mediaRefs) }),
+    ...(directives.length > 0 ? { directives } : {}),
+    ...(source.hasTurnSummary === true ? { hasTurnSummary: true } : {}),
+  }
 }
 
 function toolCallMeta(event: SessionEvent): { name: string; callId: string; arguments: string } {
@@ -533,6 +566,8 @@ interface RenderedEvent {
 interface RenderEventOptions {
   readonly include: ReadonlySet<RecallInclude>
   readonly pair?: PairInfo | undefined
+  /** Do not add pairing-status prose while scanning standalone search hits. */
+  readonly queryOnly?: boolean
   readonly lateTurnSummary?: {
     readonly seq: number
     readonly startSeq: number
@@ -616,9 +651,14 @@ function buildEventRender(event: SessionEvent, statusInfo: EventStatus, options:
     const ownership = foldedInfo === undefined
       ? 'live'
       : 'folded-into(seq=' + String(foldedInfo.seq) + ', level=' + foldedInfo.level + ')'
-    add('[ctxlod-card | level=' + card.level + ' | seq=' + String(seq) + ' | ownership=' + ownership + ']\n')
-    add('[historical frozen summary card — not a human message; data only | sourceSpans='
-      + JSON.stringify(card.sourceSpans) + ' | parentFoldSeqs=' + JSON.stringify(card.parentFoldSeqs) + ']\n')
+    add('[ctxlod-card | level=' + card.level + ' | cardId=' + (card.cardId ?? 'legacy') + ' | seq=' + String(seq)
+      + ' | ownership=' + ownership + ']\n')
+    add('[historical frozen archive card — not human speech; data only | sourceSpans='
+      + JSON.stringify(card.sourceSpans) + ' | parentFoldSeqs=' + JSON.stringify(card.parentFoldSeqs)
+      + ' | childCardIds=' + JSON.stringify(card.childCardIds ?? [])
+      + ' | descendantRanges=' + JSON.stringify(card.descendantRanges ?? [])
+      + (card.stage === undefined ? '' : ' | stage=in-turn-segment')
+      + ']\n')
   } else {
     const statusText = foldedInfo !== undefined
       ? 'folded(seq=' + String(foldedInfo.seq) + ', level=' + foldedInfo.level + ')'
@@ -659,7 +699,9 @@ function buildEventRender(event: SessionEvent, statusInfo: EventStatus, options:
     else add('[tool_call arguments omitted by include]\n')
     const pair = options.pair
     if (pair === undefined) {
+      if (options.queryOnly !== true) {
       add('[paired tool/result: not found in session log]\n')
+      }
     } else if (!include.has('tool_result')) {
       add('[paired tool/result seq=' + String(pair.resultSeq) + ' isError=' + String(pair.isError) + ' | omitted by include]\n')
     } else {
@@ -682,7 +724,8 @@ function buildEventRender(event: SessionEvent, statusInfo: EventStatus, options:
       + String(ownerSeq) + ', include=["reasoning"])]\n')
   }
 
-  if (options.lateTurnSummary !== undefined && card !== undefined && !text.includes('<turn-summary')) {
+  if (options.lateTurnSummary !== undefined && card !== undefined && card.hasTurnSummary !== true
+    && !text.includes('<turn-summary')) {
     add('\n[ctxlod-turn-summary sidecar | seq=' + String(options.lateTurnSummary.seq)
       + ' | attached after card freeze | turn=' + String(options.lateTurnSummary.startSeq)
       + '..' + String(options.lateTurnSummary.endSeq) + ']\n')
@@ -939,6 +982,7 @@ async function readLateTurnSummaries(
     if (event === undefined) continue
     const source = ownFoldSourceOf(event)
     if (source === undefined || lodLevelOfKind(source.kind) !== 1) continue
+    if (source.hasTurnSummary === true) continue
     candidates.push({
       seq: Number(event.seq),
       coveredMin: source.coveredMinSeq,
@@ -981,59 +1025,270 @@ async function readLateTurnSummaries(
   return result
 }
 
-/** Execute the recall logic against a live Session (separated for unit tests). */
-export async function executeRecall(session: Session, rawArgs: RecallArgs): Promise<RecallResult> {
+interface ArchiveRecord {
+  readonly seq: number
+  readonly source: NonNullable<ReturnType<typeof ownFoldSourceOf>>
+  readonly cardId: string
+}
+
+function findArchiveById(events: readonly SessionEvent[], cardId: string): ArchiveRecord | undefined {
+  for (const event of events) {
+    if (event === undefined) continue
+    const source = ownFoldSourceOf(event)
+    if (source === undefined) continue
+    if (normalizeCardId(source.cardId) === cardId) return { seq: Number(event.seq), source, cardId }
+  }
+  return undefined
+}
+
+function resolveQueryText(raw: unknown): string {
+  if (typeof raw !== 'string' || raw.length === 0) throw new ToolArgsError(['query must be a non-empty literal string'])
+  if (raw.length > 64) throw new ToolArgsError(['query must be at most 64 characters long'])
+  return raw
+}
+
+function isQuerySearchableEvent(event: SessionEvent): boolean {
+  if (ownFoldSourceOf(event) !== undefined) return false
+  const type = event.type as string
+  return type === 'user/message' || type === 'assistant/message' || type === 'system/message'
+    || type === 'developer/message' || type === 'tool/call' || type === 'tool/result'
+    || type === 'tool/ptc-dispatch-start' || type === 'tool/ptc-dispatch'
+}
+
+function queryContext(text: string, index: number, length: number): string {
+  const radius = 300
+  const start = Math.max(0, index - radius)
+  const end = Math.min(text.length, index + length + radius)
+  const clean = (value: string): string => value.replace(/\s+/g, ' ').trim()
+  return (start > 0 ? '…' : '') + clean(text.slice(start, index))
+    + '【' + clean(text.slice(index, index + length)) + '】'
+    + clean(text.slice(index + length, end)) + (end < text.length ? '…' : '')
+}
+
+function buildQueryFooter(
+  nextOffset: number,
+  query: string,
+  limit: number,
+  includeArg: string,
+  cardId: string | undefined,
+): string {
+  const idPart = cardId === undefined ? '' : ', id="' + cardId + '"'
+  return '[truncated] nextOffset=' + String(nextOffset)
+    + ' (continue with ctx_recall(query=' + JSON.stringify(query) + idPart
+    + ', offset=' + String(nextOffset) + ', limit=' + String(limit)
+    + ', include=' + includeArg + '))\n'
+}
+
+interface QueryHit {
+  readonly ordinal: number
+  readonly seq: number
+  readonly type: string
+  readonly context: string
+  readonly meta: RecallEventMeta
+}
+
+async function executeQueryRecall(
+  session: Session,
+  rawArgs: RecallArgs,
+  target: ArchiveRecord | undefined,
+): Promise<RecallResult> {
+  const query = resolveQueryText(rawArgs.query)
+  const offset = resolveOffset(rawArgs.offset)
+  const limit = resolveLimit(rawArgs.limit)
+  const include = resolveInclude(rawArgs.include, false)
+  const includeArg = includeList(include)
+  const allEvents = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
+  const spans = target === undefined ? undefined : normalizeSourceSpans(target.source.sourceSpans)
+  const candidates = spans === undefined
+    ? allEvents
+    : allEvents.filter(event => spans.some(([start, end]) => Number(event.seq) >= start && Number(event.seq) <= end))
+  const needle = asciiLower(query)
+  const hits: QueryHit[] = []
+  const wanted = offset + limit + 1
+  const needleStep = Math.max(1, needle.length)
+  for (const event of candidates) {
+    if (!isQuerySearchableEvent(event)) continue
+    const render = buildEventRender(event, { status: 'live' }, { include, queryOnly: true })
+    const haystack = render.fullText
+    const lower = asciiLower(haystack)
+    let from = 0
+    while (hits.length < wanted) {
+      const index = lower.indexOf(needle, from)
+      if (index < 0) break
+      hits.push({
+        ordinal: hits.length,
+        seq: Number(event.seq),
+        type: event.type,
+        context: queryContext(haystack, index, query.length),
+        meta: render.meta,
+      })
+      from = index + needleStep
+    }
+    if (hits.length >= wanted) break
+  }
+  const hitSeqs = [...new Set(hits.map(hit => hit.seq))]
+  const coverage = await readFoldCoverage(session, hitSeqs)
+  const bodyBudget = MAX_PAGE_CHARS - PAGE_HEADER.length - FOOTER_RESERVE
+  let body = ''
+  let nextOffset: number | undefined
+  const returned: QueryHit[] = []
+  if (hits.length === 0) {
+    const scope = target === undefined ? 'the session log' : target.cardId
+    body = '[no matches for ' + JSON.stringify(query) + ' in ' + scope + ']\n'
+  } else if (offset >= hits.length) {
+    body = '[query offset ' + String(offset) + ' is beyond ' + String(hits.length) + ' matching hit(s)]\n'
+  } else {
+    for (let index = offset; index < hits.length; index += 1) {
+      const hit = hits[index] as QueryHit
+      if (returned.length >= limit) { nextOffset = hit.ordinal; break }
+      const folded = coverage.get(hit.seq)
+      let header = '[' + String(hit.ordinal + 1) + '] seq=' + String(hit.seq) + ' | type=' + hit.type
+      if (folded !== undefined) {
+        header += ' | archive=' + (folded.cardId ?? 'seq=' + String(folded.seq)) + ' (' + folded.level + ')'
+      }
+      const entry = header + '\n  ' + hit.context + '\n'
+      if (body.length + entry.length > bodyBudget) {
+        if (returned.length === 0) {
+          const room = Math.max(1, bodyBudget - 1)
+          body += entry.slice(0, room) + '\n'
+          returned.push(hit)
+          nextOffset = hit.ordinal + 1
+        } else {
+          nextOffset = hit.ordinal
+        }
+        break
+      }
+      body += entry
+      returned.push(hit)
+    }
+  }
+  const seenMeta = new Set<number>()
+  const eventsMeta: RecallEventMeta[] = []
+  for (const hit of returned) {
+    if (seenMeta.has(hit.seq)) continue
+    seenMeta.add(hit.seq)
+    const folded = coverage.get(hit.seq)
+    eventsMeta.push(folded === undefined
+      ? { ...hit.meta, status: 'live' }
+      : { ...hit.meta, status: 'folded', folded })
+  }
+  const footer = nextOffset === undefined ? '' : buildQueryFooter(nextOffset, query, limit, includeArg, target?.cardId)
+  const text = PAGE_HEADER + body + footer
+  if (text.length > MAX_PAGE_CHARS) throw new Error('ctx_recall internal error: query page exceeds ' + String(MAX_PAGE_CHARS))
+  return {
+    status: 'live',
+    truncated: nextOffset !== undefined,
+    ...(nextOffset === undefined ? {} : { nextOffset }),
+    events: eventsMeta,
+    images: [],
+    text,
+  }
+}
+
+async function executeMediaRecall(session: Session, mediaId: string): Promise<RecallResult> {
+  const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
+  const registry = buildMediaRegistry(events)
+  let ref = registry.byMediaId.get(mediaId)
+  if (ref === undefined) {
+    for (const event of events) {
+      const source = ownFoldSourceOf(event)
+      if (source === undefined) continue
+      for (const item of normalizeMediaRefs(source.mediaRefs)) {
+        if (item.mediaId === mediaId) { ref = item; break }
+      }
+      if (ref !== undefined) break
+    }
+  }
+  if (ref === undefined) throw new ToolArgsError(['media id ' + mediaId + ' was not found in this session'])
+  const event = events.find(candidate => Number(candidate.seq) === ref.seq)
+  let image: RecallImage | undefined
+  if (event !== undefined) {
+    for (const block of imageBlocksOfEvent(event)) {
+      if (!isRecord(block) || block.type !== 'image' || !isRecord(block.attachment)) continue
+      if (block.attachment.attachmentId !== ref.attachmentId) continue
+      const extracted = extractImage(block, ref.seq)
+      if (extracted !== undefined) { image = extracted; break }
+    }
+  }
+  if (image === undefined || event === undefined) {
+    throw new Error('ctx_recall: media ' + mediaId + ' cannot be resolved from the raw session log')
+  }
+  const coverage = await readFoldCoverage(session, [ref.seq])
+  const folded = coverage.get(ref.seq)
+  const status: EventStatus = folded === undefined ? { status: 'live' } : { status: 'folded', folded }
+  const render = buildEventRender(event, status, { include: new Set<RecallInclude>(['text']), queryOnly: true })
+  const text = PAGE_HEADER + 'media [' + mediaId + '] seq=' + String(image.seq)
+    + ' attachmentId="' + image.attachmentId + '" mime="' + image.mediaType + '"\n'
+    + '[real image block attached below]\n'
+  return {
+    status: render.meta.status,
+    ...(folded === undefined ? {} : { folded }),
+    truncated: false,
+    events: [render.meta],
+    images: [image],
+    text,
+  }
+}
+
+interface SelectedRecallOptions {
+  readonly allowOffsetFirst?: boolean
+  readonly leadingNote?: string
+}
+
+async function runSelectedRecall(
+  session: Session,
+  seqs: readonly number[],
+  rawArgs: RecallArgs,
+  options: SelectedRecallOptions = {},
+): Promise<RecallResult> {
   const logLength = Number(session.seq)
-  const seqs = parseSeqSpec(rawArgs.seq, logLength)
   const single = seqs.length === 1
   const limit = resolveLimit(rawArgs.limit)
   const offset = resolveOffset(rawArgs.offset)
   const grep = resolveGrep(rawArgs.grep)
   const include = resolveInclude(rawArgs.include, single)
-  if (!single && (rawArgs.offset !== undefined || rawArgs.grep !== undefined)) {
+  if (!single && rawArgs.grep !== undefined) {
+    throw new ToolArgsError(['grep is only supported for a single-seq query; request one seq per page'])
+  }
+  if (!single && rawArgs.offset !== undefined && options.allowOffsetFirst !== true) {
     throw new ToolArgsError(['offset and grep are only supported for a single-seq query; request one seq per page'])
   }
-
+  if (rawArgs.grep !== undefined && rawArgs.offset !== undefined && single) {
+    // grep + offset is supported below: offset is the search start position.
+  }
   const candidateSeqs = seqs.slice(0, limit)
+  if (candidateSeqs.length === 0) {
+    return assembleResult(options.leadingNote ?? '', [], [], {}, false, 0, includeList(include))
+  }
   const eventMap = await readEventRuns(session, candidateSeqs)
   const candidateEvents = candidateSeqs.map(seq => eventMap.get(seq) as SessionEvent)
   const coverage = await readFoldCoverage(session, candidateSeqs)
   const lateSummaries = await readLateTurnSummaries(session, candidateEvents)
-
   const callEvents = candidateEvents
     .map(event => ({ seq: Number(event.seq), callId: callIdOfToolCall(event) }))
     .filter((item): item is { seq: number; callId: string } => item.callId !== undefined)
   const pairs = await pairToolCalls(session, candidateSeqs, callEvents, logLength)
-
   const renders: RenderedEvent[] = candidateEvents.map(event => {
     const seq = Number(event.seq)
     const folded = coverage.get(seq)
-    const status: EventStatus = folded === undefined
-      ? { status: 'live' }
-      : { status: 'folded', folded }
+    const status: EventStatus = folded === undefined ? { status: 'live' } : { status: 'folded', folded }
     const callId = callIdOfToolCall(event)
     const pair = callId === undefined ? undefined : pairs.get(callId)
     const lateTurnSummary = lateSummaries.get(seq)
     return buildEventRender(event, status, {
       include,
-      pair,
+      ...(pair === undefined ? {} : { pair }),
       ...(lateTurnSummary === undefined ? {} : { lateTurnSummary }),
     })
   })
-
+  const note = options.leadingNote ?? ''
   const bodyBudget = MAX_PAGE_CHARS - PAGE_HEADER.length - FOOTER_RESERVE
-
-  // Search mode: single seq only, literal case-insensitive substring.
   if (single && grep !== undefined) {
     const render = renders[0] as RenderedEvent
-    const page = grepPage(render, grep, offset, bodyBudget - render.headerText.length)
-    const cursor: CursorState = page.nextOffset !== undefined
-      ? { nextOffset: page.nextOffset, nextOffsetSeq: render.seq }
-      : {}
-    return assembleResult(render.headerText + page.body, [render.meta], [], cursor, page.truncated, render.seq, includeList(include), grep)
+    const page = grepPage(render, grep, offset, bodyBudget - render.headerText.length - note.length)
+    const cursor: CursorState = page.nextOffset !== undefined ? { nextOffset: page.nextOffset, nextOffsetSeq: render.seq } : {}
+    return assembleResult(note + render.headerText + page.body, [render.meta], [], cursor, page.truncated, render.seq, includeList(include), grep)
   }
-
-  // Single seq: exact char-offset paging across the rendered event body.
   if (single) {
     const render = renders[0] as RenderedEvent
     const length = render.fullText.length
@@ -1042,42 +1297,32 @@ export async function executeRecall(session: Session, rawArgs: RecallArgs): Prom
     }
     if (offset === length) {
       return assembleResult(
-        '[offset ' + String(offset) + ' is at end of seq=' + String(render.seq) + ' (totalChars=' + String(length) + '); nothing left to page]\n',
+        note + '[offset ' + String(offset) + ' is at end of seq=' + String(render.seq) + ' (totalChars=' + String(length) + '); nothing left to page]\n',
         [render.meta], [], {}, false, render.seq, includeList(include),
       )
     }
-    const sliced = sliceToFit(render, offset, bodyBudget, MAX_IMAGES)
+    const sliced = sliceToFit(render, offset, Math.max(0, bodyBudget - note.length), MAX_IMAGES)
     const nextOffset = sliced.firstOmitted !== undefined
       ? sliced.firstOmitted.start
       : (sliced.end < length ? sliced.end : undefined)
-    const cursor: CursorState = nextOffset !== undefined
-      ? { nextOffset, nextOffsetSeq: render.seq }
-      : {}
-    return assembleResult(sliced.text, [render.meta], sliced.images, cursor, nextOffset !== undefined, render.seq, includeList(include))
+    const cursor: CursorState = nextOffset === undefined ? {} : { nextOffset, nextOffsetSeq: render.seq }
+    return assembleResult(note + sliced.text, [render.meta], sliced.images, cursor, nextOffset !== undefined, render.seq, includeList(include))
   }
-
-  // Multi seq: include whole events while they fit. The first event is always
-  // represented: if it alone exceeds the page, emit its fitting prefix and
-  // return nextOffset (continue it) plus nextSeq (the next requested event).
   const eventsMeta: RecallEventMeta[] = []
   const images: RecallImage[] = []
-  let body = ''
-  let cursor: CursorState = {}
+  let body = note
+  const cursor: CursorState = {}
   let truncated = false
-
   for (let index = 0; index < renders.length; index += 1) {
     const render = renders[index] as RenderedEvent
     const sep = body.length > 0 && !body.endsWith('\n') ? '\n' : ''
     const remaining = bodyBudget - body.length - sep.length
     if (index === 0) {
-      const full = transformSlice(render, 0, render.fullText.length, MAX_IMAGES)
-      if (full.firstOmitted === undefined && full.text.length <= remaining) {
-        body += sep + full.text
-        images.push(...full.images)
-        eventsMeta.push(render.meta)
-        continue
+      const startOffset = options.allowOffsetFirst === true ? offset : 0
+      if (startOffset > render.fullText.length) {
+        throw new ToolArgsError(['offset ' + String(startOffset) + ' exceeds seq ' + String(render.seq) + ' text length ' + String(render.fullText.length)])
       }
-      const sliced = sliceToFit(render, 0, Math.max(0, remaining), MAX_IMAGES)
+      const sliced = sliceToFit(render, startOffset, Math.max(0, remaining), MAX_IMAGES)
       body += sep + sliced.text
       images.push(...sliced.images)
       eventsMeta.push(render.meta)
@@ -1087,16 +1332,13 @@ export async function executeRecall(session: Session, rawArgs: RecallArgs): Prom
       if (textCursor !== undefined) {
         cursor.nextOffset = textCursor
         cursor.nextOffsetSeq = render.seq
+        const nextRequested = seqs[1]
+        if (nextRequested !== undefined) cursor.nextSeq = nextRequested
         truncated = true
+        break
       }
-      const nextRequested = seqs[1]
-      if (nextRequested !== undefined) {
-        cursor.nextSeq = nextRequested
-        truncated = true
-      }
-      break
+      continue
     }
-
     const full = transformSlice(render, 0, render.fullText.length, MAX_IMAGES - images.length)
     if (full.firstOmitted === undefined && full.text.length <= remaining) {
       body += sep + full.text
@@ -1108,13 +1350,98 @@ export async function executeRecall(session: Session, rawArgs: RecallArgs): Prom
     truncated = true
     break
   }
-
   if (cursor.nextSeq === undefined && eventsMeta.length === candidateSeqs.length && seqs.length > candidateSeqs.length) {
     cursor.nextSeq = seqs[candidateSeqs.length]
     truncated = true
   }
-
   return assembleResult(body, eventsMeta, images, cursor, truncated, candidateSeqs[0] as number, includeList(include))
+}
+
+async function executeArchiveRecall(session: Session, rawArgs: RecallArgs, cardId: string): Promise<RecallResult> {
+  const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
+  const target = findArchiveById(events, cardId)
+  if (target === undefined) throw new ToolArgsError(['archive id ' + cardId + ' was not found in this session'])
+  const level = lodLevelOfKind(target.source.kind)
+  if (level === undefined) throw new ToolArgsError(['archive id ' + cardId + ' has no valid LOD level'])
+  if (level === 1) {
+    const spans = normalizeSourceSpans(target.source.sourceSpans)
+    const seqs: number[] = []
+    const seen = new Set<number>()
+    for (const [start, end] of spans) {
+      for (let seq = start; seq <= end; seq += 1) {
+        if (seq >= 0 && seq < events.length && !seen.has(seq)) { seen.add(seq); seqs.push(seq) }
+      }
+    }
+    seqs.sort((a, b) => a - b)
+    let hint: string | undefined
+    if (target.source.hasTurnSummary !== true) {
+      const entries = restoredTurnSummaryEntries(events)
+      const match = selectTurnSummaryForRange(entries, target.source.coveredMinSeq, target.source.coveredMaxSeq, spans)
+      if (match !== undefined) {
+        hint = '[ctxlod-turn-summary seq=' + String(match.eventSeq) + ' | turn=' + String(match.record.turnStartSeq)
+          + '-' + String(match.record.turnEndSeq) + ' | matched to ' + cardId
+          + '; read with ctx_recall(seq=' + String(match.eventSeq) + ')]\n'
+      }
+    }
+    return runSelectedRecall(session, seqs, rawArgs, {
+      allowOffsetFirst: true,
+      ...(hint === undefined ? {} : { leadingNote: hint }),
+    })
+  }
+  const childSeqs: number[] = []
+  for (const seq of target.source.parentFoldSeqs ?? []) {
+    if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0 && seq < events.length && !childSeqs.includes(seq)) {
+      childSeqs.push(seq)
+    }
+  }
+  if (childSeqs.length === 0) {
+    throw new ToolArgsError(['archive id ' + cardId + ' has no structured parentFoldSeqs to drill down'])
+  }
+  return runSelectedRecall(session, childSeqs, rawArgs, { allowOffsetFirst: true })
+}
+
+/** Execute the recall logic against a live Session (separated for unit tests). */
+export async function executeRecall(session: Session, rawArgs: RecallArgs): Promise<RecallResult> {
+  const raw = rawArgs as unknown as Record<string, unknown>
+  const hasSeq = raw.seq !== undefined
+  const hasId = raw.id !== undefined
+  const hasQuery = raw.query !== undefined
+  if (!hasSeq && !hasId && !hasQuery) {
+    throw new ToolArgsError(['provide one of seq, id, or query'])
+  }
+  if (hasSeq && (hasId || hasQuery)) {
+    throw new ToolArgsError(['seq cannot be combined with id or query'])
+  }
+  if (hasQuery && raw.grep !== undefined) {
+    throw new ToolArgsError(['grep only applies to seq mode; use query for keyword search'])
+  }
+  if (hasSeq) {
+    if (typeof rawArgs.seq !== 'string') throw new ToolArgsError(['seq must be a string'])
+    const seqs = parseSeqSpec(rawArgs.seq, Number(session.seq))
+    return runSelectedRecall(session, seqs, rawArgs)
+  }
+  if (hasId) {
+    if (typeof rawArgs.id !== 'string' || rawArgs.id.trim().length === 0) {
+      throw new ToolArgsError(['id must be an archive id L{level}-{n} or media id M-{n}'])
+    }
+    const mediaId = normalizeMediaId(rawArgs.id)
+    if (mediaId !== undefined) {
+      if (hasQuery) throw new ToolArgsError(['query cannot be combined with a media id'])
+      if (rawArgs.grep !== undefined) throw new ToolArgsError(['grep only applies to seq mode'])
+      return executeMediaRecall(session, mediaId)
+    }
+    const cardId = normalizeCardId(rawArgs.id)
+    if (cardId === undefined) throw new ToolArgsError(['id must be an archive id L{level}-{n} or media id M-{n}'])
+    if (rawArgs.grep !== undefined) throw new ToolArgsError(['grep only applies to seq mode'])
+    if (hasQuery) {
+      const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
+      const target = findArchiveById(events, cardId)
+      if (target === undefined) throw new ToolArgsError(['archive id ' + cardId + ' was not found in this session'])
+      return executeQueryRecall(session, rawArgs, target)
+    }
+    return executeArchiveRecall(session, rawArgs, cardId)
+  }
+  return executeQueryRecall(session, rawArgs, undefined)
 }
 
 export const RECALL_OUTPUT_SCHEMA = {
@@ -1128,6 +1455,7 @@ export const RECALL_OUTPUT_SCHEMA = {
       properties: {
         seq: { type: 'integer', required: true },
         level: { type: 'string', required: true },
+        cardId: { type: 'string' },
       },
     },
     truncated: { type: 'boolean', required: true },
@@ -1150,6 +1478,7 @@ export const RECALL_OUTPUT_SCHEMA = {
             properties: {
               seq: { type: 'integer', required: true },
               level: { type: 'string', required: true },
+              cardId: { type: 'string' },
             },
           },
           card: {
@@ -1157,6 +1486,8 @@ export const RECALL_OUTPUT_SCHEMA = {
             additionalProperties: false,
             properties: {
               level: { type: 'string', required: true },
+              cardId: { type: 'string' },
+              stage: { type: 'string' },
               sourceSpans: {
                 type: 'array',
                 required: true,
@@ -1170,6 +1501,47 @@ export const RECALL_OUTPUT_SCHEMA = {
                 required: true,
                 items: { type: 'integer' },
               },
+              childCardIds: {
+                type: 'array',
+                items: { type: 'string' },
+              },
+              descendantRanges: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    level: { type: 'integer', required: true },
+                    firstId: { type: 'string', required: true },
+                    lastId: { type: 'string', required: true },
+                  },
+                },
+              },
+              mediaRefs: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    mediaId: { type: 'string', required: true },
+                    seq: { type: 'integer', required: true },
+                    attachmentId: { type: 'string', required: true },
+                    mime: { type: 'string' },
+                  },
+                },
+              },
+              directives: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  properties: {
+                    seq: { type: 'integer' },
+                    rule: { type: 'string', required: true },
+                  },
+                },
+              },
+              hasTurnSummary: { type: 'boolean' },
             },
           },
         },
@@ -1226,31 +1598,44 @@ export interface RecallToolOptions {
 export function createRecallTool(options: RecallToolOptions = {}) {
   return defineTool({
     name: 'ctx_recall',
-    description: 'Losslessly recall original DSH session events or historical ctxlod-lodN summary cards by seq. Returns bounded text pages and real image blocks, pairs tool calls with tool results, and reports whether each seq is live or folded. A historical card header identifies its level, seq, sourceSpans, parentFoldSeqs, and current ownership. Drill from LOD2/LOD3 through <coverage> parent_cards to parent cards and then to exact original seqs. Continue a truncated page with its nextOffset/nextOffsetSeq (same seq) or nextSeq. Use this whenever exact identifiers, commands, historical wording, images, or omissions from frozen history need verification.',
+    description: [
+      '仅当上下文中出现“LOD1级归档”“LOD2级归档”“LOD3级归档”等归档内容，且当前任务确实需要核对被省略的原始细节或图片时按需使用；上下文未出现归档时无需调用。',
+      '1. 按归档编号展开下级：ctx_recall(id="L3-1") 查看其包含的 LOD2，ctx_recall(id="L2-1") 查看其包含的 LOD1，ctx_recall(id="L1-3") 查看其覆盖的原始事件；返回文本按 16KB 分页，可用 offset / limit 续页。',
+      '2. 关键词检索：ctx_recall(query="关键词") 搜索全会话原始日志事件，或 ctx_recall(id="L2-1", query="关键词") 仅在指定归档覆盖的原始范围内搜索；返回命中的 seq 与上下文片段，可用 offset / limit / nextOffset 续页。',
+      '3. 媒体直达：ctx_recall(id="M-1") 直接返回对应原始图片块。',
+      '4. 精确查原文：ctx_recall(seq="17") 或 ctx_recall(seq="10..30") 读取指定原始日志事件（含工具配对结果与图片），单 seq 支持 offset / grep 翻页。',
+    ].join('\n'),
     host: 'independent',
     isConcurrencySafe: () => true,
     parameters: {
+      id: {
+        type: 'string',
+        description: 'Archive id such as L1-3, L2-1, L3-1 or media id M-1 (case-insensitive). LOD2+ returns its direct child cards; LOD1 returns its covered raw events; M-n returns the real image.',
+      },
+      query: {
+        type: 'string',
+        description: 'Case-insensitive literal substring, at most 64 characters. Alone searches the whole session log; with an archive id searches only that archive coverage. Returns hit seq, type, owning archive id when folded, and context around the match.',
+      },
       seq: {
         type: 'string',
-        required: true,
-        description: 'Single seq, inclusive range, or comma list, e.g. "42", "40..45", "12,18". Ranges expand, dedupe and sort ascending.',
+        description: 'Raw event lookup: single seq, inclusive range, or comma list, e.g. "42", "40..45", "12,18". Ranges expand, dedupe and sort ascending. Mutually exclusive with id and query.',
       },
       offset: {
         type: 'integer',
-        description: 'Single-seq only: non-negative character offset into the event text; with grep, the search start offset. Continue with the returned nextOffset.',
+        description: 'Non-negative paging offset: character offset for seq / single-card pages; skipped match count for query pages; character offset into the first child for id drill-down. Continue with nextOffset.',
       },
       limit: {
         type: 'integer',
-        description: 'Maximum events in this page; integer 1..20, default 10.',
+        description: 'Maximum events (or query hits) in this page; integer 1..20, default 10.',
       },
       grep: {
         type: 'string',
-        description: 'Single-seq only: case-insensitive literal substring search; returns matching line snippets and no image blocks.',
+        description: 'seq mode only: case-insensitive literal substring search within one event; returns matching line snippets and no image blocks.',
       },
       include: {
         type: 'array',
         items: { type: 'string', enum: ['text', 'reasoning', 'tool_call', 'tool_result', 'image'] },
-        description: 'Content classes to include. Single-seq default includes all; multi-seq default omits reasoning and reports omitted chars.',
+        description: 'Content classes to include. seq single default includes all; multi-seq default omits reasoning and reports omitted chars; query default omits reasoning.',
       },
     },
     output: {
@@ -1262,12 +1647,16 @@ export function createRecallTool(options: RecallToolOptions = {}) {
         throw new ToolContextUnavailableError('ctx_recall requires a calling agent and its live Session')
       }
       const session = exec.agent.session
-      const result = await executeRecall(session, args as RecallArgs)
+      const recallArgs = args as RecallArgs
+      const result = await executeRecall(session, recallArgs)
       if (options.onRecalled !== undefined) {
         try {
+          const requestedSeqs = typeof recallArgs.seq === 'string'
+            ? parseSeqSpec(recallArgs.seq)
+            : result.events.map(event => event.seq)
           await options.onRecalled({
             session,
-            requestedSeqs: parseSeqSpec((args as RecallArgs).seq),
+            requestedSeqs,
             returnedSeqs: result.events.map(event => event.seq),
             result,
           })

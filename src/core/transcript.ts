@@ -1,11 +1,18 @@
 /**
- * Deterministic LOD1 transcript builder. Preserves human/assistant/subagent and
- * outbound prompt bodies verbatim while stripping only bounded known wrappers.
- * Mechanical tool outcomes are delegated to ToolAnchorBuilder.
+ * Deterministic LOD1 transcript builder. Renders pure native Markdown while
+ * preserving human/assistant/subagent and outbound prompt bodies verbatim.
+ * Mechanical tool activity is summarized in one trailing operation index.
  */
 
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import type { LodMediaRef } from '../types.js'
 import { estimateTokens } from './tokens.js'
+import {
+  buildMediaRegistry,
+  imageAttachmentOf,
+  inlineMediaPlaceholder,
+  type MediaRegistry,
+} from './card-meta.js'
 import {
   MESSAGE_TOOLS,
   ToolAnchorBuilder,
@@ -22,12 +29,14 @@ export interface TranscriptImage {
   readonly seq: number
   readonly attachmentId: string
   readonly mediaType: string
+  readonly mediaId: string
   readonly name?: string
 }
 
 export interface TranscriptBuild {
   readonly lines: string[]
   readonly images: TranscriptImage[]
+  readonly mediaRefs: LodMediaRef[]
   readonly metrics: OmittedMetrics
 }
 
@@ -173,7 +182,9 @@ function resultCallIdOf(event: SessionEvent): string | undefined {
   if (event.type !== 'tool/result') return undefined
   const data = event.data as unknown
   if (!isRecord(data) || !isRecord(data.message)) return undefined
-  if (typeof data.message.toolCallId === 'string' && data.message.toolCallId.length > 0) return data.message.toolCallId
+  if (typeof data.message.toolCallId === 'string' && data.message.toolCallId.length > 0) {
+    return data.message.toolCallId
+  }
   if (isRecord(data.message.source) && typeof data.message.source.callId === 'string' && data.message.source.callId.length > 0) {
     return data.message.source.callId
   }
@@ -220,55 +231,127 @@ function declaredReadOnly(data: unknown): boolean | undefined {
   return undefined
 }
 
-function imagePlaceholder(image: TranscriptImage): string {
-  return '[image seq=' + String(image.seq) + ' attachmentId="' + image.attachmentId + '" mime="'
-    + image.mediaType + '" | omitted; ctx_recall(seq=' + String(image.seq) + ')]'
+export function imagePlaceholder(image: TranscriptImage): string {
+  return inlineMediaPlaceholder(image.mediaId)
 }
 
-function contextAnchor(seq: number, kind: string, source: Record<string, unknown>): string {
-  const summary = typeof source.summary === 'string' ? ' summary="' + oneLine(source.summary, 160) + '"' : ''
-  const form = typeof source.form === 'string' ? ' form=' + source.form : ''
-  return '[Context#' + String(seq) + ' kind=' + oneLine(kind, 80) + form + summary + ' | anchor]'
+export interface TranscriptOptions {
+  readonly mediaRegistry?: MediaRegistry
 }
 
 /**
- * Build ordered LOD1 body lines from raw events already selected by sourceSpans.
- * Input order must be ascending seq and contain each selected raw event once.
+ * Build ordered pure-Markdown LOD1 body lines from raw events already selected
+ * by source spans. Input order must be ascending seq and contain each event once.
  */
-export function buildTranscript(events: readonly SessionEvent[]): TranscriptBuild {
+export function buildTranscript(events: readonly SessionEvent[], options: TranscriptOptions = {}): TranscriptBuild {
   const lines: string[] = []
+  const indexLines: string[] = []
   const anchors = new ToolAnchorBuilder()
   const metrics: OmittedMetrics = { reasoningTokens: 0, toolArgsTokens: 0, toolOutTokens: 0, imageCount: 0 }
-  const imageSeen = new Set<string>()
+  const registry = options.mediaRegistry ?? buildMediaRegistry(events)
   const images: TranscriptImage[] = []
+  const mediaRefs: LodMediaRef[] = []
+  const seenAttachments = new Set<string>()
+  const displayedAttachments = new Set<string>()
   const failureWatchedCalls = new Map<string, { name: string; seq: number }>()
 
-  const collectImages = (blocks: readonly unknown[], seq: number): void => {
-    for (const block of blocks) {
-      if (!isRecord(block) || block.type !== 'image') continue
-      metrics.imageCount += 1
-      if (!isRecord(block.attachment)) continue
-      const attachmentId = block.attachment.attachmentId
-      const mediaType = block.attachment.mediaType
-      if (typeof attachmentId !== 'string' || typeof mediaType !== 'string' || attachmentId.length === 0) continue
-      if (imageSeen.has(attachmentId)) continue
-      imageSeen.add(attachmentId)
+  const registerImage = (raw: unknown, seq: number): { ref: LodMediaRef; mediaType: string } | undefined => {
+    if (!isRecord(raw) || raw.type !== 'image') return undefined
+    metrics.imageCount += 1
+    const info = imageAttachmentOf(raw)
+    if (info === undefined) return undefined
+    const ref = registry.byAttachment.get(info.attachmentId)
+    if (ref === undefined) return undefined
+    const mediaType = info.mediaType ?? ref.mime ?? 'image/png'
+    if (!seenAttachments.has(info.attachmentId)) {
+      seenAttachments.add(info.attachmentId)
       images.push({
         seq,
-        attachmentId,
+        attachmentId: info.attachmentId,
         mediaType,
-        ...(typeof block.attachment.name === 'string' ? { name: block.attachment.name } : {}),
+        mediaId: ref.mediaId,
+        ...(info.name === undefined ? {} : { name: info.name }),
       })
+      mediaRefs.push(ref)
+    }
+    return { ref, mediaType }
+  }
+
+  const inlineImage = (raw: unknown, seq: number): string | undefined => {
+    const registered = registerImage(raw, seq)
+    if (registered === undefined) return undefined
+    const { ref } = registered
+    if (displayedAttachments.has(ref.attachmentId)) return undefined
+    displayedAttachments.add(ref.attachmentId)
+    return inlineMediaPlaceholder(ref.mediaId)
+  }
+
+  const indexImage = (raw: unknown, seq: number): string | undefined => {
+    const registered = registerImage(raw, seq)
+    if (registered === undefined) return undefined
+    const { ref, mediaType } = registered
+    if (displayedAttachments.has(ref.attachmentId)) return undefined
+    displayedAttachments.add(ref.attachmentId)
+    return '- 媒体：[' + ref.mediaId + ']（' + mediaType + '）'
+  }
+
+  const renderInlineBlocks = (blocks: readonly unknown[], seq: number): string => {
+    let out = ''
+    for (const block of blocks) {
+      if (!isRecord(block)) continue
+      if (block.type === 'text' && typeof block.text === 'string') {
+        if (block.text.length === 0) continue
+        if (out.length > 0 && !out.endsWith('\n')) out += '\n'
+        out += block.text
+      } else if (block.type === 'image') {
+        const placeholder = inlineImage(block, seq)
+        if (placeholder !== undefined) out += placeholder
+      }
+    }
+    return out
+  }
+
+  const blocksWithInlineImages = (blocks: readonly unknown[], seq: number): unknown[] => {
+    const transformed: unknown[] = []
+    for (const block of blocks) {
+      if (!isRecord(block)) continue
+      if (block.type === 'text' && typeof block.text === 'string') {
+        transformed.push(block)
+      } else if (block.type === 'image') {
+        const placeholder = inlineImage(block, seq)
+        if (placeholder === undefined) continue
+        const last = transformed[transformed.length - 1]
+        if (isRecord(last) && last.type === 'text' && typeof last.text === 'string') {
+          transformed[transformed.length - 1] = { type: 'text', text: last.text + placeholder }
+        } else {
+          transformed.push({ type: 'text', text: placeholder })
+        }
+      }
+    }
+    return transformed
+  }
+
+  const observeSilentImages = (blocks: readonly unknown[], seq: number): void => {
+    for (const block of blocks) {
+      if (isRecord(block) && block.type === 'image') registerImage(block, seq)
     }
   }
 
-  const flushOpsBeforeMessage = (): void => {
-    const produced = anchors.flushOps()
-    if (produced.length > 0) lines.push(...produced)
+  const observeToolImages = (blocks: readonly unknown[], seq: number): void => {
+    for (const block of blocks) {
+      if (!isRecord(block) || block.type !== 'image') continue
+      const bullet = indexImage(block, seq)
+      if (bullet !== undefined) indexLines.push(bullet)
+    }
+  }
+
+  const flushIndexOps = (): void => {
+    indexLines.push(...anchors.flushOps())
   }
 
   const pushLabeled = (label: string, text: string): void => {
-    flushOpsBeforeMessage()
+    flushIndexOps()
+    if (lines.length > 0) lines.push('')
     lines.push(text.length > 0 ? label + '\n' + text : label)
   }
 
@@ -289,30 +372,30 @@ export function buildTranscript(events: readonly SessionEvent[]): TranscriptBuil
       if (name === 'subagent' || name === 'subagent_fork') {
         const agentName = argText(args, 'name') ?? argText(args, 'description') ?? 'subagent'
         const prompt = argText(args, 'prompt') ?? argumentsText
-        pushLabeled('[To-Subagent#' + String(seq) + ' ' + oneLine(agentName, 80) + ']', prompt)
+        pushLabeled('**发往子代理 (' + oneLine(agentName, 80) + ')**：', prompt)
         if (callId !== undefined) failureWatchedCalls.set(callId, { name, seq })
         return
       }
       if (name === 'send_message') {
         const target = argText(args, 'agent') ?? argText(args, 'recipient') ?? argText(args, 'to') ?? 'agent'
         const message = argText(args, 'message') ?? argumentsText
-        pushLabeled('[To-Agent#' + String(seq) + ' ' + oneLine(target, 80) + ']', message)
+        pushLabeled('**发往代理 (' + oneLine(target, 80) + ')**：', message)
         if (callId !== undefined) failureWatchedCalls.set(callId, { name, seq })
         return
       }
       if (name === 'schedule_create') {
         const title = argText(args, 'title') ?? 'schedule'
         const prompt = argText(args, 'prompt') ?? argumentsText
-        pushLabeled('[To-Schedule#' + String(seq) + ' ' + oneLine(title, 100) + ']', prompt)
+        pushLabeled('**定时任务 (' + oneLine(title, 100) + ')**：', prompt)
         if (callId !== undefined) failureWatchedCalls.set(callId, { name, seq })
         return
       }
     }
     metrics.toolArgsTokens += estimateTokens(argumentsText)
     if (name === 'skill') {
-      flushOpsBeforeMessage()
+      flushIndexOps()
       const skillName = argText(args, 'name') ?? argText(args, 'skill') ?? 'skill'
-      lines.push('[Skill-Call#' + String(seq) + ' name=' + oneLine(skillName, 80) + ' | anchor; ctx_recall(seq=' + String(seq) + ')]')
+      indexLines.push('- 技能调用：' + oneLine(skillName, 80))
       if (callId !== undefined) failureWatchedCalls.set(callId, { name, seq })
       return
     }
@@ -331,15 +414,15 @@ export function buildTranscript(events: readonly SessionEvent[]): TranscriptBuil
     isError: boolean,
     blocks: readonly unknown[],
   ): void => {
-    collectImages(blocks, seq)
+    observeToolImages(blocks, seq)
     metrics.reasoningTokens += reasoningTokensOf(blocks)
     metrics.toolOutTokens += estimateTokens(joinTextBlocks(textStrings(blocks)))
     if (isError && callId !== undefined) {
       const watched = failureWatchedCalls.get(callId)
       if (watched !== undefined) {
-        flushOpsBeforeMessage()
-        lines.push('[Tool-Failure#' + String(seq) + '] callSeq=' + String(watched.seq)
-          + ' name=' + watched.name + ' isError=true | ctx_recall(seq=' + String(seq) + ')')
+        flushIndexOps()
+        indexLines.push('- 工具失败：' + watched.name + '（调用 seq=' + String(watched.seq)
+          + '，结果 seq=' + String(seq) + '）')
       }
     }
     anchors.observeResult({
@@ -356,65 +439,70 @@ export function buildTranscript(events: readonly SessionEvent[]): TranscriptBuil
 
     if (type === 'assistant/message') {
       const blocks = contentOfMessage(event.data as unknown)
-      collectImages(blocks, seq)
       metrics.reasoningTokens += reasoningTokensOf(blocks)
-      const text = joinTextBlocks(textStrings(blocks))
-      if (text.length > 0) pushLabeled('[Assistant#' + String(seq) + ']', text)
+      const text = renderInlineBlocks(blocks, seq)
+      if (text.length > 0) pushLabeled('**助手回复**：', text)
       continue
     }
 
     if (type === 'user/message') {
       const blocks = userContent(event.data as unknown)
-      collectImages(blocks, seq)
       metrics.reasoningTokens += reasoningTokensOf(blocks)
       const source = userSource(event.data as unknown)
       const kind = sourceKindOf(source)
-      if (kind !== undefined && PERIODIC_REMINDER_KINDS.has(kind)) continue
+      if (kind !== undefined && PERIODIC_REMINDER_KINDS.has(kind)) {
+        observeSilentImages(blocks, seq)
+        continue
+      }
       if (kind === undefined || kind === 'user') {
-        pushLabeled('[User#' + String(seq) + ']', joinTextBlocks(textStrings(blocks)))
+        pushLabeled('**用户**：', renderInlineBlocks(blocks, seq))
         continue
       }
       if (kind === 'agent-message') {
-        const stripped = stripAgentMessage(blocks)
-        pushLabeled('[From-Agent#' + String(seq) + ' ' + oneLine(stripped.name, 60) + ']', stripped.text)
+        const stripped = stripAgentMessage(blocksWithInlineImages(blocks, seq))
+        pushLabeled('**父代理 (' + oneLine(stripped.name, 60) + ')**：', stripped.text)
         continue
       }
       if (kind === 'subagent-settled') {
         const fallback = typeof source.senderSessionId === 'string' ? source.senderSessionId : 'subagent'
-        const stripped = stripSubagentSettlement(blocks, fallback)
-        pushLabeled('[Subagent#' + String(seq) + ' ' + oneLine(stripped.name, 60) + ']', stripped.text)
+        const stripped = stripSubagentSettlement(blocksWithInlineImages(blocks, seq), fallback)
+        pushLabeled('**子代理 (' + oneLine(stripped.name, 60) + ')**：', stripped.text)
         continue
       }
       if (kind === 'skill-invocation') {
-        flushOpsBeforeMessage()
+        observeSilentImages(blocks, seq)
+        flushIndexOps()
         const name = typeof source.name === 'string' ? source.name : 'skill'
-        lines.push('[Skill-Invocation#' + String(seq) + ' name=' + oneLine(name, 80) + ' | anchor; ctx_recall(seq=' + String(seq) + ')]')
+        indexLines.push('- 技能调用：' + oneLine(name, 80))
         continue
       }
       const surfaceOp = (event as unknown as { surfaceOp?: unknown }).surfaceOp
       if (surfaceOp !== null && typeof surfaceOp === 'object') {
         // A foreign replacement (e.g. a host compaction checkpoint) is kept as
         // an opaque, fully readable context body; never expand its shadowed seqs.
-        pushLabeled('[Context#' + String(seq) + ' kind=' + oneLine(kind, 80) + ' | opaque replacement]', joinTextBlocks(textStrings(blocks)))
+        pushLabeled('**上下文 (' + oneLine(kind, 80) + ')**：', renderInlineBlocks(blocks, seq))
         continue
       }
-      flushOpsBeforeMessage()
-      lines.push(contextAnchor(seq, kind, source))
+      observeSilentImages(blocks, seq)
+      flushIndexOps()
+      const summary = typeof source.summary === 'string' && source.summary.length > 0
+        ? '：' + oneLine(source.summary, 160)
+        : ''
+      indexLines.push('- 上下文：' + oneLine(kind, 80) + summary)
       continue
     }
 
     if (type === 'system/message' || type === 'developer/message') {
       const blocks = contentOfMessage(event.data as unknown)
-      collectImages(blocks, seq)
+      observeSilentImages(blocks, seq)
       metrics.reasoningTokens += reasoningTokensOf(blocks)
       const data = event.data as unknown
       const msg = isRecord(data) && isRecord(data.message) ? data.message : {}
       const source = isRecord(msg.source) ? msg.source : {}
       const kind = typeof source.kind === 'string' ? source.kind : 'unknown'
-      flushOpsBeforeMessage()
-      lines.push('[' + (type === 'developer/message' ? 'Developer' : 'System') + '#' + String(seq)
-        + ' source=' + oneLine(kind, 60) + ' blocks=' + blockDigest(blocks)
-        + ' | anchor; ctx_recall(seq=' + String(seq) + ')]')
+      flushIndexOps()
+      indexLines.push('- ' + (type === 'developer/message' ? '开发上下文' : '系统上下文')
+        + '：' + oneLine(kind, 60) + '（' + blockDigest(blocks) + '）')
       continue
     }
 
@@ -452,13 +540,11 @@ export function buildTranscript(events: readonly SessionEvent[]): TranscriptBuil
     }
   }
 
-  lines.push(...anchors.finish().lines)
-  if (images.length > 0) {
-    lines.push('<images>')
-    for (const image of images) lines.push(imagePlaceholder(image))
-    lines.push('</images>')
+  indexLines.push(...anchors.finish().lines)
+  if (indexLines.length > 0) {
+    if (lines.length > 0) lines.push('')
+    lines.push('**操作索引**：')
+    lines.push(...indexLines)
   }
-  return { lines, images, metrics }
+  return { lines, images, mediaRefs, metrics }
 }
-
-export { imagePlaceholder }

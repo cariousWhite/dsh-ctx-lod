@@ -1,0 +1,6 @@
+LOD1级阶段归档，id：{{cardId}}（不含开头用户提问）
+原始步骤seq范围：{{seqRange}}
+
+{{body}}
+
+---

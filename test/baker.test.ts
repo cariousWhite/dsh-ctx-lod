@@ -73,9 +73,9 @@ describe('Lod2Baker official silent call path', () => {
       expect(options?.system).toBeUndefined()
       const coldPrompt = options?.messages[0]?.content?.[0] as { text?: string } | undefined
       expect(options?.messages[0]?.role).toBe('user')
-      expect(coldPrompt?.text).toContain('以下是待压缩的 2 张已冻结 LOD1 卡片')
+    expect(coldPrompt?.text).toContain('以下是待压缩的 2 张已冻结 LOD1 归档')
       expect(coldPrompt?.text).toContain('## 刚性约定与约束')
-      expect(coldPrompt?.text).toContain('<lod1')
+    expect(coldPrompt?.text).toContain('LOD1级归档，id：L1-1')
       expect(coldPrompt?.text).toContain('Requirement 1')
       expect(coldPrompt?.text).toContain('## 阶段总览与用户诉求')
       expect(coldPrompt?.text).toContain('压缩合并为一份详尽、脉络清晰的 LOD2 阶段摘要')
@@ -291,12 +291,13 @@ describe('Lod2Baker official silent call path', () => {
       const options = fake.calls[0]?.options
       expect(options?.system).toBeUndefined()
       const input = options?.messages[0]?.content?.[0] as { text?: string } | undefined
-      expect(input?.text).toContain('必须保留父卡片 <directives> 中的全部历史约定')
+      expect(input?.text).toContain('必须保留父卡片 `### 刚性约定与约束` 小节中的全部历史约定')
       expect(input?.text).toContain('Keep deepseek-v4.1-flash and threshold 0.85 exactly.')
       expect(input?.text).toContain('Stage detail with verified conclusion.')
       expect(input?.text).not.toContain('"frozenCard"')
-      expect(artifact?.text).toContain('<lod3 ')
-      expect(artifact?.text).toContain('<coverage>')
+      expect(artifact?.text).toContain('LOD3级归档，id：L3-1')
+      expect(artifact?.text).toContain('### 阶段总览与用户诉求')
+      expect(artifact?.text).not.toContain('<coverage>')
       expect(artifact?.sourceSpans).toEqual(lod2.artifact.sourceSpans)
       expect(artifact?.parentFoldSeqs).toEqual([Number(committed.seq)])
       expect(artifactEvents(await fixture.session.readEvents())).toHaveLength(1)

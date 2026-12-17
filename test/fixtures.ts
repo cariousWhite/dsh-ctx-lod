@@ -162,7 +162,8 @@ export function imageBlock(id: string, name?: string): ImageBlock {
   } as unknown as ImageBlock
 }
 
-export function foldSource(kind: 'ctxlod-lod1' | 'ctxlod-lod2', spans: [number, number][]): AnyRecord {
+export function foldSource(kind: 'ctxlod-lod1' | 'ctxlod-lod2', spans: [number, number][], cardId?: string): AnyRecord {
+  const level = kind === 'ctxlod-lod1' ? 1 : 2
   return {
     kind,
     form: 'notice',
@@ -175,6 +176,14 @@ export function foldSource(kind: 'ctxlod-lod1' | 'ctxlod-lod2', spans: [number, 
     rawTokens: 100,
     cardTokens: 20,
     nodeCount: spans.length,
+    cardId: cardId ?? ('L' + String(level) + '-1'),
+    level,
+    childCardIds: [],
+    descendantRanges: [],
+    mediaRefs: [],
+    skills: [],
+    files: [],
+    ...(level >= 2 ? { directives: [] } : {}),
   }
 }
 
@@ -182,9 +191,14 @@ export function foldEvent(
   seq: number,
   kind: 'ctxlod-lod1' | 'ctxlod-lod2',
   spans: [number, number][],
-  text = '<lod1>frozen card</lod1>',
+  text?: string,
+  cardId?: string,
 ): AnyRecord {
-  return userEvent(seq, text, { source: foldSource(kind, spans) })
+  const level = kind === 'ctxlod-lod1' ? 1 : 2
+  const id = cardId ?? ('L' + String(level) + '-' + String(Math.max(1, seq)))
+  const range = spans.length === 0 ? '0-0' : String(Math.min(...spans.map(span => span[0]))) + '-' + String(Math.max(...spans.map(span => span[1])))
+  const body = text ?? ('LOD' + String(level) + '级归档，id：' + id + '\n原始步骤seq范围：' + range)
+  return userEvent(seq, body, { source: foldSource(kind, spans, id) })
 }
 
 export interface FakeRestrictionAgent {

@@ -22,13 +22,13 @@ import { estimateTokens } from './tokens.js'
 import { stripSubagentSettlement } from './transcript.js'
 import { parseToolArgs, signatureOf } from './tools-anchor.js'
 import { readTemplate, renderTemplate } from './text-templates.js'
+import { normalizeCardId, normalizeFileRefs, normalizeMediaRefs, normalizeSkillRefs } from './card-meta.js'
 
 export const DEFAULT_NON_BODY_SUMMARY_THRESHOLD = 50_000
 
 const SELF_SUMMARY_TEMPLATE = readTemplate('prompts/self-summary.md')
 const SELF_SUMMARY_ANCHOR_TEMPLATE = readTemplate('prompts/self-summary-anchor.md')
 const SELF_SUMMARY_SLOT_DIR = 'prompts/self-summary-slots/'
-const TURN_SUMMARY_ATTACH_TEMPLATE = readTemplate('formats/turn-summary.txt')
 const selfSummarySlotCache = new Map<string, string>()
 
 function selfSummarySlot(name: string): string {
@@ -401,8 +401,10 @@ export function escapeTurnSummaryText(text: string): string {
 }
 
 /**
- * Deterministically attach a summary to an already rendered mechanical LOD1
- * card. The original card bytes before the inserted section stay unchanged.
+ * Deterministically attach a ready self-summary to an already rendered LOD1
+ * card. Regular turn cards place it between the user prompt and the assistant
+ * reply; intra-turn Segment cards replace their mechanical body while keeping
+ * the generated operation index. No XML wrapper is emitted.
  */
 export function attachTurnSummaryToLod1Text(
   cardText: string,
@@ -410,18 +412,34 @@ export function attachTurnSummaryToLod1Text(
   endSeq: number,
   markdown: string,
 ): string {
-  const closing = '\n</lod1>'
-  if (!cardText.endsWith(closing)) throw new Error('LOD1 card text has no closing </lod1> line')
-  const summary = escapeTurnSummaryText(markdown)
-  const wrapped = renderTemplate(
-    TURN_SUMMARY_ATTACH_TEMPLATE,
-    { startSeq, endSeq, markdown: summary },
-    'formats/turn-summary.txt',
-  )
-  return cardText.slice(0, -closing.length)
-    + '\n'
-    + wrapped
-    + '\n</lod1>'
+  void startSeq
+  void endSeq
+  const normalized = cardText.replace(/\r\n/g, '\n').replace(/\n+$/, '')
+  const summary = escapeTurnSummaryText(markdown.trim())
+  if (!normalized.endsWith('\n---')) throw new Error('LOD1 card text has no closing Markdown rule')
+  const firstLine = normalized.split('\n')[0] ?? ''
+  if (firstLine.startsWith('LOD1级阶段归档')) {
+    const firstBreak = normalized.indexOf('\n')
+    if (firstBreak < 0) throw new Error('LOD1 segment card has no header line')
+    const secondBreak = normalized.indexOf('\n', firstBreak + 1)
+    if (secondBreak < 0) throw new Error('LOD1 segment card has no seq range line')
+    const header = normalized.slice(0, secondBreak)
+    const rest = normalized.slice(secondBreak + 1)
+    const marker = '\n**操作索引**：\n'
+    const indexStart = rest.indexOf(marker)
+    const suffix = indexStart >= 0 ? rest.slice(indexStart + 1) : '---'
+    return header + '\n' + summary + '\n\n' + suffix
+  }
+  const markers = ['\n**助手回复**：', '\n**操作索引**：', '\n---']
+  let insertAt = -1
+  for (const marker of markers) {
+    const found = normalized.indexOf(marker)
+    if (found >= 0 && (insertAt < 0 || found < insertAt)) insertAt = found
+  }
+  if (insertAt < 0) throw new Error('LOD1 card has no insertion boundary for its self-summary')
+  const prefix = normalized.slice(0, insertAt).replace(/\n+$/, '')
+  const suffix = normalized.slice(insertAt).replace(/^\n+/, '')
+  return prefix + '\n\n### 本轮工作复盘\n\n' + summary + '\n\n' + suffix
 }
 
 const TURN_SUMMARY_STATUSES: ReadonlySet<string> = new Set(['not-needed', 'pending', 'ready', 'failed'])
@@ -473,6 +491,8 @@ export function parseLod1BrickRecord(value: unknown): Lod1BrickRecord | undefine
   }
   const normalized = normalizeSourceSpans(spans)
   if (normalized.length === 0) return undefined
+  if (value.cardId !== undefined && normalizeCardId(value.cardId) === undefined) return undefined
+  const cardId = normalizeCardId(value.cardId)
   return {
     schemaVersion: 1,
     turnStartSeq: value.turnStartSeq,
@@ -487,6 +507,10 @@ export function parseLod1BrickRecord(value: unknown): Lod1BrickRecord | undefine
     text: value.text,
     sourceSpans: normalized.map(span => [span[0], span[1]] as [number, number]),
     configHash: value.configHash,
+    ...(cardId === undefined ? {} : { cardId }),
+    mediaRefs: normalizeMediaRefs(value.mediaRefs),
+    skills: normalizeSkillRefs(value.skills),
+    files: normalizeFileRefs(value.files),
   }
 }
 
@@ -617,6 +641,8 @@ export function parseTurnSegmentRecord(value: unknown): TurnSegmentRecord | unde
       || typeof value.route.model !== 'string' || value.route.model.length === 0) return undefined
     route = { provider: value.route.provider, model: value.route.model }
   }
+  if (value.cardId !== undefined && normalizeCardId(value.cardId) === undefined) return undefined
+  const cardId = normalizeCardId(value.cardId)
   return {
     schemaVersion: 1,
     turnStartSeq: value.turnStartSeq,
@@ -638,6 +664,10 @@ export function parseTurnSegmentRecord(value: unknown): TurnSegmentRecord | unde
     ...(summaryMarkdown === undefined ? {} : { summaryMarkdown, summaryHash, selfSummaryTokens }),
     sourceSpans: normalizeSourceSpans(spans).map(span => [span[0], span[1]] as [number, number]),
     configHash: value.configHash,
+    ...(cardId === undefined ? {} : { cardId }),
+    mediaRefs: normalizeMediaRefs(value.mediaRefs),
+    skills: normalizeSkillRefs(value.skills),
+    files: normalizeFileRefs(value.files),
     ...(usage === undefined ? {} : { usage }),
     ...(value.durationMs === undefined ? {} : { durationMs: value.durationMs }),
     ...(route === undefined ? {} : { route }),

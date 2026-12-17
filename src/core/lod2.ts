@@ -1,24 +1,25 @@
 /**
- * Pure higher-LOD compression helpers: frozen-parent input construction,
- * strict Markdown storyline parsing, deterministic coverage, and card rendering.
- *
- * Model output is limited to directives and a narrative summary. Coverage is
- * always rebuilt from frozen parent metadata/content in this module; a model
- * can never author or overwrite the coverage channel.
+ * Pure Markdown higher-LOD compression helpers. Structured provenance lives in
+ * frozen data.source metadata, never in regex-parsed card Markdown.
  */
 
 import { createHash } from 'node:crypto'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import {
   lodLevelOfKind,
-  lodNameForLevel,
   type LodArtifact,
   type LodArtifactRecord,
+  type LodDescendantRange,
+  type LodDirective,
+  type LodFileRef,
+  type LodMediaRef,
+  type LodSkillRef,
 } from '../types.js'
 import { normalizeSourceSpans, ownFoldSourceOf, type Span } from './spans.js'
 import { estimateTokens } from './tokens.js'
 import { isReadOnlyToolName } from './tools-anchor.js'
 import { readTemplate, renderTemplate } from './text-templates.js'
+import { formatCardId, normalizeCardId, normalizeMediaRefs } from './card-meta.js'
 import {
   attachTurnSummaryToLod1Text,
   restoredTurnSummaryEntries,
@@ -56,21 +57,18 @@ export class Lod2Error extends Error {
   }
 }
 
-/** Frozen parent data or request provenance is malformed/inconsistent. */
 export class Lod2InputError extends Lod2Error {
   constructor(message: string) {
     super(message, 'LOD2_INPUT_INVALID', false)
   }
 }
 
-/** Model output was truncated, malformed, or structurally invalid. */
 export class Lod2OutputError extends Lod2Error {
   constructor(code: string, message: string) {
     super(message, code, true)
   }
 }
 
-/** A structurally valid answer was rejected because it failed the compression gate. */
 export class Lod2CompressionError extends Lod2Error {
   readonly inputTokens: number
   readonly cardTokens: number
@@ -95,37 +93,16 @@ export interface Lod2Parent {
   readonly text: string
   readonly sourceSpans: readonly (readonly [number, number])[]
   readonly rawTokens?: number
-  /**
-   * Authoritative anchors derived from the parent's raw source events. Real
-   * collected parents carry this so user/assistant prose can never spoof the
-   * deterministic coverage channel. Synthetic/test parents may omit it, in
-   * which case the scoped LOD1 card fallback is used.
-   */
-  readonly coverage?: Lod2CoverageAnchors
-}
-
-export interface Lod2CoverageAnchors {
-  readonly images?: readonly Lod2CoverageImage[]
-  readonly skills?: readonly Lod2CoverageSkill[]
-  readonly files?: readonly Lod2CoverageFile[]
-}
-
-export interface Lod2Directive {
-  readonly seq?: number
-  readonly rule: string
-}
-
-export interface Lod2ParsedOutput {
-  readonly directives: readonly Lod2Directive[]
-  readonly summary: string
-}
-
-export interface Lod2Sections {
-  readonly directives: string
-  readonly summary: string
+  readonly cardId?: string
+  readonly childCardIds?: readonly string[]
+  readonly descendantRanges?: readonly LodDescendantRange[]
+  readonly mediaRefs?: readonly LodMediaRef[]
+  readonly skills?: readonly LodSkillRef[]
+  readonly files?: readonly LodFileRef[]
 }
 
 export interface Lod2CoverageImage {
+  readonly mediaId: string
   readonly seq: number
   readonly attachmentId: string
   readonly mime?: string
@@ -141,10 +118,10 @@ export interface Lod2CoverageFile {
   readonly path: string
 }
 
-/** One frozen parent card absorbed by this higher-LOD card. */
 export interface Lod2CoverageParent {
   readonly seq: number
   readonly level: number
+  readonly cardId?: string
   readonly sourceSpans: readonly (readonly [number, number])[]
 }
 
@@ -156,7 +133,6 @@ export interface Lod2Coverage {
   readonly files: readonly Lod2CoverageFile[]
 }
 
-/** Structural subset of a solver PrebakeRequest needed for parent collection. */
 export interface Lod2RequestInfo {
   readonly targetLevel: number
   readonly sourceSpans: readonly (readonly [number, number])[]
@@ -170,14 +146,11 @@ export interface Lod2PromptInput {
 
 export interface Lod2Prompt {
   readonly targetLevel: number
-  /** Markdown instruction appended after the exact hot-prefix messages (no card data duplicated). */
   readonly prompt: string
-  /** Minimal cold-start text: data wrapper + prompt, used only when hot-prefix replay is unavailable. */
   readonly coldPrompt: string
-  readonly firstTargetCardTag: string
-  readonly lastTargetCardTag: string
+  readonly firstTargetCardId: string
+  readonly lastTargetCardId: string
   readonly targetCount: number
-  /** Baseline token estimate of the frozen parent cards, used by the compression gate. */
   readonly inputTokens: number
   readonly sourceSpans: readonly (readonly [number, number])[]
   readonly parentFoldSeqs: readonly number[]
@@ -187,8 +160,15 @@ export interface RenderLod2Input {
   readonly level: number
   readonly parents: readonly Lod2Parent[]
   readonly parsed: Lod2ParsedOutput
-  /** Optional explicit id; by default a content-derived deterministic id is used. */
+  /** Stable short card id allocated by the session log, e.g. L2-1. */
+  readonly cardId?: string
+  /** Optional explicit content-addressed artifact id (defaults to content hash id). */
   readonly id?: string
+}
+
+export interface Lod2ParsedOutput {
+  readonly directives: readonly LodDirective[]
+  readonly summary: string
 }
 
 export interface RenderedLod2Artifact {
@@ -198,6 +178,7 @@ export interface RenderedLod2Artifact {
   readonly inputTokens: number
   readonly cardTokens: number
   readonly thresholdTokens: number
+  readonly cardId: string
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -217,10 +198,7 @@ function sameSpans(left: readonly (readonly [number, number])[], right: readonly
     span[0] === right[index]?.[0] && span[1] === right[index]?.[1])
 }
 
-/**
- * Escape only structural frozen-card tags in model-authored prose. Original
- * identifiers remain intact; output text is otherwise preserved verbatim.
- */
+/** Retained for model-prose safety: never emit literal legacy structural tags. */
 export function escapeLod2Text(text: string): string {
   return text.replace(
     /<(\/?)(lod[1-9]\d*|directives|summary|coverage|images|manifest)([^>]*)>/gi,
@@ -228,12 +206,10 @@ export function escapeLod2Text(text: string): string {
   )
 }
 
-/** SHA-256 of the exact UTF-8 frozen card bytes. */
 export function hashLodArtifactText(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex')
 }
 
-/** Deterministic content-derived id for a frozen LOD card. */
 export function lodArtifactId(level: number, text: string): string {
   return 'ctxlod-lod' + String(level) + '-' + hashLodArtifactText(text).slice(0, 32)
 }
@@ -249,35 +225,59 @@ function eventUserText(event: SessionEvent): string {
   return parts.join('\n')
 }
 
-function copyCoverageAnchors(value: unknown): Lod2CoverageAnchors | undefined {
-  if (!isRecord(value)) return undefined
-  const images: Lod2CoverageImage[] = []
-  if (Array.isArray(value.images)) {
-    for (const raw of value.images) {
-      if (!isRecord(raw) || !seqNumber(raw.seq) || typeof raw.attachmentId !== 'string'
-        || raw.attachmentId.length === 0) continue
-      images.push({
-        seq: raw.seq,
-        attachmentId: raw.attachmentId,
-        ...(typeof raw.mime === 'string' && raw.mime.length > 0 ? { mime: raw.mime } : {}),
-      })
-    }
+function normalizeSkills(raw: unknown): LodSkillRef[] {
+  if (!Array.isArray(raw)) return []
+  const result: LodSkillRef[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (!isRecord(item) || !seqNumber(item.seq) || typeof item.name !== 'string' || item.name.trim().length === 0) continue
+    const name = item.name.trim()
+    if (seen.has(name)) continue
+    seen.add(name)
+    result.push({ seq: item.seq, name })
   }
-  const skills: Lod2CoverageSkill[] = []
-  if (Array.isArray(value.skills)) {
-    for (const raw of value.skills) {
-      if (!isRecord(raw) || !seqNumber(raw.seq) || typeof raw.name !== 'string' || raw.name.trim().length === 0) continue
-      skills.push({ seq: raw.seq, name: raw.name.trim() })
-    }
+  return result.sort((a, b) => a.seq - b.seq || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+}
+
+function normalizeFiles(raw: unknown): LodFileRef[] {
+  if (!Array.isArray(raw)) return []
+  const result: LodFileRef[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (!isRecord(item) || !seqNumber(item.seq) || typeof item.path !== 'string' || item.path.trim().length === 0) continue
+    const path = item.path.trim()
+    if (seen.has(path)) continue
+    seen.add(path)
+    result.push({ seq: item.seq, path })
   }
-  const files: Lod2CoverageFile[] = []
-  if (Array.isArray(value.files)) {
-    for (const raw of value.files) {
-      if (!isRecord(raw) || !seqNumber(raw.seq) || typeof raw.path !== 'string' || raw.path.trim().length === 0) continue
-      files.push({ seq: raw.seq, path: raw.path.trim() })
-    }
+  return result.sort((a, b) => a.seq - b.seq || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+}
+
+function normalizeDescendantRanges(raw: unknown): LodDescendantRange[] {
+  if (!Array.isArray(raw)) return []
+  const result: LodDescendantRange[] = []
+  const seen = new Set<number>()
+  for (const item of raw) {
+    if (!isRecord(item) || !Number.isSafeInteger(item.level) || (item.level as number) < 1) continue
+    if (typeof item.firstId !== 'string' || typeof item.lastId !== 'string') continue
+    const firstId = normalizeCardId(item.firstId)
+    const lastId = normalizeCardId(item.lastId)
+    if (firstId === undefined || lastId === undefined || seen.has(item.level as number)) continue
+    seen.add(item.level as number)
+    result.push({ level: item.level as number, firstId, lastId })
   }
-  return { images, skills, files }
+  return result.sort((a, b) => b.level - a.level)
+}
+
+function normalizeDirectives(raw: unknown): LodDirective[] {
+  if (!Array.isArray(raw)) return []
+  const result: LodDirective[] = []
+  for (const item of raw) {
+    if (!isRecord(item) || typeof item.rule !== 'string' || item.rule.trim().length === 0) continue
+    if (item.seq !== undefined && !seqNumber(item.seq)) continue
+    result.push({ ...(item.seq === undefined ? {} : { seq: item.seq }), rule: item.rule.trim() })
+  }
+  return result
 }
 
 function validateParents(level: number, parents: readonly Lod2Parent[]): Lod2Parent[] {
@@ -312,13 +312,22 @@ function validateParents(level: number, parents: readonly Lod2Parent[]): Lod2Par
     if (parent.rawTokens !== undefined && !finiteNonNegative(parent.rawTokens)) {
       throw new Lod2InputError('parent fold ' + String(parent.seq) + ' has invalid rawTokens')
     }
+    const cardId = normalizeCardId(parent.cardId)
+    if (cardId === undefined) {
+      throw new Lod2InputError('parent fold ' + String(parent.seq) + ' has no valid structured cardId')
+    }
     normalized.push({
       seq: parent.seq,
       level: parent.level,
       text: parent.text,
       sourceSpans: spans,
+      cardId,
       ...(parent.rawTokens === undefined ? {} : { rawTokens: parent.rawTokens }),
-      ...(parent.coverage === undefined ? {} : { coverage: copyCoverageAnchors(parent.coverage) as Lod2CoverageAnchors }),
+      ...(Array.isArray(parent.childCardIds) ? { childCardIds: parent.childCardIds.filter((id): id is string => typeof id === 'string') } : {}),
+      ...(parent.descendantRanges === undefined ? {} : { descendantRanges: normalizeDescendantRanges(parent.descendantRanges) }),
+      ...(parent.mediaRefs === undefined ? {} : { mediaRefs: normalizeMediaRefs(parent.mediaRefs) }),
+      ...(parent.skills === undefined ? {} : { skills: normalizeSkills(parent.skills) }),
+      ...(parent.files === undefined ? {} : { files: normalizeFiles(parent.files) }),
     })
   }
   return normalized
@@ -328,6 +337,7 @@ function rawEventContent(event: SessionEvent): readonly unknown[] {
   const data = event.data as unknown
   if (!isRecord(data)) return []
   if (event.type === 'user/message' && Array.isArray(data.content)) return data.content
+  if ((event.type as string) === 'tool/ptc-dispatch' && Array.isArray(data.content)) return data.content
   if (isRecord(data.message) && Array.isArray(data.message.content)) return data.message.content
   return []
 }
@@ -365,18 +375,40 @@ function toolPaths(name: string, args: Record<string, unknown>): string[] {
   return [...new Set(paths)]
 }
 
-/**
- * Authoritative LOD1 anchors from raw source events. Unlike text scanning this
- * can see every actual image block, skill invocation, read, search, and written
- * file, and cannot be influenced by prose that looks like a transcript anchor.
- */
-function collectLod1Anchors(
+export interface Lod1AnchorCoverage {
+  readonly images: readonly { readonly seq: number; readonly attachmentId: string; readonly mime?: string }[]
+  readonly skills: readonly Lod2CoverageSkill[]
+  readonly files: readonly Lod2CoverageFile[]
+}
+
+/** Deterministic raw-event anchors for one LOD1 coverage: images, skills, produced files. */
+export function collectLod1Anchors(
   events: readonly SessionEvent[],
   spans: readonly Span[],
-): Lod2CoverageAnchors {
-  const images = new Map<string, Lod2CoverageImage>()
+): Lod1AnchorCoverage {
+  const images = new Map<string, { seq: number; attachmentId: string; mime?: string }>()
   const skills = new Map<string, Lod2CoverageSkill>()
   const files = new Map<string, Lod2CoverageFile>()
+  const addImage = (seq: number, attachmentId: string, mime?: string): void => {
+    const existing = images.get(attachmentId)
+    if (existing === undefined || seq < existing.seq) {
+      images.set(attachmentId, { seq, attachmentId, ...(mime !== undefined && mime.length > 0 ? { mime } : {}) })
+    } else if (seq === existing.seq && existing.mime === undefined && mime !== undefined && mime.length > 0) {
+      images.set(attachmentId, { ...existing, mime })
+    }
+  }
+  const addSkill = (seq: number, name: string): void => {
+    const clean = name.trim()
+    if (!seqNumber(seq) || clean.length === 0) return
+    const existing = skills.get(clean)
+    if (existing === undefined || seq < existing.seq) skills.set(clean, { seq, name: clean })
+  }
+  const addFile = (seq: number, path: string): void => {
+    const clean = path.trim()
+    if (!seqNumber(seq) || clean.length === 0) return
+    const existing = files.get(clean)
+    if (existing === undefined || seq < existing.seq) files.set(clean, { seq, path: clean })
+  }
   for (const [start, end] of spans) {
     for (let seq = Math.max(0, start); seq <= end; seq += 1) {
       const event = events[seq]
@@ -386,12 +418,12 @@ function collectLod1Anchors(
         const attachmentId = block.attachment.attachmentId
         const mediaType = block.attachment.mediaType
         if (typeof attachmentId !== 'string' || attachmentId.length === 0) continue
-        addImage(images, seq, attachmentId, typeof mediaType === 'string' ? mediaType : undefined)
+        addImage(seq, attachmentId, typeof mediaType === 'string' ? mediaType : undefined)
       }
       if (event.type === 'user/message') {
         const data = event.data as unknown
         if (isRecord(data) && isRecord(data.source) && data.source.kind === 'skill-invocation') {
-          addSkill(skills, seq, typeof data.source.name === 'string' ? data.source.name : 'skill')
+          addSkill(seq, typeof data.source.name === 'string' ? data.source.name : 'skill')
         }
       }
       const dispatchEvent = (event.type as string) === 'tool/call'
@@ -405,26 +437,24 @@ function collectLod1Anchors(
           const skillName = typeof args.name === 'string'
             ? args.name
             : typeof args.skill === 'string' ? args.skill : 'skill'
-          addSkill(skills, seq, skillName)
+          addSkill(seq, skillName)
           continue
         }
-        // Coverage only keeps core produced files. Read-only exploration tools
-        // (read/grep/glob/search/list) must never flood higher-LOD coverage.
         if (isReadOnlyToolName(name)) continue
-        for (const path of toolPaths(name, args)) addFile(files, seq, path)
+        for (const path of toolPaths(name, args)) addFile(seq, path)
       }
     }
   }
   return {
-    images: [...images.values()],
-    skills: [...skills.values()],
-    files: [...files.values()],
+    images: [...images.values()].sort((a, b) => a.seq - b.seq || (a.attachmentId < b.attachmentId ? -1 : 1)),
+    skills: [...skills.values()].sort((a, b) => a.seq - b.seq || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
+    files: [...files.values()].sort((a, b) => a.seq - b.seq || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
   }
 }
 
 /**
  * Collect and validate the exact frozen parent cards named by a pre-bake request.
- * Parent order is preserved because it is the surface order selected by the solver.
+ * All structured metadata is read directly from data.source.
  */
 export function collectLod2Parents(
   events: readonly SessionEvent[],
@@ -464,10 +494,12 @@ export function collectLod2Parents(
     if (!finiteNonNegative(source.rawTokens)) {
       throw new Lod2InputError('parent fold seq ' + String(seq) + ' has invalid rawTokens')
     }
+    const cardId = normalizeCardId(source.cardId)
+    if (cardId === undefined) {
+      throw new Lod2InputError('parent fold seq ' + String(seq) + ' has no structured cardId')
+    }
     let text = eventUserText(event)
-    if (level === 1 && !text.includes('<turn-summary')) {
-      // Late summaries are matched by interval containment/intersection: their
-      // turn range may be wider or shifted relative to the frozen card range.
+    if (level === 1 && source.hasTurnSummary !== true) {
       const match = selectTurnSummaryForRange(
         turnSummaries,
         source.coveredMinSeq,
@@ -495,7 +527,12 @@ export function collectLod2Parents(
       text,
       sourceSpans: spans,
       rawTokens: source.rawTokens,
-      ...(level === 1 ? { coverage: collectLod1Anchors(events, spans) } : {}),
+      cardId,
+      childCardIds: Array.isArray(source.childCardIds) ? source.childCardIds.filter((id): id is string => typeof id === 'string') : [],
+      descendantRanges: normalizeDescendantRanges(source.descendantRanges),
+      mediaRefs: normalizeMediaRefs(source.mediaRefs),
+      skills: normalizeSkills(source.skills),
+      files: normalizeFiles(source.files),
     })
   }
   const expected = normalizeSourceSpans(request.sourceSpans)
@@ -506,53 +543,34 @@ export function collectLod2Parents(
   return parents
 }
 
-/**
- * Extract the code-delimited directive and summary sections from a frozen LOD2+
- * card. Section boundaries are unambiguous because model-authored bodies escape
- * every structural tag before rendering.
- */
-export function extractLod2Sections(text: string, expectedLevel?: number): Lod2Sections {
-  if (typeof text !== 'string') throw new Lod2InputError('parent card text must be a string')
-  const normalized = text.replace(/\r\n/g, '\n').trimEnd()
-  const opening = /^<lod([1-9]\d*)\s[^>]*>\n/.exec(normalized)
-  if (opening === null) throw new Lod2InputError('parent card has no LOD opening tag')
-  const level = Number(opening[1])
-  if (expectedLevel !== undefined && level !== expectedLevel) {
-    throw new Lod2InputError('parent card wrapper level ' + String(level) + ' does not match ' + String(expectedLevel))
+/** Validate parent ids and derive deterministic short-id range summaries. */
+export function buildDescendantRanges(level: number, parents: readonly Lod2Parent[]): LodDescendantRange[] {
+  const ranges: LodDescendantRange[] = []
+  for (let lower = level - 1; lower >= 1; lower -= 1) {
+    const ids: string[] = []
+    for (const parent of parents) {
+      if (parent.level === lower && parent.cardId !== undefined) {
+        ids.push(parent.cardId)
+        continue
+      }
+      const range = parent.descendantRanges?.find(item => item.level === lower)
+      if (range !== undefined) ids.push(range.firstId, range.lastId)
+    }
+    if (ids.length > 0) ranges.push({ level: lower, firstId: ids[0] as string, lastId: ids[ids.length - 1] as string })
   }
-  const closing = '</lod' + String(level) + '>'
-  if (!normalized.endsWith(closing)) {
-    throw new Lod2InputError('parent card has no matching closing LOD tag')
-  }
-  const body = normalized.slice(opening[0].length, normalized.length - closing.length)
-  const sections = /<directives>\n([\s\S]*?)\n<\/directives>\n<summary>\n([\s\S]*?)\n<\/summary>\n<coverage>\n[\s\S]*?\n<\/coverage>\n?$/.exec(body)
-  if (sections === null) throw new Lod2InputError('parent card is missing directives, summary, or coverage sections')
-  return { directives: sections[1] ?? '', summary: sections[2] ?? '' }
+  return ranges
 }
 
-function cardTagOf(parent: Lod2Parent): string {
-  const firstLine = parent.text.replace(/\r\n/g, '\n').split('\n')[0]?.trim() ?? ''
-  const opening = /^<lod[1-9]\d*\b[^>]*>/.exec(firstLine)
-  if (opening !== null) return opening[0]
-  const spans = normalizeSourceSpans(parent.sourceSpans)
-  const range = spans.length === 0 ? '0..0' : String(spans[0]![0]) + '..' + String(spans[spans.length - 1]![1])
-  return '<lod' + String(parent.level) + ' seq="' + range + '">'
-}
-
-/**
- * Build the deterministic Markdown prompt for one LOD2+ bake.
- * The same prompt is appended to the exact hot prefix (default route) or
- * prefixed by the minimal cold data wrapper (explicit independent route or
- * fixtures without a replayable request/header).
- */
 export function buildLod2Prompt(input: Lod2PromptInput): Lod2Prompt {
   const parents = validateParents(input.targetLevel, input.parents)
   const targetLevel = input.targetLevel
   const parentLevel = targetLevel - 1
   const recursive = targetLevel >= 3
+  const firstTargetCardId = parents[0]?.cardId as string
+  const lastTargetCardId = parents[parents.length - 1]?.cardId as string
   const prompt = renderTemplate(LOD2_SUMMARY_TEMPLATE, {
-    firstTargetCardTag: cardTagOf(parents[0] as Lod2Parent),
-    lastTargetCardTag: cardTagOf(parents[parents.length - 1] as Lod2Parent),
+    firstTargetCardId,
+    lastTargetCardId,
     targetCount: parents.length,
     parentLevel,
     targetLevel,
@@ -574,8 +592,8 @@ export function buildLod2Prompt(input: Lod2PromptInput): Lod2Prompt {
     targetLevel,
     prompt,
     coldPrompt: coldData + '\n\n' + prompt,
-    firstTargetCardTag: cardTagOf(parents[0] as Lod2Parent),
-    lastTargetCardTag: cardTagOf(parents[parents.length - 1] as Lod2Parent),
+    firstTargetCardId,
+    lastTargetCardId,
     targetCount: parents.length,
     inputTokens: parents.reduce((sum, parent) => sum + estimateTokens(parent.text), 0),
     sourceSpans,
@@ -637,12 +655,25 @@ function isPluginShellNoise(rule: string): boolean {
     || /^parentFoldSeqs\s*[:=]/i.test(rule)
     || /^sourceSpans\s*[:=]/i.test(rule)
     || /^\[ctxlod-card/i.test(rule)
+    || /^LOD[1-9]\d*级(?:阶段)?归档[，,]\s*id[:：]/i.test(rule)
+    || /^原始步骤seq范围[:：]/i.test(rule)
+    || /^下级LOD[1-9]\d*范围[:：]/i.test(rule)
+    || /^归档索引$/i.test(rule)
+    || /^操作索引$/i.test(rule)
+    || /^已读：/.test(rule)
+    || /^媒体：\[M-[1-9]\d*\]/.test(rule)
+    || /^关键文件：/.test(rule)
+    || /^技能调用：/.test(rule)
 }
 
-function parseDirectiveSection(body: string): Lod2Directive[] {
+function isNoneBody(body: string): boolean {
+  return /^(?:无|none|无。|\(无\)|（无）)$/i.test(body.trim())
+}
+
+function parseDirectiveSection(body: string): LodDirective[] {
   const normalized = body.replace(/\r\n/g, '\n').trim()
   if (normalized.length === 0) return []
-  if (/^(?:无|none|无。|\(无\)|（无）)$/i.test(normalized)) return []
+  if (isNoneBody(normalized)) return []
   const rawItems: string[] = []
   let current: string[] | undefined
   for (const rawLine of normalized.split('\n')) {
@@ -658,10 +689,10 @@ function parseDirectiveSection(body: string): Lod2Directive[] {
     else current.push(line)
   }
   if (current !== undefined) rawItems.push(current.join('\n').trim())
-  const directives: Lod2Directive[] = []
+  const directives: LodDirective[] = []
   for (const rawItem of rawItems) {
     let rule = rawItem.trim()
-    if (rule.length === 0 || /^(?:无|none|无。)$/i.test(rule)) continue
+    if (rule.length === 0 || isNoneBody(rule)) continue
     let seq: number | undefined
     const leadingSeq = /^\[seq=(\d+)\]\s*/i.exec(rule)
     if (leadingSeq !== null) {
@@ -679,9 +710,8 @@ function parseDirectiveSection(body: string): Lod2Directive[] {
 }
 
 /**
- * Parse the model's strict four-section Chinese Markdown storyline.
- * Missing/misordered sections, extra top-level headings, empty output, or an
- * illegal model-authored <coverage> block are retryable output errors.
+ * Parse the model's strict four-section Chinese Markdown storyline. The open
+ * section is omitted from the stored/displayed summary only when it is "无".
  */
 export function parseLod2Output(raw: string): Lod2ParsedOutput {
   if (typeof raw !== 'string') throw new Lod2OutputError('LOD2_OUTPUT_EMPTY', 'model output is not text')
@@ -691,6 +721,9 @@ export function parseLod2Output(raw: string): Lod2ParsedOutput {
     || /(?:^|\n)\s*(?:#{1,6}\s*)?<\s*\/?\s*coverage\b[^\n]*$/i.test(text)
   if (coverageBlock) {
     throw new Lod2OutputError('LOD2_OUTPUT_COVERAGE_FORBIDDEN', 'model output must not contain a <coverage> block')
+  }
+  if (/(?:^|\n)###\s*归档索引\s*(?:\n|$)/.test(text)) {
+    throw new Lod2OutputError('LOD2_OUTPUT_ARCHIVE_INDEX_FORBIDDEN', 'model output must not author the generated archive index')
   }
   const sections = parseH2Sections(text)
   if (sections.length !== LOD2_REQUIRED_SECTIONS.length) {
@@ -710,10 +743,10 @@ export function parseLod2Output(raw: string): Lod2ParsedOutput {
     }
   }
   const directives = parseDirectiveSection((sections[0] as ParsedMarkdownSection).body)
-  const summary = [1, 2, 3].map(index => {
-    const section = sections[index] as ParsedMarkdownSection
-    return '## ' + section.title + '\n' + section.body
-  }).join('\n\n')
+  const kept = [1, 2, 3]
+    .map(index => sections[index] as ParsedMarkdownSection)
+    .filter(section => !(section.title === LOD2_OPEN_SECTION && isNoneBody(section.body)))
+  const summary = kept.map(section => '### ' + section.title + '\n' + section.body).join('\n\n')
   if (summary.trim().length === 0) {
     throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'LOD2+ summary sections are empty')
   }
@@ -725,7 +758,7 @@ function validateParsedOutput(value: unknown): Lod2ParsedOutput {
     || value.summary.trim().length === 0) {
     throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'parsed LOD2+ output must contain directives and a non-empty summary')
   }
-  const directives: Lod2Directive[] = []
+  const directives: LodDirective[] = []
   for (const raw of value.directives) {
     if (!isRecord(raw) || typeof raw.rule !== 'string' || raw.rule.trim().length === 0) {
       throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'each directive must have a non-empty rule')
@@ -741,167 +774,40 @@ function validateParsedOutput(value: unknown): Lod2ParsedOutput {
   return { directives, summary: value.summary.trim() }
 }
 
-function addImage(
-  images: Map<string, Lod2CoverageImage>,
-  seq: number,
-  attachmentId: string,
-  mime?: string,
-): void {
-  if (!seqNumber(seq) || attachmentId.length === 0) return
-  const existing = images.get(attachmentId)
-  if (existing === undefined || seq < existing.seq) {
-    images.set(attachmentId, {
-      seq,
-      attachmentId,
-      ...(mime !== undefined && mime.length > 0 ? { mime } : {}),
-    })
-    return
-  }
-  if (seq === existing.seq && existing.mime === undefined && mime !== undefined && mime.length > 0) {
-    images.set(attachmentId, { ...existing, mime })
-  }
-}
-
-function addSkill(skills: Map<string, Lod2CoverageSkill>, seq: number, name: string): void {
-  const clean = name.trim()
-  if (!seqNumber(seq) || clean.length === 0) return
-  const existing = skills.get(clean)
-  if (existing === undefined || seq < existing.seq) skills.set(clean, { seq, name: clean })
-}
-
-function addFile(files: Map<string, Lod2CoverageFile>, seq: number, path: string): void {
-  const clean = path.trim()
-  if (!seqNumber(seq) || clean.length === 0) return
-  const existing = files.get(clean)
-  if (existing === undefined || seq < existing.seq) files.set(clean, { seq, path: clean })
-}
-
-function readParentCoverage(text: string): Record<string, unknown> | undefined {
-  const normalized = text.replace(/\r\n/g, '\n')
-  const block = /<coverage>\n([\s\S]*?)\n<\/coverage>/.exec(normalized)
-  if (block === null) return undefined
-  const content = block[1] ?? ''
-  const first = content.indexOf('{')
-  const last = content.lastIndexOf('}')
-  if (first < 0 || last < first) return undefined
-  try {
-    const parsed: unknown = JSON.parse(content.slice(first, last + 1))
-    return isRecord(parsed) ? parsed : undefined
-  } catch {
-    return undefined
-  }
-}
-
-function mergeHigherParentCoverage(
-  parent: Lod2Parent,
-  images: Map<string, Lod2CoverageImage>,
-  skills: Map<string, Lod2CoverageSkill>,
-  files: Map<string, Lod2CoverageFile>,
-): void {
-  const coverage = readParentCoverage(parent.text)
-  if (coverage === undefined) {
-    throw new Lod2InputError('parent fold ' + String(parent.seq) + ' has no valid deterministic coverage block')
-  }
-  if (Array.isArray(coverage.images)) {
-    for (const raw of coverage.images) {
-      if (!isRecord(raw) || !seqNumber(raw.seq) || typeof raw.attachmentId !== 'string') continue
-      addImage(images, raw.seq, raw.attachmentId, typeof raw.mime === 'string' ? raw.mime : undefined)
-    }
-  }
-  if (Array.isArray(coverage.skills)) {
-    for (const raw of coverage.skills) {
-      if (!isRecord(raw) || !seqNumber(raw.seq) || typeof raw.name !== 'string') continue
-      addSkill(skills, raw.seq, raw.name)
-    }
-  }
-  if (Array.isArray(coverage.files)) {
-    for (const raw of coverage.files) {
-      if (!isRecord(raw) || !seqNumber(raw.seq) || typeof raw.path !== 'string') continue
-      addFile(files, raw.seq, raw.path)
-    }
-  }
-}
-
-function mergeLod1Coverage(
-  text: string,
-  images: Map<string, Lod2CoverageImage>,
-  skills: Map<string, Lod2CoverageSkill>,
-): void {
-  // Fallback for synthetic/test parents without authoritative anchors. Only
-  // the trailing code-generated images/manifest blocks are parsed, and global
-  // user prose is never scanned for image placeholders.
-  const lines = text.replace(/\r\n/g, '\n').split('\n')
-  let end = lines.length - 1
-  while (end >= 0 && (lines[end] ?? '').trim() === '') end -= 1
-  if (lines[end] === '</lod1>') end -= 1
-  const imageLines: string[] = []
-  if (lines[end] === '</images>') {
-    let cursor = end - 1
-    while (cursor >= 0 && lines[cursor] !== '<images>') cursor -= 1
-    if (cursor >= 0) {
-      imageLines.push(...lines.slice(cursor + 1, end))
-      end = cursor - 1
-    }
-  }
-  // Legacy/synthetic LOD1 text only carries a read manifest; read-only
-  // exploration paths are intentionally NOT promoted into higher-LOD coverage.
-  if (lines[end] === '</manifest>') {
-    let cursor = end - 1
-    while (cursor >= 0 && !(lines[cursor] ?? '').startsWith('<manifest ')) cursor -= 1
-    if (cursor >= 0) end = cursor - 1
-  }
-  for (const line of imageLines) {
-    const image = /^\[image seq=(\d+) attachmentId="([^"]+)" mime="([^"]*)" \| omitted; ctx_recall\(seq=(\d+)\)\]$/.exec(line)
-    if (image === null || image[1] !== image[4]) continue
-    addImage(images, Number(image[1]), image[2] ?? '', image[3])
-  }
-  for (let index = 0; index <= end; index += 1) {
-    const skill = /^\[Skill-(?:Invocation|Call)#(\d+)\s+name=(.*?) \| anchor; ctx_recall\(seq=(\d+)\)\]$/.exec(lines[index] ?? '')
-    if (skill === null || skill[1] !== skill[3]) continue
-    addSkill(skills, Number(skill[1]), skill[2] ?? '')
-  }
-}
-
-function mergeCoverageAnchors(
-  anchors: Lod2CoverageAnchors,
-  images: Map<string, Lod2CoverageImage>,
-  skills: Map<string, Lod2CoverageSkill>,
-  files: Map<string, Lod2CoverageFile>,
-): void {
-  for (const image of anchors.images ?? []) addImage(images, image.seq, image.attachmentId, image.mime)
-  for (const skill of anchors.skills ?? []) addSkill(skills, skill.seq, skill.name)
-  for (const file of anchors.files ?? []) addFile(files, file.seq, file.path)
-}
-
-function mergeParentAnchors(
-  parent: Lod2Parent,
-  images: Map<string, Lod2CoverageImage>,
-  skills: Map<string, Lod2CoverageSkill>,
-  files: Map<string, Lod2CoverageFile>,
-): void {
-  if (parent.coverage !== undefined) {
-    mergeCoverageAnchors(parent.coverage, images, skills, files)
-  } else {
-    mergeLod1Coverage(parent.text, images, skills)
-  }
-}
-
-/**
- * Build the coverage channel purely from frozen parents. LOD1 parents are scanned
- * for deterministic transcript anchors; higher parents contribute their already
- * code-generated coverage JSON, never model-authored prose.
- */
 export const MAX_LOD2_COVERAGE_FILES = 12
 export const MAX_LOD2_COVERAGE_SKILLS = 12
 
+/** Build coverage purely from frozen parent structured metadata. */
 export function buildLod2Coverage(parents: readonly Lod2Parent[]): Lod2Coverage {
   const spans = normalizeSourceSpans(parents.flatMap(parent => parent.sourceSpans))
   const images = new Map<string, Lod2CoverageImage>()
   const skills = new Map<string, Lod2CoverageSkill>()
   const files = new Map<string, Lod2CoverageFile>()
+  const addImage = (image: LodMediaRef): void => {
+    const existing = images.get(image.attachmentId)
+    if (existing === undefined || image.seq < existing.seq) {
+      images.set(image.attachmentId, {
+        mediaId: image.mediaId,
+        seq: image.seq,
+        attachmentId: image.attachmentId,
+        ...(image.mime === undefined ? {} : { mime: image.mime }),
+      })
+    } else if (image.seq === existing.seq && existing.mime === undefined && image.mime !== undefined) {
+      images.set(image.attachmentId, { ...existing, mime: image.mime })
+    }
+  }
+  const addSkill = (skill: LodSkillRef): void => {
+    const existing = skills.get(skill.name)
+    if (existing === undefined || skill.seq < existing.seq) skills.set(skill.name, { seq: skill.seq, name: skill.name })
+  }
+  const addFile = (file: LodFileRef): void => {
+    const existing = files.get(file.path)
+    if (existing === undefined || file.seq < existing.seq) files.set(file.path, { seq: file.seq, path: file.path })
+  }
   for (const parent of parents) {
-    if (parent.level === 1) mergeParentAnchors(parent, images, skills, files)
-    else mergeHigherParentCoverage(parent, images, skills, files)
+    for (const image of parent.mediaRefs ?? []) addImage(image)
+    for (const skill of parent.skills ?? []) addSkill(skill)
+    for (const file of parent.files ?? []) addFile(file)
   }
   const covered = (seq: number): boolean => spans.some(([start, end]) => seq >= start && seq <= end)
   return {
@@ -909,49 +815,40 @@ export function buildLod2Coverage(parents: readonly Lod2Parent[]): Lod2Coverage 
     parentCards: parents.map(parent => ({
       seq: parent.seq,
       level: parent.level,
+      ...(parent.cardId === undefined ? {} : { cardId: parent.cardId }),
       sourceSpans: parent.sourceSpans.map(span => [span[0], span[1]] as const),
     })),
     images: [...images.values()]
       .filter(image => covered(image.seq))
-      .sort((a, b) => a.seq - b.seq || compareText(a.attachmentId, b.attachmentId)),
+      .sort((a, b) => a.seq - b.seq || (a.attachmentId < b.attachmentId ? -1 : 1)),
     skills: [...skills.values()]
       .filter(skill => covered(skill.seq))
-      .sort((a, b) => a.seq - b.seq || compareText(a.name, b.name))
+      .sort((a, b) => a.seq - b.seq || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
       .slice(0, MAX_LOD2_COVERAGE_SKILLS),
     files: [...files.values()]
       .filter(file => covered(file.seq))
-      .sort((a, b) => a.seq - b.seq || compareText(a.path, b.path))
+      .sort((a, b) => a.seq - b.seq || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
       .slice(-MAX_LOD2_COVERAGE_FILES),
   }
 }
 
-function deterministicCoverageJson(coverage: Lod2Coverage): string {
-  return JSON.stringify(coverage)
-    .replace(/</g, '\\u003c')
-    .replace(/\u2028/g, '\\u2028')
-    .replace(/\u2029/g, '\\u2029')
+function spanRangeText(min: number, max: number): string {
+  return String(min) + '-' + String(max)
+}
+
+function renderArchiveIndex(coverage: Lod2Coverage): string[] {
+  const lines: string[] = []
+  for (const media of coverage.images) {
+    lines.push('- 媒体：[' + media.mediaId + ']（' + (media.mime ?? 'unknown') + '）')
+  }
+  for (const file of coverage.files) lines.push('- 关键文件：' + file.path)
+  for (const skill of coverage.skills) lines.push('- 技能：' + skill.name)
+  return lines
 }
 
 /**
- * Human-readable deterministic drill-down coordinates for the model. This line
- * is built only from validated parent metadata, never from model JSON.
- */
-function renderParentCardsLine(coverage: Lod2Coverage): string {
-  return 'parent_cards (LOD' + String(coverage.parentCards[0]?.level ?? 0) + '): '
-    + coverage.parentCards.map(parent =>
-      'seq=' + String(parent.seq) + '[' + parent.sourceSpans
-        .map(([start, end]) => String(start) + '..' + String(end))
-        .join(';') + ']').join(', ')
-}
-
-function compareText(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0
-}
-
-/**
- * Render one immutable LOD2+ card. The model supplies only directives + summary;
- * this function builds coverage, escapes structure-looking body tags, enforces
- * the 15% minimum compression ratio, and derives content-addressed provenance.
+ * Render one immutable LOD2+ pure-Markdown card. Model output supplies only
+ * directives + narrative; coverage/index are rebuilt from structured parents.
  */
 export function renderLod2Artifact(input: RenderLod2Input): RenderedLod2Artifact {
   const parents = validateParents(input.level, input.parents)
@@ -967,29 +864,37 @@ export function renderLod2Artifact(input: RenderLod2Input): RenderedLod2Artifact
       )
     }
   }
-
-  const levelName = lodNameForLevel(input.level)
+  let cardId: string | undefined
+  if (input.cardId === undefined) cardId = formatCardId(input.level, 1)
+  else {
+    cardId = normalizeCardId(input.cardId)
+    if (cardId === undefined) throw new Lod2InputError('explicit cardId must match L{n}-{n}, e.g. L2-1')
+  }
   const coveredMin = sourceSpans[0]?.[0] ?? 0
   const coveredMax = sourceSpans[sourceSpans.length - 1]?.[1] ?? 0
-  const range = String(coveredMin) + '..' + String(coveredMax)
-  const spansText = sourceSpans
-    .map(([start, end]) => start === end ? String(start) : String(start) + '-' + String(end))
-    .join(',')
-  const directivesText = parsed.directives.length === 0
-    ? '(none)'
-    : parsed.directives.map(directive =>
-        (directive.seq === undefined ? '- ' : '- [seq=' + String(directive.seq) + '] ')
-        + escapeLod2Text(directive.rule)).join('\n')
+  const seqRange = spanRangeText(coveredMin, coveredMax)
+  const descendantRanges = buildDescendantRanges(input.level, parents)
+  const descendantLine = descendantRanges.map(range =>
+    '下级LOD' + String(range.level) + '范围：' + (range.firstId === range.lastId
+      ? range.firstId
+      : range.firstId + ' - ' + range.lastId)).join('，')
+  const sections: string[] = []
+  if (parsed.directives.length > 0) {
+    const lines = parsed.directives.map(directive =>
+      '- ' + (directive.seq === undefined ? '' : '[seq=' + String(directive.seq) + '] ')
+        + escapeLod2Text(directive.rule))
+    sections.push('### ' + LOD2_DIRECTIVE_SECTION + '\n' + lines.join('\n'))
+  }
+  sections.push(escapeLod2Text(parsed.summary))
+  const indexLines = renderArchiveIndex(coverage)
+  if (indexLines.length > 0) sections.push('### 归档索引\n' + indexLines.join('\n'))
+  const body = sections.join('\n\n')
   const text = renderTemplate(LOD2_CARD_TEMPLATE, {
-    levelName,
     levelNumber: input.level,
-    range,
-    parentCount: parents.length,
-    spans: spansText,
-    directives: directivesText,
-    summary: escapeLod2Text(parsed.summary),
-    parentCardsLine: renderParentCardsLine(coverage),
-    coverageJson: deterministicCoverageJson(coverage),
+    cardId,
+    descendantLine,
+    seqRange,
+    body,
   }, 'formats/lod2-card.txt')
 
   const inputTokens = parents.reduce((sum, parent) => sum + estimateTokens(parent.text), 0)
@@ -1001,12 +906,18 @@ export function renderLod2Artifact(input: RenderLod2Input): RenderedLod2Artifact
   if (input.id !== undefined && (typeof input.id !== 'string' || input.id.trim().length === 0)) {
     throw new Lod2InputError('explicit artifact id must be a non-empty string')
   }
-
   const contentHash = hashLodArtifactText(text)
   const id = input.id ?? lodArtifactId(input.level, text)
   const parentFoldSeqs = parents.map(parent => parent.seq)
   const rawTokens = parents.reduce((sum, parent) => sum + (parent.rawTokens ?? 0), 0)
   const spans = sourceSpans.map(span => [span[0], span[1]] as [number, number])
+  const childCardIds = parents.map(parent => parent.cardId as string)
+  const mediaRefs: LodMediaRef[] = coverage.images.map(image => ({
+    mediaId: image.mediaId,
+    seq: image.seq,
+    attachmentId: image.attachmentId,
+    ...(image.mime === undefined ? {} : { mime: image.mime }),
+  }))
   const artifact: LodArtifact = {
     id,
     level: input.level,
@@ -1015,6 +926,14 @@ export function renderLod2Artifact(input: RenderLod2Input): RenderedLod2Artifact
     rawTokens,
     sourceSpans: spans,
     parentFoldSeqs,
+    cardId,
+    childCardIds,
+    descendantRanges,
+    mediaRefs,
+    skills: coverage.skills,
+    files: coverage.files,
+    directives: parsed.directives.map(directive => ({ ...directive })),
+    summary: parsed.summary,
   }
   const record: LodArtifactRecord = {
     schemaVersion: 1,
@@ -1026,14 +945,19 @@ export function renderLod2Artifact(input: RenderLod2Input): RenderedLod2Artifact
     sourceSpans: spans,
     parentFoldSeqs,
     contentHash,
+    cardId,
+    childCardIds,
+    descendantRanges,
+    mediaRefs,
+    skills: coverage.skills,
+    files: coverage.files,
+    directives: artifact.directives ?? [],
+    summary: parsed.summary,
   }
-  return { artifact, record, coverage, inputTokens, cardTokens, thresholdTokens }
+  return { artifact, record, coverage, inputTokens, cardTokens, thresholdTokens, cardId }
 }
 
-/**
- * Validate one untrusted plugin record payload. Invalid/tampered records are
- * ignored by the restorer instead of breaking session admission or projection.
- */
+/** Validate one untrusted persisted higher-LOD sidecar record. */
 export function parseLodArtifactRecord(value: unknown): LodArtifactRecord | undefined {
   if (!isRecord(value) || value.schemaVersion !== 1) return undefined
   if (typeof value.id !== 'string' || value.id.length === 0) return undefined
@@ -1060,12 +984,22 @@ export function parseLodArtifactRecord(value: unknown): LodArtifactRecord | unde
   if (typeof value.contentHash !== 'string' || value.contentHash !== hashLodArtifactText(value.text)) return undefined
   const tokens = estimateTokens(value.text)
   if (!finiteNonNegative(value.cardTokens) || value.cardTokens !== tokens) return undefined
-  try {
-    extractLod2Sections(value.text, value.level as number)
-  } catch {
-    return undefined
+  const cardId = normalizeCardId(value.cardId)
+  if (cardId === undefined) return undefined
+  if (!Array.isArray(value.childCardIds) || value.childCardIds.some(id => normalizeCardId(id) === undefined)) return undefined
+  const childCardIds = value.childCardIds.map(id => normalizeCardId(id) as string)
+  const descendantRanges = normalizeDescendantRanges(value.descendantRanges)
+  const mediaRefs = normalizeMediaRefs(value.mediaRefs)
+  const skills = normalizeSkills(value.skills)
+  const files = normalizeFiles(value.files)
+  if (!Array.isArray(value.directives)) return undefined
+  const directives: LodDirective[] = []
+  for (const raw of value.directives) {
+    if (!isRecord(raw) || typeof raw.rule !== 'string' || raw.rule.trim().length === 0) return undefined
+    if (raw.seq !== undefined && !seqNumber(raw.seq)) return undefined
+    directives.push({ ...(raw.seq === undefined ? {} : { seq: raw.seq }), rule: raw.rule.trim() })
   }
-  if (readParentCoverage(value.text) === undefined) return undefined
+  if (typeof value.summary !== 'string' || value.summary.trim().length === 0) return undefined
   return {
     schemaVersion: 1,
     id: value.id,
@@ -1076,10 +1010,17 @@ export function parseLodArtifactRecord(value: unknown): LodArtifactRecord | unde
     sourceSpans: normalized.map(span => [span[0], span[1]] as [number, number]),
     parentFoldSeqs: [...parentSet],
     contentHash: value.contentHash,
+    cardId,
+    childCardIds,
+    descendantRanges,
+    mediaRefs,
+    skills,
+    files,
+    directives,
+    summary: value.summary,
   }
 }
 
-/** Convert a validated sidecar payload to the immutable artifact shape consumed by the solver. */
 export function lodArtifactFromRecord(record: LodArtifactRecord): LodArtifact {
   return {
     id: record.id,
@@ -1089,5 +1030,13 @@ export function lodArtifactFromRecord(record: LodArtifactRecord): LodArtifact {
     rawTokens: record.rawTokens,
     sourceSpans: record.sourceSpans.map(span => [span[0], span[1]] as [number, number]),
     parentFoldSeqs: [...record.parentFoldSeqs],
+    ...(record.cardId === undefined ? {} : { cardId: record.cardId }),
+    ...(record.childCardIds === undefined ? {} : { childCardIds: [...record.childCardIds] }),
+    ...(record.descendantRanges === undefined ? {} : { descendantRanges: record.descendantRanges.map(range => ({ ...range })) }),
+    ...(record.mediaRefs === undefined ? {} : { mediaRefs: record.mediaRefs.map(ref => ({ ...ref })) }),
+    ...(record.skills === undefined ? {} : { skills: record.skills.map(skill => ({ ...skill })) }),
+    ...(record.files === undefined ? {} : { files: record.files.map(file => ({ ...file })) }),
+    ...(record.directives === undefined ? {} : { directives: record.directives.map(directive => ({ ...directive })) }),
+    ...(record.summary === undefined ? {} : { summary: record.summary }),
   }
 }

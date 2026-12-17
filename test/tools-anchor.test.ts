@@ -1,8 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import {
-  ToolAnchorBuilder,
-  signatureOf,
-} from '../src/core/tools-anchor.js'
+import { ToolAnchorBuilder, signatureOf } from '../src/core/tools-anchor.js'
 
 describe('signatureOf', () => {
   it('never returns undefined and prioritizes description plus target/command hint', () => {
@@ -14,18 +11,15 @@ describe('signatureOf', () => {
     expect(signatureOf('x', '{}')).toBe('x: {}')
     expect(signatureOf('team_task_create', { subject: 'review phase 2', description: 'review' })).toContain('review')
   })
-
   it('uses the first path/core string parameter when no description-like key exists', () => {
     expect(signatureOf('edit', { file_path: 'src\\core\\a.ts' })).toBe('edit: src\\core\\a.ts')
     expect(signatureOf('read', { file_path: 'a.txt', offset: 2 })).toBe('read: a.txt')
   })
-
   it('uses bounded shell heredoc parsing with JS comment filtering as fallback', () => {
     const command = "node <<'EOF'\n// a JS comment\n/* block */\nconst value = compute()\nEOF\n"
     expect(signatureOf('pwsh', { command })).toBe('pwsh: const value = compute()')
     expect(signatureOf('pwsh', { command: 'npm test -- --run' })).toBe('pwsh: npm')
   })
-
   it('falls back to argument keys/values instead of returning undefined', () => {
     expect(signatureOf('mystery', { alpha: 1, beta: 2, gamma: 3, delta: 4 })).toContain('alpha,beta,gamma')
     expect(signatureOf('mystery', { alpha: 7 })).toContain('alpha')
@@ -34,7 +28,7 @@ describe('signatureOf', () => {
 })
 
 describe('ToolAnchorBuilder', () => {
-  it('flushes consecutive same-file edits as one op with the LAST outcome', () => {
+  it('flushes consecutive same-file edits as one 动作 bullet with the LAST outcome', () => {
     const b = new ToolAnchorBuilder()
     const a = { file_path: 'src/a.ts' }
     b.observeCall({ seq: 10, callId: 'a1', name: 'edit', arguments: JSON.stringify({ ...a, description: 'first' }) })
@@ -44,9 +38,7 @@ describe('ToolAnchorBuilder', () => {
     b.observeCall({ seq: 14, callId: 'a3', name: 'edit', arguments: JSON.stringify({ ...a, description: 'third' }) })
     b.observeResult({ seq: 15, callId: 'a3', isError: false })
     const lines = b.flushOps()
-    expect(lines).toHaveLength(1)
-    expect(lines[0]).toContain('[ops seq=10..14:')
-    expect(lines[0]).toContain('edit a.ts (×3) (ok)')
+    expect(lines).toEqual(['- 动作：edit a.ts (×3) (ok)'])
     expect(lines[0]).not.toContain('first')
     expect(b.flushOps()).toEqual([])
   })
@@ -58,8 +50,7 @@ describe('ToolAnchorBuilder', () => {
     b.observeCall({ seq: 3, callId: 'c2', name: 'edit', arguments: JSON.stringify({ file_path: 'a.ts' }) })
     b.observeResult({ seq: 4, callId: 'c2', isError: true })
     const finished = b.finish()
-    expect(finished.lines).toHaveLength(1)
-    expect(finished.lines[0]).toContain('edit a.ts (×2) (fail)')
+    expect(finished.lines).toEqual(['- 动作：edit a.ts (×2) (fail)'])
     expect(finished.lines[0]!.length).toBeLessThanOrEqual(240)
   })
 
@@ -71,11 +62,11 @@ describe('ToolAnchorBuilder', () => {
     b.observeCall({ seq: 3, callId: 'b', name: 'edit', arguments: JSON.stringify({ file_path: 'a.ts' }) })
     b.observeResult({ seq: 4, callId: 'b', isError: false })
     const line = b.flushOps()[0]!
-    expect(line).toContain('[ops seq=3..3:')
+    expect(line).toBe('- 动作：edit: a.ts (ok)')
     expect(line).not.toContain('×2')
   })
 
-  it('dedupes reads, supersedes earlier reads on later writes, and reports raw->retained', () => {
+  it('dedupes reads as 已读 bullets, supersedes reads on writes, and keeps reads out of 动作', () => {
     const b = new ToolAnchorBuilder()
     b.observeCall({ seq: 1, name: 'read', arguments: JSON.stringify({ file_path: 'a.txt' }) })
     b.observeCall({ seq: 2, name: 'read', arguments: JSON.stringify({ file_path: 'a.txt' }) })
@@ -85,58 +76,57 @@ describe('ToolAnchorBuilder', () => {
     const finished = b.finish()
     expect(finished.rawReads).toBe(4)
     expect(finished.retainedReads).toBe(2)
-    expect(finished.lines).toContain('<manifest reads=\"4->2\">')
-    expect(finished.lines).toContain('read b.txt [seq=3]')
-    expect(finished.lines).toContain('read a.txt [seq=5]')
-    expect(finished.lines.some(line => line.startsWith('read read '))).toBe(false)
-    expect(finished.lines.some(line => line.includes('[seq=1]') || line.includes('[seq=2]'))).toBe(false)
-    expect(finished.lines.some(line => line.startsWith('[ops'))).toBe(true)
+    expect(finished.lines).toContain('- 已读：read b.txt')
+    expect(finished.lines).toContain('- 已读：read a.txt')
+    const actions = finished.lines.filter(line => line.startsWith('- 动作：'))
+    expect(actions).toHaveLength(1)
+    expect(actions[0]).toContain('edit a')
+    expect(actions[0]).toContain('[a.txt] (pending)')
+    expect(finished.lines.some(line => line.includes('read a.txt') && line.startsWith('- 动作：'))).toBe(false)
+    expect(finished.lines.some(line => line.includes('[seq='))).toBe(false)
   })
 
-  it('recognizes apply_patch file paths for superseding reads', () => {
+  it('recognizes apply_patch paths for superseding reads', () => {
     const b = new ToolAnchorBuilder()
     b.observeCall({ seq: 1, name: 'read', arguments: JSON.stringify({ file_path: 'src/x.ts' }) })
     b.observeCall({ seq: 2, name: 'apply_patch', arguments: JSON.stringify({ input: '*** Begin Patch\n*** Update File: src/x.ts\n@@\n+1\n*** End Patch' }) })
     const finished = b.finish()
-    expect(finished.lines).toContain('<manifest reads=\"1->0\">')
-    expect(finished.lines.some(line => line.includes('read src/x.ts'))).toBe(false)
-    expect(finished.lines.some(line => line.startsWith('[ops seq=2..2:'))).toBe(true)
+    expect(finished.rawReads).toBe(1)
+    expect(finished.retainedReads).toBe(0)
+    expect(finished.lines.filter(line => line.startsWith('- 已读：'))).toEqual([])
+    expect(finished.lines.some(line => line.startsWith('- 动作：'))).toBe(true)
   })
 
-  it('treats team_task_* as write/unknown ops, never read manifest entries', () => {
+  it('treats team_task_* as write/unknown 动作 bullets, never 已读 entries', () => {
     const b = new ToolAnchorBuilder()
     b.observeCall({ seq: 7, name: 'team_task_update', arguments: JSON.stringify({ task_id: 't1', action: 'claim', description: 'claim review' }) })
     const finished = b.finish()
     expect(finished.rawReads).toBe(0)
-    expect(finished.lines[0]).toContain('[ops seq=7..7:')
-    expect(finished.lines[0]).toContain('team_task_update')
-    expect(finished.lines.some(line => line.includes('<manifest'))).toBe(false)
+    expect(finished.lines[0]).toContain('- 动作：team_task_update')
+    expect(finished.lines.some(line => line.startsWith('- 已读：'))).toBe(false)
   })
 
-  it('splits a large flush into multiple <=240-char [ops] lines without losing operations', () => {
+  it('emits one <=240-char bullet per grouped action without losing operations', () => {
     const b = new ToolAnchorBuilder()
     for (let seq = 1; seq <= 40; seq += 1) {
       b.observeCall({ seq, name: 'edit', arguments: JSON.stringify({ file_path: 'src/file-' + String(seq) + '.ts', description: 'a fairly long description for line capping' }) })
     }
     const lines = b.flushOps()
-    expect(lines.length).toBeGreaterThan(1)
+    expect(lines.length).toBe(40)
     for (const line of lines) {
       expect(line.length).toBeLessThanOrEqual(240)
-      expect(line.startsWith('[ops seq=')).toBe(true)
-      expect(line.endsWith(']')).toBe(true)
+      expect(line.startsWith('- 动作：')).toBe(true)
     }
     const joined = lines.join('\n')
     expect(joined).not.toContain(' more')
     for (let seq = 1; seq <= 40; seq += 1) expect(joined).toContain('[file-' + String(seq) + '.ts]')
-    expect(joined.match(/\[ops seq=/g)).toHaveLength(lines.length)
   })
 
-  it('ignores message-preserved tools and skill in the mechanical ops manifest', () => {
+  it('omits message-preserved tools and skill from the mechanical index', () => {
     const b = new ToolAnchorBuilder()
     b.observeCall({ seq: 1, name: 'subagent', arguments: JSON.stringify({ prompt: 'do work', name: 'worker' }) })
     b.observeCall({ seq: 2, name: 'send_message', arguments: JSON.stringify({ agent: 'worker', message: 'go' }) })
     b.observeCall({ seq: 3, name: 'skill', arguments: JSON.stringify({ name: 'dsh-doc' }) })
-    const finished = b.finish()
-    expect(finished.lines).toEqual([])
+    expect(b.finish().lines).toEqual([])
   })
 })

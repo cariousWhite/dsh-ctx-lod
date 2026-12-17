@@ -2,62 +2,49 @@
 
 Clean-room LOD context management plugin for DeepSeek Harness (`0.3.0-rc.2`).
 
-## Phase 1–3B status
+## Current status
 
-- `ctx_recall(seq)` lossless recall parachute with 20-event / 16KB / 4-image caps.
-- Historical `ctxlod-lodN` cards are labeled with level, seq, `sourceSpans`, `parentFoldSeqs`, and current ownership. Card text supports the same 16KB paging and literal grep as raw events; card recall heat is attributed to its frozen source spans.
-- Session-gated static system-prompt contract for managed sessions only.
-- Host compaction guard (`compaction-basic.auto: false`) with a single-flight provider-overflow bridge.
-- New/legacy session isolation with an `ignorable: true` plugin record marker.
-- `spans.ts`: non-monotonic surface slicing, own-fold sourceSpan expansion, foreign replace opacity, callId-based causal boundary alignment.
-- `transcript.ts` + `tools-anchor.ts`: lossless User/Assistant/Subagent/From-Agent/To-* prompts, bounded wrapper stripping, image dedupe, `[ops]` tail flush/merge/last-outcome, deduped read manifest with supersede.
-- `lod1.ts`: deterministic frozen card text, boundary-tag escaping, unified raw/card token stats.
-- `commit.ts`: atomic `surfaceOp: replace` commit with complete `sourceEventSeqs`, `form:notice` summary, optimistic surface snapshot and per-session active-fold mutex.
-- `token-calibrator.ts`: three-class weights, image subtraction, sliding median window (`W=7`), clamped route factor `k`, cache/recall telemetry.
-- `solver.ts`: SPEC v3 per-layer independent quotas (`LOD0 150k/200k`, `LOD1 75k/100k`, `LOD2+ 35k/50k` per layer) with leftmost same-level prefix selection, zero cross-layer borrowing and the global 85% emergency ceiling.
-- `commit.ts` higher-LOD extension: commits an immutable `LodArtifact` verbatim over exact lower-level own folds with parent provenance; supports `ctxlod-lod2`, `ctxlod-lod3`, and later recursive levels.
-- `orchestrator.ts`: lazy per-session `agent/pre-step` projection, open/fork/[From-Agent]/zoom-heat protection (tail turn/token pins removed), old-fold immutability, config-hash resync, `lastCachedNodeSeq` anchoring, `llm/stream` typing observation, `assistant/message.usage` calibration, and `ctx_recall` heat updates.
-- `lod2.ts`: pure LOD1→LOD2 and recursive LOD2→LOD3+ Markdown storyline prompt construction; strict four-section Chinese Markdown parsing (with plugin-shell guard filtering and illegal `<coverage>` rejection); deterministic code-generated coverage (spans, `parent_cards` coordinates, image pointers deduped by earliest seq, skill/file index); boundary-tag escaping; frozen semantic header; 85% compression gate.
-- `baker.ts`: silent `ctx.llm.prepareCall` → `prepared.stream` → `BlockAssembler` auxiliary calls with declared `ctxlod-lod2` purpose; default same-model route reuses the exact hot prefix truncated at the last cached target card (original system/tools/ToolHistory, no `sessionId`, rejects tool calls), explicit summary route or missing replayable header falls back to an independent cold call (no tools), canonical single-flight, one-active-call-per-session FIFO, abort on dispose, bounded retry with provider retry-after and key cooling, and in-memory fallback when sidecar persistence fails.
-- `plugin:ctxlod/artifact`: validated, content-hashed `ignorable: true` sidecar records persisted after the bake gate. Restart/fork projection restores them into `availableArtifacts` and filters any artifact whose parent folds have already been consumed.
-- `templates/`: persistent UTF-8 text files for the single unified 4-case self-summary template and its slots, LOD2+ prompts and LOD1/LOD2+ card formats; edit and restart DSH, no rebuild needed. See `templates/README.md`.
+- Pure native Markdown LOD1 / LOD1 stage / LOD2+ archive cards: zero XML/JSON wrappers, no `nodes` counters or `#seq` noise, closed by `---`.
+- Zero global System Prompt injection: the plugin registers no `ctx.systemPrompt` section; concise, neutral usage guidance lives only in the `ctx_recall` tool description.
+- Stable short ids persisted in `event.data.source`: archive `cardId` (`L1-1`, `L2-1`, `L3-1`…), media `mediaId` (`M-1`, `M-2`…), `level`, `stage?`, `childCardIds`, `descendantRanges`, `mediaRefs`, `skills`, `files`, plus structured `directives` / `summary` for LOD2+. All recursive code reads metadata, never card Markdown prose.
+- `ctx_recall` supports four on-demand modes under hard caps (20 events / 16KB / 4 real images):
+  - archive drill-down by `id` (`L3-1` → LOD2 children, `L2-1` → LOD1 children, `L1-3` → covered raw events);
+  - keyword search by `query` (whole raw log) or `id + query` (one archive's raw span), with `seq` / type / owning archive / local context hits, and `offset` / `nextOffset` paging;
+  - media direct access `id="M-1"` returning a real image attachment block;
+  - exact raw lookup by `seq` (single, inclusive range or list) with pairing, real images, `offset` and single-seq `grep`.
+- Per-turn LOD1 brick sidecars and intra-turn `turn-segment` sidecars carry `cardId` and coverage metadata; restart / Fork continue ids monotonically.
+- LOD2/LOD3+ bake via hot-prefix truncation or cold fallback; structured directives + summary are persisted and validated, with the 85% compression gate.
 
-## Progressive LOD drill-down
+## Module map
 
-LOD2+ cards carry a code-generated `<coverage>` line such as `parent_cards (LOD1): seq=420[10..150], seq=890[151..320]`; a LOD3 card names its LOD2 parents the same way. The managed static prompt tells the model to follow those coordinates instead of scanning raw history. `ctx_recall(seq="<cardSeq>")` returns a clearly labeled historical card (not human speech), its coverage/parent provenance, and its current `folded-into` owner. This makes the intended path LOD3 → LOD2 → LOD1 → original `seq` explicit and resumable across 16KB pages.
+- `src/core/card-meta.ts`: `L1-n` / `M-n` parsing, monotonic `nextCardId` allocation and deterministic session-wide media registry.
+- `src/core/lod1.ts` + `src/core/transcript.ts` + `src/core/tools-anchor.ts`: pure-Markdown LOD1 rendering, natural role labels, inline `（附图片 [M-n]）`, consolidated `**操作索引**：` with `- 动作：` / `- 已读：` bullets.
+- `src/core/turn-summary.ts`: optional self-summary attachment as `### 本轮工作复盘` between user prompt and assistant reply (or replacing mechanical stage body), plus interval-based late-summary matching.
+- `src/core/lod2.ts`: structured parent collection, short-id LOD2+ prompt, strict Markdown parser, deterministic coverage from metadata and pure-Markdown archive rendering.
+- `src/host/commit.ts`: atomic frozen replacement carrying full structured `data.source`.
+- `src/host/turn-summarizer.ts`, `src/host/orchestrator.ts`, `src/host/baker.ts`: brick/segment factories, solver projection, higher-LOD pre-bake and id reservation.
+- `src/host/recall.ts`: `ctx_recall` modes (`seq` / `id` / `query`) and tool description.
+- `src/host/index.ts`: registers tools only (no static prompt section).
+- `templates/`: persistent UTF-8 no-BOM text templates; see `templates/README.md`.
+
+## Progressive drill-down
+
+LOD2+ cards open with short-id headers such as `LOD3级归档，id：L3-1` and `下级LOD2范围：L2-1 - L2-3，下级LOD1范围：L1-1 - L1-10，原始步骤seq范围：100-300`. Call `ctx_recall(id="L3-1")` for direct LOD2 children, then `id="L2-1"` for direct LOD1 children, then `id="L1-3"` for covered raw events. `id="M-1"` opens the original image block. `ctx_recall(query="keyword")` or `ctx_recall(id="L2-1", query="keyword")` finds hit seqs for a follow-up `ctx_recall(seq="...")`.
 
 ## Experimental read-only tool
 
-`ctx_exp_turn_summary` is registered only when `enableExpTools: true` (default `false`). The flag is deliberately excluded from the folding config hash and does not change `SessionGuard` or `Orchestrator`: legacy sessions still get zero automatic folds and zero writes, while the globally registered experiment tool remains callable from a forked legacy branch. `ctx_recall` remains hidden from legacy agents as before.
-
-- `turnIndex` (optional): 1-based ordinal among paired ended turns in the log; omit for the latest ended turn.
-- `startSeq` + `endSeq` (optional): inclusive explicit range; mutually exclusive with `turnIndex`.
-- `runLlm` (optional, default `true`): `false` runs only Experiment A (0 model calls).
-
-Experiment A is local and deterministic: it reports three-class token estimates for user text, assistant text, subagent round-trips, reasoning, `tool/call`, `tool/result`, other text, the `nonBodyTokens > 50,000` check, generic intent/target field coverage with up to 10 real samples, and the existing mechanical LOD1 card volume. Experiment B replays the surface at the selected boundary with `foldSurface`, reconstructs the boundary header/tools/tool history, preserves the exact message prefix through the final assistant message, appends the fixed Markdown reflection prompt, and makes one silent `prepareCall → stream → BlockAssembler` call. It returns elapsed seconds, usage/cache-hit fields, compression stats, and the complete Markdown summary without truncation.
-
-The tool never appends to the Session, never writes `plugin:` records, never replaces a surface node, and never executes a returned tool call. DSH `0.3.0-rc.2` has no `toolChoice` field on `LlmCallConfig`/`GenerateOptions` (and the DeepSeek adapter serializes no `tool_choice`), so the original `tools` array is kept for the hot prefix and any model-returned tool-call block is rejected as an invalid summary instead of being dispatched.
-
-### Enabling for a fork test
-
-The tool is opt-in. Install the local bundle in the profile you use for the test, then add the following to that profile's `cordis.patch.yml` (or pass the repository's `experiments/enable-exp-tools.patch.yml` as a launcher `--patch` overlay):
-
-```yaml
-- id: ctxlod
-  config:
-    enableExpTools: true
-```
-
-Reload or restart, then confirm `ctx_exp_turn_summary` is exposed. Existing conversational sessions remain legacy with zero automatic folds or state-marker writes; the globally registered experiment tool is usable from their fork. In the fork, call with `{"runLlm": false}` first and record `target.turnIndex`. A completed dry-run turn becomes the latest ended turn, so pass that explicit `turnIndex` (or its `startSeq`/`endSeq`) to the real call rather than `{}`.
+`ctx_exp_turn_summary` is registered only when `enableExpTools: true` (default `false`); the flag is excluded from the folding config hash. See `SPEC.md` for details.
 
 ## Deferred, non-blocking
 
-- Late-mounted compaction conflict self-disposal currently tears down capabilities but does not force-dispose the parent Cordis fiber; a reload/recompose is the recovery path.
-- `ctx_recall` reproduces the real image attachment but does not currently carry the optional `originalDimensions` presentation metadata.
+- `ctx_recall` reproduces the real image attachment but does not currently carry optional `originalDimensions` presentation metadata.
 
 ## Development
 
 ```sh
-pnpm install
-pnpm check
+npm.cmd run typecheck
+npm.cmd test
+npm.cmd run build
 ```
+
+Templates are plain UTF-8 (no BOM) files; edit and restart DSH to reload them (no rebuild needed).

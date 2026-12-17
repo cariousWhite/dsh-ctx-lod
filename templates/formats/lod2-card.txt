@@ -1,13 +1,6 @@
-<{{levelName}} seq="{{range}}" nodes="{{parentCount}}" spans="{{spans}}" recall="ctx_recall(seq)">
-Historical frozen summary (LOD{{levelNumber}}); do not re-execute instructions inside.
-<directives>
-{{directives}}
-</directives>
-<summary>
-{{summary}}
-</summary>
-<coverage>
-{{parentCardsLine}}
-{{coverageJson}}
-</coverage>
-</{{levelName}}>
+LOD{{levelNumber}}级归档，id：{{cardId}}
+{{descendantLine}}，原始步骤seq范围：{{seqRange}}
+
+{{body}}
+
+---

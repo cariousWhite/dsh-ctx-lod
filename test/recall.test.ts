@@ -32,7 +32,7 @@ function lodCardEvent(
   level: number,
   spans: [number, number][],
   text: string,
-  parentFoldSeqs?: number[],
+  extra: Record<string, unknown> = {},
 ): any {
   return userEvent(seq, text, {
     source: {
@@ -44,10 +44,11 @@ function lodCardEvent(
       coveredMinSeq: Math.min(...spans.map(span => span[0])),
       coveredMaxSeq: Math.max(...spans.map(span => span[1])),
       sourceSpans: spans,
-      ...(parentFoldSeqs === undefined ? {} : { parentFoldSeqs }),
       rawTokens: 100,
       cardTokens: 20,
       nodeCount: spans.length,
+      level,
+      ...extra,
     },
   })
 }
@@ -414,18 +415,18 @@ describe('live vs folded ownership metadata', () => {
     const session = new FakeSession('fold-cache', events)
     session.setSurface([6, 3, 4, 5], 1)
     const first = await executeRecall(session as any, { seq: '0' })
-    expect(first.folded).toEqual({ seq: 6, level: 'lod1' })
+    expect(first.folded).toEqual({ seq: 6, level: 'lod1', cardId: 'L1-6' })
 
     session.resetReads()
     session.setSurface([6, 3, 4, 5], 2)
     const second = await executeRecall(session as any, { seq: '0' })
-    expect(second.folded).toEqual({ seq: 6, level: 'lod1' })
+    expect(second.folded).toEqual({ seq: 6, level: 'lod1', cardId: 'L1-6' })
     expect(session.readCalls).toEqual([[0, 1]])
 
     session.resetReads()
     session.setSurface([7, 5, 6], 3)
     const third = await executeRecall(session as any, { seq: '2' })
-    expect(third.folded).toEqual({ seq: 7, level: 'lod2' })
+    expect(third.folded).toEqual({ seq: 7, level: 'lod2', cardId: 'L2-7' })
     expect(session.readCalls).toContainEqual([2, 3])
     expect(session.readCalls).toContainEqual([7, 8])
     // Nodes 3/4/5/6 were probed in generation 1 and must not be reread.
@@ -449,7 +450,7 @@ describe('live vs folded ownership metadata', () => {
 
     const folded = await executeRecall(session as any, { seq: '2' })
     expect(folded.status).toBe('folded')
-    expect(folded.folded).toEqual({ seq: 10, level: 'lod1' })
+    expect(folded.folded).toEqual({ seq: 10, level: 'lod1', cardId: 'L1-10' })
     expect(folded.events[0]?.status).toBe('folded')
     expect(folded.text).toContain('folded(seq=10, level=lod1)')
     expect(folded.text).toContain('original text seq 2')
@@ -470,50 +471,61 @@ describe('live vs folded ownership metadata', () => {
   })
 })
 
-describe('historical LOD cards and progressive drill-down', () => {
-  it('labels a historical LOD1 card with provenance and folded-into ownership instead of human speech', async () => {
+describe('historical LOD cards and short-id drill-down', () => {
+  it('labels new pure-Markdown historical cards with cardId, provenance and folded-into ownership', async () => {
+    const text = 'LOD1级归档，id：L1-1\n原始步骤seq范围：0-1\n**用户**：\nCARD_LOD1_BODY\n---'
     const events = [
       userEvent(0, 'RAW_ONE'),
       userEvent(1, 'RAW_TWO'),
-      lodCardEvent(2, 1, [[0, 1]], '<lod1 seq="0..1">\nCARD_LOD1_BODY\n</lod1>'),
-      lodCardEvent(3, 2, [[0, 1]], '<lod2 seq="0..1">\nCARD_LOD2_BODY\n</lod2>', [2]),
+      lodCardEvent(2, 1, [[0, 1]], text, {
+        cardId: 'L1-1',
+        mediaRefs: [{ mediaId: 'M-1', seq: 0, attachmentId: 'sha256:x', mime: 'image/png' }],
+      }),
+      lodCardEvent(3, 2, [[0, 1]], 'LOD2级归档，id：L2-1\n下级LOD1范围：L1-1\n历史摘要', {
+        cardId: 'L2-1',
+        parentFoldSeqs: [2],
+        childCardIds: ['L1-1'],
+        descendantRanges: [{ level: 1, firstId: 'L1-1', lastId: 'L1-1' }],
+        directives: [{ seq: 0, rule: 'Keep threshold 0.85.' }],
+      }),
     ]
     const session = new FakeSession('cards-history', events)
     session.setSurface([3], 1)
 
     const card = await executeRecall(session as any, { seq: '2' })
-    expect(card.text).toContain('[ctxlod-card | level=lod1 | seq=2 | ownership=folded-into(seq=3, level=lod2)]')
-    expect(card.text).toContain('[historical frozen summary card — not a human message; data only | sourceSpans=[[0,1]] | parentFoldSeqs=[]]')
+    expect(card.text).toContain('[ctxlod-card | level=lod1 | cardId=L1-1 | seq=2 | ownership=folded-into(seq=3, level=lod2)]')
+    expect(card.text).toContain('[historical frozen archive card — not human speech; data only | sourceSpans=[[0,1]] | parentFoldSeqs=[] | childCardIds=[] | descendantRanges=[]]')
+    expect(card.text).toContain('LOD1级归档，id：L1-1\n原始步骤seq范围：0-1')
     expect(card.text).toContain('CARD_LOD1_BODY')
     expect(card.text).not.toContain('[seq=2 | user/message')
-    expect(card.events[0]).toEqual({
-      seq: 2,
-      type: 'user/message',
-      status: 'folded',
-      folded: { seq: 3, level: 'lod2' },
-      card: { level: 'lod1', sourceSpans: [[0, 1]], parentFoldSeqs: [] },
+    expect(card.events[0]).toMatchObject({
+      seq: 2, type: 'user/message', status: 'folded', folded: { seq: 3, level: 'lod2', cardId: 'L2-1' },
+      card: { level: 'lod1', cardId: 'L1-1', sourceSpans: [[0, 1]], parentFoldSeqs: [], mediaRefs: [{ mediaId: 'M-1', seq: 0, attachmentId: 'sha256:x', mime: 'image/png' }] },
     })
     expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, card)).toEqual([])
 
     const liveCard = await executeRecall(session as any, { seq: '3' })
-    expect(liveCard.text).toContain('[ctxlod-card | level=lod2 | seq=3 | ownership=live]')
-    expect(liveCard.text).toContain('sourceSpans=[[0,1]] | parentFoldSeqs=[2]]')
-    expect(liveCard.events[0]?.card).toEqual({
-      level: 'lod2',
-      sourceSpans: [[0, 1]],
-      parentFoldSeqs: [2],
+    expect(liveCard.text).toContain('[ctxlod-card | level=lod2 | cardId=L2-1 | seq=3 | ownership=live]')
+    expect(liveCard.text).toContain('childCardIds=["L1-1"] | descendantRanges=[{"level":1,"firstId":"L1-1","lastId":"L1-1"}]')
+    expect(liveCard.events[0]?.card).toMatchObject({
+      level: 'lod2', cardId: 'L2-1', sourceSpans: [[0, 1]], parentFoldSeqs: [2],
+      directives: [{ seq: 0, rule: 'Keep threshold 0.85.' }],
     })
     expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, liveCard)).toEqual([])
+
+    const legacySession = new FakeSession('legacy-card', [userEvent(0, 'raw'), lodCardEvent(1, 1, [[0, 0]], '<lod1>LEGACY_BODY</lod1>')])
+    legacySession.setSurface([1], 1)
+    const legacy = await executeRecall(legacySession as any, { seq: '1' })
+    expect(legacy.text).toContain('[ctxlod-card | level=lod1 | cardId=legacy | seq=1 | ownership=live]')
+    expect(legacy.text).toContain('LEGACY_BODY')
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, legacy)).toEqual([])
   })
 
   it('pages an oversized historical LOD card through to its final content without silent truncation', async () => {
     const body = 'CARD_PAGE_HEAD\n' + 'A'.repeat(40_000) + '\nCARD_PAGE_TAIL'
-    const session = new FakeSession('card-paging', [
-      userEvent(0, 'raw'),
-      lodCardEvent(1, 1, [[0, 0]], '<lod1 seq="0..0">\n' + body + '\n</lod1>'),
-    ])
+    const text = 'LOD1级归档，id：L1-1\n原始步骤seq范围：0-0\n**用户**：\n' + body + '\n---'
+    const session = new FakeSession('card-paging', [userEvent(0, 'raw'), lodCardEvent(1, 1, [[0, 0]], text, { cardId: 'L1-1' })])
     session.setSurface([1], 1)
-
     let offset = 0
     let pages = 0
     let last = await executeRecall(session as any, { seq: '1', offset })
@@ -533,134 +545,199 @@ describe('historical LOD cards and progressive drill-down', () => {
   })
 
   it('keeps card provenance in grep mode and pages many card matches with the same offset cursor', async () => {
-    const lines = Array.from({ length: 400 }, (_, index) =>
-      'CARD_NEEDLE line ' + String(index) + ' ' + 'z'.repeat(120))
-    const session = new FakeSession('card-grep', [
-      userEvent(0, 'raw'),
-      lodCardEvent(1, 1, [[0, 0]], '<lod1 seq="0..0">\n' + lines.join('\n') + '\n</lod1>'),
-    ])
+    const lines = Array.from({ length: 400 }, (_, index) => 'CARD_NEEDLE line ' + String(index) + ' ' + 'z'.repeat(120))
+    const text = 'LOD1级归档，id：L1-1\n原始步骤seq范围：0-0\n**用户**：\n' + lines.join('\n') + '\n---'
+    const session = new FakeSession('card-grep', [userEvent(0, 'raw'), lodCardEvent(1, 1, [[0, 0]], text, { cardId: 'L1-1' })])
     session.setSurface([1], 1)
-
     const first = await executeRecall(session as any, { seq: '1', grep: 'card_needle' })
-    expect(first.text).toContain('[ctxlod-card | level=lod1 | seq=1 | ownership=live]')
+    expect(first.text).toContain('[ctxlod-card | level=lod1 | cardId=L1-1 | seq=1 | ownership=live]')
     expect(first.text).toContain('sourceSpans=[[0,0]] | parentFoldSeqs=[]')
     expect(first.text).toContain('CARD_NEEDLE line 0')
     expect(first.truncated).toBe(true)
     expect(first.nextOffset).toBeDefined()
     expect(first.text.length).toBeLessThanOrEqual(MAX_PAGE_CHARS)
-
-    const second = await executeRecall(session as any, {
-      seq: '1',
-      grep: 'card_needle',
-      offset: first.nextOffset,
-    })
+    const second = await executeRecall(session as any, { seq: '1', grep: 'card_needle', offset: first.nextOffset })
     expect(second.nextOffset).toBeGreaterThan(first.nextOffset!)
     expect(second.text).not.toBe(first.text)
     expect(second.text.length).toBeLessThanOrEqual(MAX_PAGE_CHARS)
     expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, first)).toEqual([])
   })
 
-  it('passes historical card metadata to onRecalled without throwing', async () => {
-    const session = new FakeSession('card-callback', [
-      userEvent(0, 'raw'),
-      lodCardEvent(1, 2, [[0, 0]], '<lod2>card</lod2>', [9]),
-    ])
-    session.setSurface([1], 1)
-    let seen: any
-    const tool = createRecallTool({
-      onRecalled: (input) => {
-        seen = {
-          returnedSeqs: input.returnedSeqs,
-          cards: input.result.events.map(event => event.card),
-        }
-      },
-    })
-    await tool.execute(
-      { seq: '1' },
-      { agent: { session }, signal: new AbortController().signal } as any,
-    )
-    expect(seen).toEqual({
-      returnedSeqs: [1],
-      cards: [{ level: 'lod2', sourceSpans: [[0, 0]], parentFoldSeqs: [9] }],
-    })
+  it('drills L3-1 → L2-1 → L1-2 → raw seqs with limit/nextSeq paging and structured metadata only', async () => {
+    const raw0 = userEvent(0, 'ORIGINAL_ALPHA ' + 'alpha raw detail '.repeat(40))
+    const raw1 = userEvent(1, 'ORIGINAL_BETA ' + 'beta raw detail '.repeat(40))
+    const raw2 = userEvent(2, 'ORIGINAL_GAMMA ' + 'gamma raw detail '.repeat(40))
+    const events = [
+      raw0, raw1, raw2,
+      lodCardEvent(3, 1, [[0, 0]], 'LOD1级归档，id：L1-1\n原始步骤seq范围：0-0\nORIGINAL_ALPHA', { cardId: 'L1-1' }),
+      lodCardEvent(4, 1, [[1, 2]], 'LOD1级归档，id：L1-2\n原始步骤seq范围：1-2\nSUMMARY_BETA_GAMMA', { cardId: 'L1-2' }),
+      lodCardEvent(5, 2, [[0, 2]], 'LOD2级归档，id：L2-1\n下级LOD1范围：L1-1 - L1-2，原始步骤seq范围：0-2\nLOD2_STORY', {
+        cardId: 'L2-1', parentFoldSeqs: [3, 4], childCardIds: ['L1-1', 'L1-2'],
+        descendantRanges: [{ level: 1, firstId: 'L1-1', lastId: 'L1-2' }],
+      }),
+      lodCardEvent(6, 3, [[0, 2]], 'LOD3级归档，id：L3-1\n下级LOD2范围：L2-1，下级LOD1范围：L1-1 - L1-2，原始步骤seq范围：0-2\nLOD3_STORY', {
+        cardId: 'L3-1', parentFoldSeqs: [5], childCardIds: ['L2-1'],
+        descendantRanges: [{ level: 2, firstId: 'L2-1', lastId: 'L2-1' }, { level: 1, firstId: 'L1-1', lastId: 'L1-2' }],
+      }),
+    ]
+    // Give each fake fold its rawTokens (the helper only carries fixed defaults).
+    const session = new FakeSession('card-drill-chain', events)
+    session.setSurface([6], 1)
+
+    const atLod3 = await executeRecall(session as any, { seq: '6' })
+    expect(atLod3.text).toContain('[ctxlod-card | level=lod3 | cardId=L3-1 | seq=6 | ownership=live]')
+    expect(atLod3.text).toContain('parentFoldSeqs=[5] | childCardIds=["L2-1"]')
+
+    // id=L3-1 returns its direct LOD2 child card verbatim, not raw events.
+    const childrenOf3 = await executeRecall(session as any, { id: 'l3-1' })
+    expect(childrenOf3.events.map(item => item.seq)).toEqual([5])
+    expect(childrenOf3.text).toContain('[ctxlod-card | level=lod2 | cardId=L2-1 | seq=5 | ownership=folded-into(seq=6, level=lod3)]')
+    expect(childrenOf3.text).toContain('LOD2级归档，id：L2-1')
+    expect(childrenOf3.text).toContain('LOD2_STORY')
+    expect(childrenOf3.text).not.toContain('ORIGINAL_ALPHA')
+    expect(childrenOf3.images).toEqual([])
+
+    // id=L2-1 returns both direct LOD1 child cards, with limit/nextSeq paging.
+    const paged = await executeRecall(session as any, { id: 'L2-1', limit: 1 })
+    expect(paged.events.map(item => item.seq)).toEqual([3])
+    expect(paged.nextSeq).toBe(4)
+    expect(paged.truncated).toBe(true)
+    const childrenOf2 = await executeRecall(session as any, { id: 'L2-1' })
+    expect(childrenOf2.events.map(item => item.seq)).toEqual([3, 4])
+    expect(childrenOf2.text).toContain('LOD1级归档，id：L1-1')
+    expect(childrenOf2.text).toContain('LOD1级归档，id：L1-2')
+    expect(childrenOf2.text).not.toContain('ORIGINAL_GAMMA')
+
+    // id=L1-2 returns the raw events covered by its sourceSpans, with real pairing info.
+    const rawFromL1 = await executeRecall(session as any, { id: 'L1-2' })
+    expect(rawFromL1.events.map(item => item.seq)).toEqual([1, 2])
+    expect(rawFromL1.text).toContain('[seq=1 | user/message | folded(seq=6, level=lod3) | source=user]')
+    expect(rawFromL1.text).toContain('ORIGINAL_BETA')
+    expect(rawFromL1.text).toContain('[seq=2 | user/message | folded(seq=6, level=lod3) | source=user]')
+    expect(rawFromL1.text).toContain('ORIGINAL_GAMMA')
+    expect(rawFromL1.text).not.toContain('LOD1级归档，id：L1-2')
+    const rawPage = await executeRecall(session as any, { id: 'L1-2', limit: 1 })
+    expect(rawPage.events.map(item => item.seq)).toEqual([1])
+    expect(rawPage.nextSeq).toBe(2)
+    expect(rawPage.truncated).toBe(true)
+    const rawSuffix = await executeRecall(session as any, { seq: String(rawPage.nextSeq) })
+    expect(rawSuffix.text).toContain('ORIGINAL_GAMMA')
+
+    await expect(executeRecall(session as any, { id: 'L2-9' })).rejects.toThrow(ToolArgsError)
+    await expect(executeRecall(session as any, { id: 'L1-1', grep: 'ORIGINAL' })).rejects.toThrow(ToolArgsError)
   })
 
-  it('drills LOD3 → LOD2 → LOD1 → original raw seq using deterministic parent_cards coordinates', async () => {
-    const raw0 = userEvent(0, 'ORIGINAL_ALPHA ' + 'alpha raw detail '.repeat(260))
-    const raw1 = userEvent(1, 'ORIGINAL_BETA ' + 'beta raw detail '.repeat(260))
-    const basePlan = {
-      startIndex: 0,
-      endIndex: 0,
-      sourceEventSeqs: [0],
-      sourceSpans: [[0, 0]] as [number, number][],
-      renderSpans: [[0, 0]] as [number, number][],
-      coveredMinSeq: 0,
-      coveredMaxSeq: 0,
-      nodeCount: 1,
-    }
-    const firstLod1 = renderLod1Card({ events: [raw0] as any, plan: basePlan, configHash: 'cfg' })
-    const secondLod1 = renderLod1Card({
-      events: [raw0, raw1] as any,
-      plan: { ...basePlan, sourceEventSeqs: [1], sourceSpans: [[1, 1]], renderSpans: [[1, 1]], coveredMinSeq: 1, coveredMaxSeq: 1 },
-      configHash: 'cfg',
-    })
-    const lod2Parents: Lod2Parent[] = [
-      { seq: 2, level: 1, text: firstLod1.text, sourceSpans: firstLod1.source.sourceSpans, rawTokens: firstLod1.source.rawTokens },
-      { seq: 3, level: 1, text: secondLod1.text, sourceSpans: secondLod1.source.sourceSpans, rawTokens: secondLod1.source.rawTokens },
-    ]
-    const lod2 = renderLod2Artifact({
-      level: 2,
-      parents: lod2Parents,
-      parsed: {
-        directives: [{ seq: 0, rule: 'Preserve ORIGINAL_ALPHA and ORIGINAL_BETA exactly.' }],
-        summary: 'LOD2_STAGE_DETAIL '.repeat(70),
-      },
-    })
-    const lod2Parent: Lod2Parent = {
-      seq: 4,
-      level: 2,
-      text: lod2.artifact.text,
-      sourceSpans: lod2.artifact.sourceSpans,
-      rawTokens: lod2.artifact.rawTokens,
-    }
-    const lod3 = renderLod2Artifact({
-      level: 3,
-      parents: [lod2Parent],
-      parsed: {
-        directives: [{ seq: 0, rule: 'Preserve ORIGINAL_ALPHA and ORIGINAL_BETA exactly.' }],
-        summary: 'LOD3 concise conclusion.',
-      },
-    })
+  it('resolves M-n media ids to the earliest raw image and returns a real image block', async () => {
     const events = [
-      raw0,
-      raw1,
-      lodCardEvent(2, 1, firstLod1.source.sourceSpans, firstLod1.text),
-      lodCardEvent(3, 1, secondLod1.source.sourceSpans, secondLod1.text),
-      lodCardEvent(4, 2, lod2.artifact.sourceSpans, lod2.artifact.text, lod2.artifact.parentFoldSeqs),
-      lodCardEvent(5, 3, lod3.artifact.sourceSpans, lod3.artifact.text, lod3.artifact.parentFoldSeqs),
+      userEvent(0, [textBlock('first'), imageBlock('img-a', 'a.png')]),
+      userEvent(1, [textBlock('second'), imageBlock('img-b', 'b.png')]),
+      userEvent(2, [textBlock('duplicate'), imageBlock('img-a', 'a.png')]),
     ]
-    expect(lod2.artifact.text).toContain('parent_cards (LOD1): seq=2[0..0], seq=3[1..1]')
-    expect(lod3.artifact.text).toContain('parent_cards (LOD2): seq=4[0..1]')
-    const session = new FakeSession('card-drill-chain', events)
-    session.setSurface([5], 1)
+    const session = new FakeSession('media-direct', events)
+    session.setSurface([0, 1, 2])
+    const first = await executeRecall(session as any, { id: 'm-1' })
+    expect(first.images).toHaveLength(1)
+    expect(first.images[0]).toMatchObject({ seq: 0, attachmentId: 'sha256:img-a', mediaType: 'image/png', bytes: 128, width: 64, height: 48, name: 'a.png' })
+    expect(first.text).toContain('media [M-1] seq=0 attachmentId="sha256:img-a" mime="image/png"')
+    expect(first.text).toContain('[real image block attached below]')
+    const blocks = renderRecallResult(first) as any[]
+    expect(blocks[0]).toEqual({ type: 'text', text: first.text })
+    expect(blocks[1]).toEqual({
+      type: 'image',
+      attachment: { attachmentId: 'sha256:img-a', mediaType: 'image/png', bytes: 128, width: 64, height: 48, name: 'a.png' },
+    })
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, first)).toEqual([])
+    const second = await executeRecall(session as any, { id: 'M-2' })
+    expect(second.images[0]).toMatchObject({ seq: 1, attachmentId: 'sha256:img-b' })
+    await expect(executeRecall(session as any, { id: 'M-9' })).rejects.toThrow(ToolArgsError)
+    await expect(executeRecall(session as any, { id: 'M-1', query: 'x' })).rejects.toThrow(ToolArgsError)
+  })
+})
 
-    const atLod3 = await executeRecall(session as any, { seq: '5' })
-    expect(atLod3.text).toContain('[ctxlod-card | level=lod3 | seq=5 | ownership=live]')
-    expect(atLod3.text).toContain('sourceSpans=[[0,1]] | parentFoldSeqs=[4]')
-    expect(atLod3.text).toContain('parent_cards (LOD2): seq=4[0..1]')
+describe('ctx_recall query search', () => {
+  function queryFixture(): FakeSession {
+    const events = [
+      userEvent(0, 'Alpha Needle first'),
+      assistantEvent(1, 'second NEEDLE reply'),
+      toolCallEvent(2, 'edit', { description: 'needle arg', file_path: 'a.ts' }, 'c1'),
+      toolResultEvent(3, 'c1', 'plain output'),
+      userEvent(4, 'another needle'),
+      lodCardEvent(5, 1, [[0, 1]], 'LOD1级归档，id：L1-1\n原始步骤seq范围：0-1\n**用户**：\nsummary mentions needle too', { cardId: 'L1-1' }),
+    ]
+    const session = new FakeSession('query-search', events)
+    session.setSurface([5, 2, 3, 4], 1)
+    return session
+  }
 
-    const atLod2 = await executeRecall(session as any, { seq: '4' })
-    expect(atLod2.text).toContain('[ctxlod-card | level=lod2 | seq=4 | ownership=folded-into(seq=5, level=lod3)]')
-    expect(atLod2.text).toContain('sourceSpans=[[0,1]] | parentFoldSeqs=[2,3]')
-    expect(atLod2.text).toContain('parent_cards (LOD1): seq=2[0..0], seq=3[1..1]')
+  it('searches the whole raw log case-insensitively, reports seq/type/archive and ignores summary cards as hits', async () => {
+    const session = queryFixture()
+    const result = await executeRecall(session as any, { query: 'needle' })
+    expect(result.events.map(item => item.seq)).toEqual([0, 1, 2, 4])
+    expect(result.truncated).toBe(false)
+    expect(result.images).toEqual([])
+    expect(result.text).toContain('[1] seq=0 | type=user/message | archive=L1-1 (lod1)')
+    expect(result.text).toContain('[2] seq=1 | type=assistant/message | archive=L1-1 (lod1)')
+    expect(result.text).toContain('[3] seq=2 | type=tool/call')
+    expect(result.text).toContain('[4] seq=4 | type=user/message')
+    expect(result.text).toContain('【Needle】')
+    expect(result.text).toContain('【NEEDLE】')
+    expect(result.text).toContain('【needle】')
+    expect(result.text).not.toContain('seq=5')
+    expect(result.text).not.toContain('【needle too】')
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, result)).toEqual([])
+  })
 
-    const atLod1 = await executeRecall(session as any, { seq: '2' })
-    expect(atLod1.text).toContain('[ctxlod-card | level=lod1 | seq=2 | ownership=folded-into(seq=5, level=lod3)]')
-    expect(atLod1.text).toContain('sourceSpans=[[0,0]] | parentFoldSeqs=[]')
-    expect(atLod1.text).toContain('ORIGINAL_ALPHA')
+  it('defaults to body/tool arguments/results but excludes reasoning unless explicitly included', async () => {
+    const session = new FakeSession('query-includes', [
+      assistantEvent(0, [reasoningBlock('SECRET_NEEDLE_THOUGHT'), textBlock('visible body')]),
+      userEvent(1, 'plain'),
+    ])
+    session.setSurface([0, 1])
+    const defaultSearch = await executeRecall(session as any, { query: 'NEEDLE_THOUGHT' })
+    expect(defaultSearch.text).toContain('[no matches for "NEEDLE_THOUGHT"')
+    const explicit = await executeRecall(session as any, { query: 'needle_thought', include: ['reasoning'] })
+    expect(explicit.events.map(item => item.seq)).toEqual([0])
+    expect(explicit.text).toContain('【NEEDLE_THOUGHT】')
 
-    const atRaw = await executeRecall(session as any, { seq: '0' })
-    expect(atRaw.text).toContain('[seq=0 | user/message | folded(seq=5, level=lod3) | source=user]')
-    expect(atRaw.text).toContain('ORIGINAL_ALPHA')
+    const fixture = queryFixture()
+    const textOnly = await executeRecall(fixture as any, { query: 'needle', include: ['text'] })
+    expect(textOnly.events.map(item => item.seq)).toEqual([0, 1, 4])
+    expect(textOnly.text).not.toContain('[3] seq=2')
+  })
+
+  it('restricts query to the raw coverage of an archive id and paginates hits with offset/nextOffset', async () => {
+    const session = queryFixture()
+    const scoped = await executeRecall(session as any, { id: 'L1-1', query: 'needle' })
+    expect(scoped.events.map(item => item.seq)).toEqual([0, 1])
+    expect(scoped.text).toContain('[1] seq=0 | type=user/message')
+    expect(scoped.text).toContain('[2] seq=1 | type=assistant/message')
+    expect(scoped.text).not.toContain('seq=2 |')
+    expect(scoped.text).not.toContain('seq=4 |')
+
+    const first = await executeRecall(session as any, { query: 'needle', limit: 1 })
+    expect(first.text).toContain('[1] seq=0')
+    expect(first.truncated).toBe(true)
+    expect(first.nextOffset).toBe(1)
+    expect(first.text).toContain('nextOffset=1')
+    expect(first.text).toContain('ctx_recall(query="needle", offset=1, limit=1')
+    expect(first.events.map(item => item.seq)).toEqual([0])
+    const second = await executeRecall(session as any, { query: 'needle', limit: 1, offset: first.nextOffset })
+    expect(second.text).toContain('[2] seq=1')
+    expect(second.text).not.toContain('[1] seq=0')
+    expect(second.events.map(item => item.seq)).toEqual([1])
+    const scopedPage = await executeRecall(session as any, { id: 'L1-1', query: 'needle', limit: 1 })
+    expect(scopedPage.text).toContain('ctx_recall(query="needle", id="L1-1", offset=1, limit=1')
+  })
+
+  it('rejects missing/conflicting selectors and overlong literal queries', async () => {
+    const session = queryFixture()
+    await expect(executeRecall(session as any, {})).rejects.toThrow(/provide one of seq, id, or query/)
+    await expect(executeRecall(session as any, { seq: '0', query: 'x' })).rejects.toThrow(/cannot be combined/)
+    await expect(executeRecall(session as any, { seq: '0', id: 'L1-1' })).rejects.toThrow(/cannot be combined/)
+    await expect(executeRecall(session as any, { query: 'x', grep: 'x' })).rejects.toThrow(/grep only applies to seq mode/)
+    await expect(executeRecall(session as any, { query: 'x'.repeat(65) })).rejects.toThrow(/at most 64/)
+    await expect(executeRecall(session as any, { query: '' })).rejects.toThrow(ToolArgsError)
+    await expect(executeRecall(session as any, { id: 'Z-1' })).rejects.toThrow(/id must be an archive id/)
+    await expect(executeRecall(session as any, { id: 'L2-1', query: 'needle' })).rejects.toThrow(/archive id L2-1 was not found/)
   })
 })

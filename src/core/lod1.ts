@@ -4,14 +4,17 @@
  */
 
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import type { LodFoldSource } from '../types.js'
+import type { LodFileRef, LodFoldSource, LodMediaRef, LodSkillRef } from '../types.js'
 import { eventsForRenderSpans, type FoldSpanPlan } from './spans.js'
 import { buildTranscript, type TranscriptBuild } from './transcript.js'
-import { estimateTokens, formatTokenK } from './tokens.js'
+import { estimateTokens } from './tokens.js'
 import { attachTurnSummaryToLod1Text, validateTurnSummaryMarkdown } from './turn-summary.js'
 import { readTemplate, renderTemplate } from './text-templates.js'
+import { buildMediaRegistry, nextCardId, normalizeCardId } from './card-meta.js'
+import { collectLod1Anchors } from './lod2.js'
 
 const LOD1_CARD_TEMPLATE = readTemplate('formats/lod1-card.txt')
+const LOD1_SEGMENT_TEMPLATE = readTemplate('formats/lod1-segment-card.txt')
 
 export interface Lod1RenderInput {
   readonly events: readonly SessionEvent[]
@@ -19,6 +22,10 @@ export interface Lod1RenderInput {
   readonly configHash: string
   /** Optional ready hot-prefix self-summary attached deterministically inside this card. */
   readonly turnSummaryMarkdown?: string
+  /** Stable short id; omitted callers allocate the next free L1 id from the log. */
+  readonly cardId?: string
+  /** Present only for an intra-turn Segment_A/B... brick. */
+  readonly stage?: 'in-turn-segment'
 }
 
 export interface Lod1RenderResult {
@@ -122,23 +129,22 @@ export function escapeLodMarkers(text: string): string {
 
 export function renderLod1Card(input: Lod1RenderInput): Lod1RenderResult {
   const selected = eventsForRenderSpans(input.events, input.plan.renderSpans)
-  const transcript = buildTranscript(selected)
-  const range = String(input.plan.coveredMinSeq) + '..' + String(input.plan.coveredMaxSeq)
-  const spansText = input.plan.sourceSpans
-    .map(([start, end]) => start === end ? String(start) : String(start) + '-' + String(end))
-    .join(',')
-  const metrics = transcript.metrics
-  const body = transcript.lines.length > 0 ? escapeLodMarkers(transcript.lines.join('\n')) : '(empty covered record)'
-  const mechanicalText = renderTemplate(LOD1_CARD_TEMPLATE, {
-    range,
-    nodeCount: input.plan.nodeCount,
-    spans: spansText,
-    reasoningTokens: formatTokenK(metrics.reasoningTokens),
-    toolArgsTokens: formatTokenK(metrics.toolArgsTokens),
-    toolOutTokens: formatTokenK(metrics.toolOutTokens),
-    imageCount: metrics.imageCount,
-    body,
-  }, 'formats/lod1-card.txt')
+  let cardId: string | undefined
+  if (input.cardId === undefined) cardId = nextCardId(input.events, 1)
+  else {
+    cardId = normalizeCardId(input.cardId)
+    if (cardId === undefined) throw new RangeError('renderLod1Card: cardId must match L1-{n}')
+  }
+  const stage = input.stage === 'in-turn-segment'
+  const registry = buildMediaRegistry(input.events)
+  const transcript = buildTranscript(selected, { mediaRegistry: registry })
+  const range = String(input.plan.coveredMinSeq) + '-' + String(input.plan.coveredMaxSeq)
+  const body = transcript.lines.length > 0 ? escapeLodMarkers(transcript.lines.join('\n')) : ''
+  const mechanicalText = renderTemplate(
+    stage ? LOD1_SEGMENT_TEMPLATE : LOD1_CARD_TEMPLATE,
+    { cardId, seqRange: range, body },
+    stage ? 'formats/lod1-segment-card.txt' : 'formats/lod1-card.txt',
+  )
   let text = mechanicalText
   let hasTurnSummary = false
   if (input.turnSummaryMarkdown !== undefined) {
@@ -153,16 +159,32 @@ export function renderLod1Card(input: Lod1RenderInput): Lod1RenderResult {
     hasTurnSummary = true
   }
   const rawTokens = rawTokensForEvents(selected)
-  const summary = 'ctxlod-lod1 frozen history seq ' + range + ' (' + String(input.plan.nodeCount) + ' nodes)'
+  const anchors = collectLod1Anchors(input.events, input.plan.sourceSpans)
+  const mediaRefs: LodMediaRef[] = []
+  for (const image of anchors.images) {
+    const ref = registry.byAttachment.get(image.attachmentId)
+    if (ref !== undefined) mediaRefs.push({ ...ref })
+  }
+  const skills: LodSkillRef[] = anchors.skills.map(skill => ({ seq: skill.seq, name: skill.name }))
+  const files: LodFileRef[] = anchors.files.map(file => ({ seq: file.seq, path: file.path }))
+  const summary = 'ctxlod LOD1 archive ' + cardId + ' seq ' + range
   const source: LodFoldSource = {
     kind: 'ctxlod-lod1',
     form: 'notice',
     summary,
     schemaVersion: 1,
     configHash: input.configHash,
+    cardId,
+    level: 1,
+    ...(stage ? { stage: 'in-turn-segment' as const } : {}),
     coveredMinSeq: input.plan.coveredMinSeq,
     coveredMaxSeq: input.plan.coveredMaxSeq,
     sourceSpans: input.plan.sourceSpans.map(([start, end]) => [start, end] as [number, number]),
+    childCardIds: [],
+    descendantRanges: [],
+    mediaRefs,
+    skills,
+    files,
     rawTokens,
     cardTokens: estimateTokens(text),
     nodeCount: input.plan.nodeCount,

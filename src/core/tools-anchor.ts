@@ -263,37 +263,10 @@ function opGroupText(group: GroupedOp): string {
 
 function makeOpsLines(groups: readonly GroupedOp[]): string[] {
   const lines: string[] = []
-  let index = 0
-  while (index < groups.length) {
-    const firstSeq = groups[index]!.firstSeq
-    let endIndex = index
-    let parts = ''
-    let lastLine = ''
-    while (endIndex < groups.length) {
-      const part = opGroupText(groups[endIndex]!)
-      const candidateParts = parts.length > 0 ? parts + '; ' + part : part
-      const candidate = '[ops seq=' + String(firstSeq) + '..' + String(groups[endIndex]!.lastSeq)
-        + ': ' + candidateParts + ']'
-      if (candidate.length > MAX_OPS_LINE_CHARS) break
-      parts = candidateParts
-      lastLine = candidate
-      endIndex += 1
-    }
-    if (endIndex > index) {
-      lines.push(lastLine)
-      index = endIndex
-      continue
-    }
-
-    // Even one grouped signature exceeds the line cap: truncate only that
-    // signature, never the following operations (they move to following lines).
-    const group = groups[index]!
-    const prefix = '[ops seq=' + String(group.firstSeq) + '..' + String(group.lastSeq) + ': '
-    const room = Math.max(1, MAX_OPS_LINE_CHARS - prefix.length - 1)
-    let line = prefix + shorten(opGroupText(group), room) + ']'
-    if (line.length > MAX_OPS_LINE_CHARS) line = line.slice(0, MAX_OPS_LINE_CHARS - 1) + ']'
-    lines.push(line)
-    index += 1
+  const prefix = '- 动作：'
+  for (const group of groups) {
+    const room = Math.max(1, MAX_OPS_LINE_CHARS - prefix.length)
+    lines.push(prefix + shorten(opGroupText(group), room))
   }
   return lines
 }
@@ -345,7 +318,7 @@ export class ToolAnchorBuilder {
     if (op !== undefined) op.outcome = observation.isError ? 'fail' : 'ok'
   }
 
-  /** Flush all accumulated writes as [ops] lines, typically before assistant text. */
+  /** Flush accumulated non-read actions as operation-index bullets. */
   flushOps(): string[] {
     if (this.pending.length === 0) return []
     const groups: GroupedOp[] = []
@@ -376,18 +349,14 @@ export class ToolAnchorBuilder {
     return makeOpsLines(groups)
   }
 
-  /** Force the final tail flush and append the deduped read manifest. */
+  /** Force the final action flush and append deduped `- 已读：` bullets. */
   finish(): ToolAnchorFinish {
     if (this.finished) return { lines: [], rawReads: this.rawReads, retainedReads: this.activeReads.size }
     this.finished = true
     const lines = this.flushOps()
     const reads = [...this.activeReads.values()].sort((a, b) => a.seq - b.seq)
-    if (this.rawReads > 0) {
-      lines.push('<manifest reads="' + String(this.rawReads) + '->' + String(reads.length) + '">')
-      for (const read of reads) {
-        lines.push(read.display + ' [seq=' + String(read.seq) + ']')
-      }
-      lines.push('</manifest>')
+    for (const read of reads) {
+      lines.push('- 已读：' + read.display)
     }
     return { lines, rawReads: this.rawReads, retainedReads: reads.length }
   }

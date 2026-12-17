@@ -687,6 +687,11 @@ export class Orchestrator {
                 text: segment.text,
                 rawTokens: segment.rawTokens,
                 hasTurnSummary: segment.hasTurnSummary,
+                ...(segment.cardId === undefined ? {} : { cardId: segment.cardId }),
+                ...(segment.mediaRefs === undefined ? {} : { mediaRefs: segment.mediaRefs }),
+                ...(segment.skills === undefined ? {} : { skills: segment.skills }),
+                ...(segment.files === undefined ? {} : { files: segment.files }),
+                stage: 'in-turn-segment' as const,
               },
             })
             state.foldAliases.set(Number(committed.seq), normalizeSourceSpans(committed.source.sourceSpans))
@@ -752,6 +757,10 @@ export class Orchestrator {
           text: view.effectiveText,
           hasTurnSummary: view.hasTurnSummary,
           turnSummaryStatus: view.status,
+          ...(view.record.cardId === undefined ? {} : { cardId: view.record.cardId }),
+          ...(view.record.mediaRefs === undefined ? {} : { mediaRefs: view.record.mediaRefs }),
+          ...(view.record.skills === undefined ? {} : { skills: view.record.skills }),
+          ...(view.record.files === undefined ? {} : { files: view.record.files }),
         }))
     const decision = solve({
       sessionId: String(session.id),
@@ -807,6 +816,10 @@ export class Orchestrator {
               text: brick.text,
               rawTokens: brick.sourceRawTokens,
               hasTurnSummary: brick.hasTurnSummary,
+              ...(brick.cardId === undefined ? {} : { cardId: brick.cardId }),
+              ...(brick.mediaRefs === undefined ? {} : { mediaRefs: brick.mediaRefs }),
+              ...(brick.skills === undefined ? {} : { skills: brick.skills }),
+              ...(brick.files === undefined ? {} : { files: brick.files }),
             },
           }),
         })
