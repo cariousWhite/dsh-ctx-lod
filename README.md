@@ -15,6 +15,14 @@ Clean-room LOD context management plugin for DeepSeek Harness (`0.3.0-rc.2`).
 - Per-turn LOD1 brick sidecars and intra-turn `turn-segment` sidecars carry `cardId` and coverage metadata; restart / Fork continue ids monotonically.
 - LOD2/LOD3+ bake via hot-prefix truncation or cold fallback; structured directives + summary are persisted and validated, with the 85% compression gate.
 
+## Session classification (managed vs legacy)
+
+A session is managed only when the guard saw `session/created` while the plugin was active and the log had no conversation yet; the guard then appends the durable `plugin:ctxlod/state` record (`ignorable: true`, seq 3 on a stock Desktop create). With that record the session stays managed across restarts and its forks.
+
+Anything else is legacy: sessions with history from before the plugin was active, and sessions created while the plugin or bundle was disabled. Legacy sessions get zero folds and zero writes; only `ctx_recall` is denied through `tools.restrict`. The globally registered read-only `ctx_exp_turn_summary` is unaffected, so "experiment tool visible, `ctx_recall` absent" is the expected signature of a legacy session, not a binding failure.
+
+Forks inherit the parent's decision: a fork whose inherited prefix carries the state record is managed; a seeded fork of an unmarked legacy session stays legacy (`header.isSeeded === true`). Enabling or reinstalling the plugin never adopts existing unmarked sessions. After toggling the plugin on, verify in a brand-new session (not a fork or a resumed old session): look for `plugin:ctxlod/state` in its first events, and in `run_code` check `typeof tools.ctx_recall === 'function'` (or call `await tools.ctx_recall({ seq: '0' })`).
+
 ## Module map
 
 - `src/core/card-meta.ts`: `L1-n` / `M-n` parsing, monotonic `nextCardId` allocation and deterministic session-wide media registry.

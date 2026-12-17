@@ -2,9 +2,9 @@ import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { CompactionConflictError } from '../src/host/guard.js'
 import { Orchestrator, apply, inject, name } from '../src/host/index.js'
-import { FakeSession, userEvent } from './fixtures.js'
+import { FakeSession, fakeAgent, userEvent } from './fixtures.js'
 
-function createPluginContext(compaction?: unknown): any {
+function createPluginContext(compaction?: unknown, liveAgents: any[] = []): any {
   const tools: any[] = []
   const sections: any[] = []
   const listeners = new Map<string, Function[]>()
@@ -41,7 +41,7 @@ function createPluginContext(compaction?: unknown): any {
         return () => { const index = sections.indexOf(section); if (index >= 0) sections.splice(index, 1) }
       },
     },
-    agents: { list: () => [] },
+    agents: { list: () => liveAgents },
     get(service: string) { return service === 'compaction' ? compaction : undefined },
     effect,
     on(event: string, listener: Function) {
@@ -233,6 +233,21 @@ describe('Cordis host entry', () => {
     expect(() => apply(ctx, {})).toThrow(CompactionConflictError)
     expect(tools).toEqual([])
     expect(sections).toEqual([])
+  })
+
+  it('keeps ctx_exp_turn_summary globally registered while restricting only ctx_recall for a legacy live agent', async () => {
+    const legacySession = new FakeSession('legacy-at-enable', [userEvent(0, 'old conversation')])
+    const legacyAgent = fakeAgent(legacySession as any)
+    const { ctx, tools } = createPluginContext(undefined, [legacyAgent])
+    apply(ctx, { enableExpTools: true })
+    expect(tools.map(tool => tool.name)).toEqual(['ctx_recall', 'ctx_exp_turn_summary'])
+    await vi.waitFor(() => {
+      expect(legacyAgent.restrictions).toEqual([{ deny: ['ctx_recall'] }])
+    })
+    // The legacy restriction names only ctx_recall: the experiment tool stays in the registry.
+    expect(tools.map(tool => tool.name)).toContain('ctx_exp_turn_summary')
+    ctx.dispose()
+    expect(tools).toEqual([])
   })
 
   it('accepts auto:false and installs the single overflow listener', () => {

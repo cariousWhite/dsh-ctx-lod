@@ -13,6 +13,7 @@ import {
 } from '../src/host/guard.js'
 import {
   FakeSession,
+  assistantEvent,
   event,
   fakeAgent,
   userEvent,
@@ -197,6 +198,67 @@ describe('new vs legacy session isolation', () => {
     expect(await guard.classify(session as any)).toBe('managed')
     expect(guard.isManaged(session as any)).toBe(true)
     expect(attempts).toBe(1)
+    expect(agent.restrictions).toEqual([])
+  })
+
+  it('keeps a seeded fork of an unmarked session legacy after observing its creation, hiding only ctx_recall', async () => {
+    // Real incident shape: the parent was created while the plugin was disabled (no
+    // state record), then forked after re-enable. The fork is seeded, inherits the
+    // unmarked prefix, and must stay legacy even though session/created was observed.
+    const inherited = [
+      event(0, 'permission/preset', { preset: 'workspace-write' }),
+      userEvent(1, 'conversation from before the plugin was active'),
+      assistantEvent(2, 'old reply'),
+      event(3, 'session/end-seed', {}),
+    ]
+    const fork = new FakeSession('fork-of-unmarked', inherited)
+    ;(fork as any).header = { version: 4, id: 'fork-of-unmarked', createdAt: 1, isSeeded: true }
+    const guard = new SessionGuard({ configHash: 'cfg-fork', appendRecord: markerAppend() })
+    const agent = fakeAgent(fork as any)
+    guard.noteSessionCreated(fork as any)
+    expect(await guard.registerAgent(agent as any, { allowAdoptNew: true })).toBe('legacy')
+    expect(fork.events).toHaveLength(inherited.length)
+    expect(findStateRecord(fork.events as any)).toBeUndefined()
+    expect(guard.isManaged(fork as any)).toBe(false)
+    expect(guard.stateRecordOf(fork as any)).toBeUndefined()
+    // Only the recall tool is restricted; the globally registered experimental tool is not.
+    expect(agent.restrictions).toEqual([{ deny: ['ctx_recall'] }])
+  })
+
+  it('keeps a seeded fork managed when its inherited prefix carries the durable state record', async () => {
+    const fork = new FakeSession('fork-of-managed', [
+      event(0, 'plugin:ctxlod/state', { schemaVersion: 1, managed: true, activeConfigHash: 'older' }, { ignorable: true }),
+      userEvent(1, 'conversation from the managed parent'),
+      assistantEvent(2, 'managed reply'),
+    ])
+    ;(fork as any).header = { version: 4, id: 'fork-of-managed', createdAt: 1, isSeeded: true }
+    const guard = new SessionGuard({ configHash: 'cfg-fork', appendRecord: markerAppend() })
+    const agent = fakeAgent(fork as any)
+    guard.noteSessionCreated(fork as any)
+    expect(await guard.registerAgent(agent as any, { allowAdoptNew: true })).toBe('managed')
+    expect(fork.events).toHaveLength(3)
+    expect(guard.isManaged(fork as any)).toBe(true)
+    expect(agent.restrictions).toEqual([])
+  })
+
+  it('adopts a fresh session when session/created precedes agent/created with startup source', async () => {
+    const listeners = new Map<string, Function>()
+    const guard = new SessionGuard({ configHash: 'cfg-startup', appendRecord: markerAppend() })
+    guard.attach({
+      on(event: string, listener: Function) { listeners.set(event, listener); return () => {} },
+    } as any)
+    const session = new FakeSession('fresh-desktop', [
+      event(0, 'permission/preset', { preset: 'workspace-write' }),
+      event(1, 'sandbox/mode', { mode: 'workspace-write' }),
+      event(2, 'approval/policy', { policy: 'ask' }),
+    ])
+    ;(session as any).header = { version: 4, id: 'fresh-desktop', createdAt: 0, isSeeded: false }
+    const agent = fakeAgent(session as any)
+    listeners.get('session/created')!(session)
+    await listeners.get('agent/created')!({ agent, source: 'startup' })
+    expect(guard.classificationOf(session as any)).toBe('managed')
+    expect(session.events[3]).toMatchObject({ type: 'plugin:ctxlod/state', ignorable: true })
+    expect(findStateRecord(session.events as any)?.activeConfigHash).toBe('cfg-startup')
     expect(agent.restrictions).toEqual([])
   })
 
