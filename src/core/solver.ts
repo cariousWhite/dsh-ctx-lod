@@ -370,6 +370,53 @@ function layerThresholds(rules: SolverRules, level: number): { prebake: number; 
   return { prebake: rules.lod2PlusPrebakeTokens, replace: rules.lod2PlusReplaceTokens }
 }
 
+/** A ready artifact may cover a shorter legal left prefix than the normal
+ * two-card selection window. Consume it instead of discarding an already-paid
+ * bake merely because a new sibling card appeared on its right. */
+function findReadyPrefix(
+  candidates: readonly ArtifactCandidate[],
+  blocks: readonly SolverBlock[],
+  firstIndex: number,
+  targetLevel: number,
+  eligible: (block: SolverBlock) => boolean,
+  minimumTokens: number,
+): ArtifactCandidate | undefined {
+  const found = candidates.filter(candidate => {
+    if (candidate.startBlock !== firstIndex || candidate.artifact.level !== targetLevel) return false
+    if (candidate.endBlock < firstIndex) return false
+    let total = 0
+    for (let index = firstIndex; index <= candidate.endBlock; index += 1) {
+      const block = blocks[index]
+      if (block === undefined || !eligible(block)) return false
+      total += block.currentTokens
+    }
+    return total >= minimumTokens
+  })
+  found.sort((a, b) => a.endBlock - b.endBlock || a.artifact.id.localeCompare(b.artifact.id))
+  return found[0]
+}
+
+function pushPromotion(prepared: PreparedSolve, candidate: ArtifactCandidate, actions: SolverAction[]): void {
+  const { input, blocks, lastCachedIdx } = prepared
+  const selectedBlocks = blocks.slice(candidate.startBlock, candidate.endBlock + 1)
+  const startIndex = (selectedBlocks[0] as SolverBlock).startIndex
+  const endIndex = (selectedBlocks[selectedBlocks.length - 1] as SolverBlock).endIndex
+  actions.push({
+    kind: 'promote-artifact',
+    startIndex,
+    endIndex,
+    targetLevel: candidate.artifact.level,
+    replacementTokens: candidate.artifact.cardTokens,
+    sourceSpans: candidate.sourceSpans,
+    parentFoldSeqs: selectedBlocks.map(block => block.foldSeq as number),
+    artifact: candidate.artifact,
+    rawTokens: selectedBlocks.reduce((sum, block) => sum + block.rawTokens, 0),
+    recomputedHotTokens: singleHotRecompute(
+      startIndex, endIndex, candidate.artifact.cardTokens, lastCachedIdx, input.nodeTokens,
+    ),
+  })
+}
+
 function logicalTurnKey(block: SolverBlock): string | undefined {
   const isRaw = block.kind === 'raw-turn' && block.level === 0
   const isInterim = block.interim === true || (block.kind === 'artifact' && block.level === 1)
@@ -533,6 +580,10 @@ function prepareSolve(input: SolverInput): PreparedSolve {
   const layerTokens = new Map<number, number>()
   for (const block of blocks) {
     if (block.kind === 'artifact' && block.interim === true) continue
+    // Protected system/tool context is real request cost but is not foldable
+    // LOD0 material. It still contributes to totalTokens/emergency accounting;
+    // it must not lower the replacement bar for raw conversation turns.
+    if (block.kind === 'opaque' && block.level === 0) continue
     layerTokens.set(block.level, (layerTokens.get(block.level) ?? 0) + block.currentTokens)
   }
   const candidates = collectCandidates(input, blocks)
@@ -668,6 +719,14 @@ function evaluateLevel1(
   if (firstIndex < 0) return
   const firstBlock = blocks[firstIndex] as SolverBlock
   if (isPinned(firstBlock)) return
+  const isAvailablePrefix = (block: SolverBlock): boolean => isFormalLod1(block) && !isPinned(block)
+  // Check a legal ready prefix before widening the preferred window to two
+  // cards. In particular, a single oversized L1 may already have its own L2.
+  const readyPrefix = findReadyPrefix(candidates, blocks, firstIndex, 2, isAvailablePrefix, thresholds.prebake)
+  if (readyPrefix !== undefined) {
+    if (replacePressure >= thresholds.replace) pushPromotion(prepared, readyPrefix, actions)
+    return
+  }
   const selected: SolverBlock[] = []
   let selectedTokens = 0
   let cursor = firstIndex
@@ -689,27 +748,7 @@ function evaluateLevel1(
     && item.artifact.level === 2)
   if (candidate !== undefined) {
     if (replacePressure >= thresholds.replace) {
-      const selectedBlocks = blocks.slice(startBlock, endBlock + 1)
-      const startIndex = (selectedBlocks[0] as SolverBlock).startIndex
-      const endIndex = (selectedBlocks[selectedBlocks.length - 1] as SolverBlock).endIndex
-      actions.push({
-        kind: 'promote-artifact',
-        startIndex,
-        endIndex,
-        targetLevel: candidate.artifact.level,
-        replacementTokens: candidate.artifact.cardTokens,
-        sourceSpans: candidate.sourceSpans,
-        parentFoldSeqs: selectedBlocks.map(block => block.foldSeq as number),
-        artifact: candidate.artifact,
-        rawTokens: selectedBlocks.reduce((sum, block) => sum + block.rawTokens, 0),
-        recomputedHotTokens: singleHotRecompute(
-          startIndex,
-          endIndex,
-          candidate.artifact.cardTokens,
-          lastCachedIdx,
-          input.nodeTokens,
-        ),
-      })
+      pushPromotion(prepared, candidate, actions)
     }
     return
   }
@@ -744,6 +783,13 @@ function evaluateHigherLevel(
   if (firstIndex < 0) return
   const firstBlock = blocks[firstIndex] as SolverBlock
   if (isPinned(firstBlock)) return
+  const isAvailablePrefix = (block: SolverBlock): boolean =>
+    block.kind === 'artifact' && block.level === level && block.interim !== true && !isPinned(block)
+  const readyPrefix = findReadyPrefix(candidates, blocks, firstIndex, level + 1, isAvailablePrefix, thresholds.prebake)
+  if (readyPrefix !== undefined) {
+    if (tokens >= thresholds.replace) pushPromotion(prepared, readyPrefix, actions)
+    return
+  }
   const selected: SolverBlock[] = []
   let selectedTokens = 0
   let cursor = firstIndex
@@ -769,27 +815,7 @@ function evaluateHigherLevel(
     && item.artifact.level === level + 1)
   if (candidate !== undefined) {
     if (tokens >= thresholds.replace) {
-      const selectedBlocks = blocks.slice(startBlock, endBlock + 1)
-      const startIndex = (selectedBlocks[0] as SolverBlock).startIndex
-      const endIndex = (selectedBlocks[selectedBlocks.length - 1] as SolverBlock).endIndex
-      actions.push({
-        kind: 'promote-artifact',
-        startIndex,
-        endIndex,
-        targetLevel: candidate.artifact.level,
-        replacementTokens: candidate.artifact.cardTokens,
-        sourceSpans: candidate.sourceSpans,
-        parentFoldSeqs: selectedBlocks.map(block => block.foldSeq as number),
-        artifact: candidate.artifact,
-        rawTokens: selectedBlocks.reduce((sum, block) => sum + block.rawTokens, 0),
-        recomputedHotTokens: singleHotRecompute(
-          startIndex,
-          endIndex,
-          candidate.artifact.cardTokens,
-          lastCachedIdx,
-          input.nodeTokens,
-        ),
-      })
+      pushPromotion(prepared, candidate, actions)
     }
     return
   }
@@ -813,7 +839,7 @@ function finalizeDecision(
 ): SolverDecision {
   const {
     input, rules, blocks, lastCachedIdx, surfaceTokens, totalTokens,
-    emergencyCeilingTokens, emergencyCeilingReached, layerTokens,
+    emergencyCeilingTokens, emergencyCeilingReached, layerTokens, lod1SegmentTokens,
   } = prepared
   const recomputedHotTokens = aggregateHotRecompute(actions, lastCachedIdx, input.nodeTokens)
   const readyArtifactIds = [...new Set(actions.flatMap(action =>
@@ -822,13 +848,14 @@ function finalizeDecision(
     .sort((a, b) => a[0] - b[0])
     .map(([level, tokens]) => {
       const thresholds = layerThresholds(rules, level)
+      const pressure = level === 1 ? tokens + lod1SegmentTokens : tokens
       return {
         level,
         tokens,
         prebakeTokens: thresholds.prebake,
         replaceTokens: thresholds.replace,
         prebakeReached: tokens >= thresholds.prebake,
-        replaceReached: tokens >= thresholds.replace,
+        replaceReached: pressure >= thresholds.replace,
       }
     })
   const telemetry: SolverTelemetry = {

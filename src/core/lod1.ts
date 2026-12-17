@@ -38,9 +38,10 @@ export interface Lod1RenderInput {
   /** Optional ready hot-prefix self-summary attached deterministically inside this card. */
   readonly turnSummaryMarkdown?: string
   /**
-   * Stable short id. `null` explicitly renders an unnumbered mechanical brick
-   * whose final L1-N is assigned only when it is atomically committed to the
-   * surface. Omitted callers still get the legacy next-free id convenience.
+   * Stable short id. Production bricks receive their natural turn-bound id at
+   * birth (see turn-index and turn-summarizer). `null` remains for legacy test
+   * fixtures and throwaway token measurements only. Omitted callers still get
+   * the legacy next-free id convenience.
    */
   readonly cardId?: string | null
   /** Present only for an intra-turn Segment_A/B... brick. */

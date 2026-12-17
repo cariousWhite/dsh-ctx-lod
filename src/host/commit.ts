@@ -25,6 +25,7 @@ import { renderLod1Card, withLod1CardId } from '../core/lod1.js'
 import { collectLod1Anchors } from '../core/lod2.js'
 import { buildMediaRegistry, nextCardId, normalizeCardId, normalizeFileRefs, normalizeMediaRefs, normalizeSkillRefs } from '../core/card-meta.js'
 import { estimateTokens } from '../core/tokens.js'
+import { lod1CardIdForTurn, turnContainingSeq } from '../core/turn-index.js'
 import {
   normalizeSourceSpans,
   ownFoldSourceOf,
@@ -284,10 +285,11 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
     let source: LodOwnSource
     let prebuilt: NonNullable<CommitLod1FoldOptions['prebuilt']> | undefined = options.prebuilt
     if (prebuilt === undefined) {
-      // Render an unnumbered deterministic brick first; the final L1-N is
-      // stamped only below, at the same synchronous append that puts it on the
-      // model-visible surface.
-      const card = renderLod1Card({ events, plan, configHash, cardId: null })
+      // Direct folds without a sidecar still render with their turn-bound id
+      // from the first byte; the final text below is then frozen unchanged.
+      const directTurn = turnContainingSeq(events, plan.coveredMinSeq)
+      const directCardId = directTurn === undefined ? undefined : lod1CardIdForTurn(events, directTurn.startSeq)
+      const card = renderLod1Card({ events, plan, configHash, cardId: directCardId ?? null })
       if (card.source.kind === 'ctxlod-segment') throw new FoldConflictError('direct LOD1 fold rendered an interim segment')
       prebuilt = {
         text: card.text,
@@ -309,8 +311,8 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
     if (prebuilt.cardId !== undefined && normalizeCardId(prebuilt.cardId) === undefined) {
       throw new FoldConflictError('prebuilt LOD1 cardId must match L1-{n}')
     }
-    // Explicit cardId is a commit-order allocation made by the orchestrator.
-    // Legacy background bricks' reserved cardId is never forwarded here.
+    // Explicit/legacy ids are fallbacks only: a real turn always keeps its
+    // natural L1-N identity (old cross-turn/commit-order ids are normalized).
     const explicitCardId = options.cardId
     if (explicitCardId !== undefined && normalizeCardId(explicitCardId) === undefined) {
       throw new FoldConflictError('LOD1 commit cardId must match L1-{n}')
@@ -359,10 +361,16 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
         ...(hasTurnSummary ? { hasTurnSummary: true } : {}),
       }
     } else {
-      const cardId = requestedCardId ?? nextCardId(events, 1)
-      // The brick may be unnumbered (new) or carry a legacy sidecar id. In
-      // both cases the surface commit is the single source of final numbering.
-      text = withLod1CardId(prebuilt.text, cardId)
+      const turnStart = prebuilt.turnStartSeq ?? turnContainingSeq(events, plan.coveredMinSeq)?.startSeq
+      const turnCardId = turnStart === undefined ? undefined : lod1CardIdForTurn(events, turnStart)
+      const cardId = turnCardId ?? requestedCardId ?? nextCardId(events, 1)
+      // New cards are already born with their permanent turn-bound id and are
+      // frozen byte-for-byte. Only legacy unnumbered/misnumbered sidecars need
+      // the single header line rewritten at commit time.
+      const existing = /^LOD1级归档，id：[^\r\n]*/.exec(prebuilt.text)
+      text = existing !== null && normalizeCardId(existing[0].slice('LOD1级归档，id：'.length)) === cardId
+        ? prebuilt.text
+        : withLod1CardId(prebuilt.text, cardId)
       source = {
         kind: 'ctxlod-lod1',
         form: 'notice',

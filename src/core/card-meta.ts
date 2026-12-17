@@ -62,10 +62,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 /**
  * Highest ordinal already committed to the model-visible surface for one
- * level. Only formal `ctxlod-lodN` replacement messages count. Background
- * bricks/sidecars are unnumbered parts inventory: L1 ids are assigned from
- * this committed maximum in surface order at atomic fold time. Legacy logs
- * keep their existing committed ids untouched.
+ * level. Only formal `ctxlod-lodN` replacement messages count. New L1 ids
+ * are bound to natural turn ordinals at birth, and newly accepted L2+ artifacts
+ * receive their id from the baker; this committed maximum remains the legacy
+ * fallback and allocator for higher levels. Legacy logs keep their committed ids.
  */
 export function maxCardOrdinal(events: readonly SessionEvent[], level: number): number {
   let max = 0

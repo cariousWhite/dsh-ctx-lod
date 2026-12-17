@@ -177,7 +177,7 @@ describe('zero-rebake Fork sidecar inheritance', () => {
       expect(view.status).toBe('ready')
       expect(view.hasTurnSummary).toBe(true)
       expect(view.effectiveText).toContain('INHERITED_PARENT_SUMMARY_ONLY')
-      expect(view.effectiveText.startsWith('LOD1级归档，id：未分配\n')).toBe(true)
+      expect(view.effectiveText.startsWith('LOD1级归档，id：L1-1\n')).toBe(true)
       // Repeated prepare is exactly idempotent.
       const afterFirst = await child.readEvents()
       await childSummarizer.prepare(child)
@@ -322,7 +322,8 @@ describe('zero-rebake Fork sidecar inheritance', () => {
     const parentEvents = await parent.readEvents()
     const inherited = restoredLod1Bricks(parentEvents)[0]!
     const inheritedId = 'brick:' + String(inherited.turnStartSeq) + '-' + String(inherited.turnEndSeq)
-    expect(inherited.cardId).toBeUndefined()
+    expect(inherited.cardId).toBe('L1-1')
+    expect(inherited.text.startsWith('LOD1级归档，id：L1-1\n')).toBe(true)
     expect((await executeRecall(parent, { id: inheritedId })).text).toContain('FORK_SUMMARY_0')
 
     const cut = Number(parent.seq)
@@ -356,7 +357,8 @@ describe('zero-rebake Fork sidecar inheritance', () => {
       expect(fake.calls).toHaveLength(3)
       const beforeCommit = await child.readEvents()
       expect(restoredLod1Bricks(beforeCommit)).toHaveLength(3)
-      expect(restoredLod1Bricks(beforeCommit).every(record => record.cardId === undefined)).toBe(true)
+      expect(restoredLod1Bricks(beforeCommit).map(record => record.cardId)).toEqual(['L1-1', 'L1-2', 'L1-3'])
+      expect(restoredLod1Bricks(beforeCommit).every(record => record.text.startsWith('LOD1级归档，id：' + record.cardId + '\n'))).toBe(true)
       expect(beforeCommit.filter(event => ownFoldSourceOf(event)?.kind === 'ctxlod-lod1')).toHaveLength(0)
       const listBefore = await executeRecall(child, { list: true })
       expect(listBefore.archives?.filter(item => item.kind === 'background')).toHaveLength(3)

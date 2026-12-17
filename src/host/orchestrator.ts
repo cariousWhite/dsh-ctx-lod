@@ -28,7 +28,7 @@ import {
   surfaceNodeBelongsToTurn,
 } from '../core/spans.js'
 import { renderLod1Card, rawEventText } from '../core/lod1.js'
-import { maxCardOrdinal } from '../core/card-meta.js'
+import { lod1CardIdForTurn } from '../core/turn-index.js'
 import {
   DEFAULT_SOLVER_RULES,
   coalesceLogicalTurnBlocks,
@@ -284,8 +284,6 @@ interface SessionState {
   readonly foldAliases: Map<number, readonly Span[]>
   readonly emittedPrebake: Set<string>
   readonly requestedPrebakeParents: Set<number>
-  /** L1 ordinals reserved by in-flight ascending surface batches in this process. */
-  readonly reservedLod1Ordinals: Set<number>
   /** Last emitted stall signature, to keep the invariant warning lightweight. */
   lastStallSignature?: string
 }
@@ -712,7 +710,6 @@ export class Orchestrator {
       foldAliases: new Map(),
       emittedPrebake: new Set(),
       requestedPrebakeParents: new Set(),
-      reservedLod1Ordinals: new Set(),
     }
     this.states.set(id, state)
     return state
@@ -788,8 +785,36 @@ export class Orchestrator {
       rules: { ...DEFAULT_SOLVER_RULES, ...(this.solverRules ?? {}) },
       halted: false,
     }
+    let initial: SettlementSnapshot
     try {
-      await this.settleFromLevel(settle, 0)
+      initial = await this.captureSettlementSnapshot(settle)
+    } catch (error: unknown) {
+      if (!signal.aborted) {
+        this.logger.warn('dsh-ctx-lod: level 0 snapshot read stopped: ' + errorMessage(error))
+      }
+      return
+    }
+    if (signal.aborted) return
+    // Fast mechanical repair runs before the decision snapshot. It never calls
+    // an LLM. Only an actual append forces this one exceptional re-read.
+    let repaired = false
+    try {
+      repaired = await this.brickSource?.replenishClosedTurns?.(session, initial.events) ?? false
+    } catch (error: unknown) {
+      this.logger.warn('dsh-ctx-lod: closed-turn mechanical backfill stopped: ' + errorMessage(error))
+    }
+    if (signal.aborted) return
+    if (repaired) {
+      try {
+        initial = await this.captureSettlementSnapshot(settle)
+      } catch (error: unknown) {
+        if (!signal.aborted) this.logger.warn('dsh-ctx-lod: post-backfill snapshot stopped: ' + errorMessage(error))
+        return
+      }
+    }
+    let finalSnapshot: SettlementSnapshot | undefined
+    try {
+      finalSnapshot = await this.settleFromLevel(settle, 0, initial)
     } catch (error: unknown) {
       if (!signal.aborted) {
         this.logger.warn('dsh-ctx-lod: pre-step recursive settlement stopped: ' + errorMessage(error))
@@ -798,7 +823,7 @@ export class Orchestrator {
     }
     if (signal.aborted || settle.halted) return
     // Invariant diagnostics observe only the final settled surface, once.
-    await this.checkStallAfterSettlement(settle)
+    if (finalSnapshot !== undefined) await this.checkStallAfterSettlement(settle, finalSnapshot)
   }
 
   /** Take a fresh immutable solver view after every lower-level commit. */
@@ -914,6 +939,8 @@ export class Orchestrator {
           text: view.effectiveText,
           hasTurnSummary: view.hasTurnSummary,
           turnSummaryStatus: view.status,
+          // Ids are born with the turn, never allocated from commit order.
+          cardId: lod1CardIdForTurn(events, view.record.turnStartSeq) ?? view.record.cardId,
           ...(view.record.mediaRefs === undefined ? {} : { mediaRefs: view.record.mediaRefs }),
           ...(view.record.skills === undefined ? {} : { skills: view.record.skills }),
           ...(view.record.files === undefined ? {} : { files: view.record.files }),
@@ -957,19 +984,25 @@ export class Orchestrator {
    * surface again, so a committed level -> level+1 card is visible to the next
    * recursive invocation. The only base case is level > current max level.
    */
-  private async settleFromLevel(s: SettleContext, level: number): Promise<void> {
-    if (s.halted || s.signal.aborted) return
-    let snapshot: SettlementSnapshot
-    try {
-      snapshot = await this.captureSettlementSnapshot(s)
-    } catch (error: unknown) {
-      if (!s.signal.aborted) {
-        this.logger.warn('dsh-ctx-lod: level ' + String(level) + ' snapshot read stopped: ' + errorMessage(error))
+  private async settleFromLevel(
+    s: SettleContext,
+    level: number,
+    current?: SettlementSnapshot,
+  ): Promise<SettlementSnapshot | undefined> {
+    if (s.halted || s.signal.aborted) return current
+    let snapshot = current
+    if (snapshot === undefined) {
+      try {
+        snapshot = await this.captureSettlementSnapshot(s)
+      } catch (error: unknown) {
+        if (!s.signal.aborted) {
+          this.logger.warn('dsh-ctx-lod: level ' + String(level) + ' snapshot read stopped: ' + errorMessage(error))
+        }
+        s.halted = true
+        return undefined
       }
-      s.halted = true
-      return
     }
-    if (level > snapshot.maxLevel) return
+    if (level > snapshot.maxLevel) return snapshot
 
     // The open super-turn path is the other level-0 decision. A committed
     // segment keeps the old one-segment-per-pre-step boundary; strictly moving
@@ -983,11 +1016,17 @@ export class Orchestrator {
           this.logger.warn('dsh-ctx-lod: segment replacement skipped: ' + errorMessage(error))
         }
         s.halted = true
-        return
+        return snapshot
       }
       if (segmentCommitted) {
-        await this.settleFromLevel(s, 1)
-        return
+        try {
+          snapshot = await this.captureSettlementSnapshot(s)
+        } catch (error: unknown) {
+          if (!s.signal.aborted) this.logger.warn('dsh-ctx-lod: post-segment snapshot read stopped: ' + errorMessage(error))
+          s.halted = true
+          return snapshot
+        }
+        return this.settleFromLevel(s, 1, snapshot)
       }
     }
 
@@ -999,21 +1038,35 @@ export class Orchestrator {
         this.logger.warn('dsh-ctx-lod: level ' + String(level) + ' solve failed: ' + errorMessage(error))
       }
       s.halted = true
-      return
+      return snapshot
     }
     this.emitPrebakeRequests(decision, s)
+    let committed = false
     if (decision.actions.length > 0) {
       try {
         await this.commitSettlementActions(snapshot, decision.actions, s)
+        committed = true
       } catch (error: unknown) {
         if (!s.signal.aborted) {
           this.logger.warn('dsh-ctx-lod: level ' + String(level) + ' settlement commit stopped: ' + errorMessage(error))
         }
         s.halted = true
-        return
+        return snapshot
       }
     }
-    await this.settleFromLevel(s, level + 1)
+    if (committed) {
+      try {
+        snapshot = await this.captureSettlementSnapshot(s)
+      } catch (error: unknown) {
+        if (!s.signal.aborted) {
+          this.logger.warn('dsh-ctx-lod: level ' + String(level + 1) + ' snapshot read stopped: ' + errorMessage(error))
+        }
+        s.halted = true
+        return snapshot
+      }
+    }
+    if (snapshot.maxLevel <= level) return snapshot
+    return this.settleFromLevel(s, level + 1, snapshot)
   }
 
   private async commitReadySegment(snapshot: SettlementSnapshot, s: SettleContext): Promise<boolean> {
@@ -1092,19 +1145,6 @@ export class Orchestrator {
   ): Promise<void> {
     const { state, session, signal } = s
     const actions = [...rawActions].sort((a, b) => b.startIndex - a.startIndex)
-    // Formal L1 ids follow model-visible surface order, never the descending
-    // commit order needed to keep earlier startIndex values valid.
-    const assignedIds = new Map<SolverAction, string>()
-    let nextOrdinal = maxCardOrdinal(snapshot.events, 1)
-    for (const ordinal of state.reservedLod1Ordinals) {
-      if (ordinal > nextOrdinal) nextOrdinal = ordinal
-    }
-    for (const action of [...actions].sort((a, b) => a.startIndex - b.startIndex)) {
-      if (action.kind !== 'fold-raw-to-lod1') continue
-      nextOrdinal += 1
-      state.reservedLod1Ordinals.add(nextOrdinal)
-      assignedIds.set(action, 'L1-' + String(nextOrdinal))
-    }
     let expectedSurface = [...snapshot.surfaceNodes]
     let expectedEventCount = snapshot.events.length
     const assertCurrent = (): void => {
@@ -1117,7 +1157,7 @@ export class Orchestrator {
         throw new FoldConflictError('log changed while settling a pre-step level')
       }
     }
-    try {
+    {
       for (const action of actions) {
         signal.throwIfAborted()
         assertCurrent()
@@ -1125,20 +1165,17 @@ export class Orchestrator {
         let committedSpans: readonly (readonly [number, number])[]
         if (action.kind === 'fold-raw-to-lod1') {
           const brick = action.lod1Brick
-          const cardId = assignedIds.get(action)
-          if (cardId === undefined) throw new Error('orchestrator: LOD1 action has no surface-order cardId')
           const committed = await commitLod1Fold({
             session,
             startIndex: action.startIndex,
             endIndex: action.endIndex,
             configHash: this.configHash,
-            cardId,
             ...(brick === undefined ? {} : {
               prebuilt: {
                 text: brick.text,
                 rawTokens: brick.sourceRawTokens,
                 hasTurnSummary: brick.hasTurnSummary,
-                cardId,
+                ...(brick.cardId === undefined ? {} : { cardId: brick.cardId }),
                 ...(brick.mediaRefs === undefined ? {} : { mediaRefs: brick.mediaRefs }),
                 ...(brick.skills === undefined ? {} : { skills: brick.skills }),
                 ...(brick.files === undefined ? {} : { files: brick.files }),
@@ -1166,26 +1203,12 @@ export class Orchestrator {
         expectedSurface = [...session.surface.nodes].map(Number)
         expectedEventCount = Number(session.seq)
       }
-    } finally {
-      for (const cardId of assignedIds.values()) {
-        const ordinal = Number(cardId.slice(3))
-        state.reservedLod1Ordinals.delete(ordinal)
-      }
     }
   }
 
   /** Final-surface invariant diagnostic; runs once after the whole recursion. */
-  private async checkStallAfterSettlement(s: SettleContext): Promise<void> {
+  private async checkStallAfterSettlement(s: SettleContext, snapshot: SettlementSnapshot): Promise<void> {
     const { state, session, signal } = s
-    let snapshot: SettlementSnapshot
-    try {
-      snapshot = await this.captureSettlementSnapshot(s)
-    } catch (error: unknown) {
-      if (!signal.aborted) {
-        this.logger.warn('dsh-ctx-lod: stall check skipped: ' + errorMessage(error))
-      }
-      return
-    }
     if (signal.aborted) return
     let decision: SolverDecision
     try {
@@ -1196,7 +1219,7 @@ export class Orchestrator {
     }
     const { blocks, brickViews, solverBricks } = snapshot
     const lod0Tokens = blocks.reduce(
-      (sum, block) => block.level === 0 ? sum + block.currentTokens : sum,
+      (sum, block) => block.level === 0 && block.kind === 'raw-turn' ? sum + block.currentTokens : sum,
       0,
     )
     const hasPendingBlocking = decision.deferredPendingBricks > 0

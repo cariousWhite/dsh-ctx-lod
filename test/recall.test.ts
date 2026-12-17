@@ -9,7 +9,8 @@ import {
   renderRecallResult,
 } from '../src/host/index.js'
 import { renderLod1Card } from '../src/core/lod1.js'
-import { renderLod2Artifact, type Lod2Parent } from '../src/core/lod2.js'
+import { parseLod2Output, renderLod2Artifact, type Lod2Parent } from '../src/core/lod2.js'
+import { ARTIFACT_RECORD_TYPE } from '../src/host/guard.js'
 import {
   FakeSession,
   assistantEvent,
@@ -598,6 +599,7 @@ describe('historical LOD cards and short-id drill-down', () => {
     expect(childrenOf3.text).toContain('[ctxlod-card | level=lod2 | cardId=L2-1 | seq=5 | ownership=folded-into(seq=6, level=lod3)]')
     expect(childrenOf3.text).toContain('LOD2级归档，id：L2-1')
     expect(childrenOf3.text).toContain('LOD2_STORY')
+    expect(childrenOf3.text).toContain('id=L3-1 | level=3 | onScreen=true')
     expect(childrenOf3.text).not.toContain('ORIGINAL_ALPHA')
     expect(childrenOf3.images).toEqual([])
 
@@ -608,6 +610,7 @@ describe('historical LOD cards and short-id drill-down', () => {
     expect(paged.truncated).toBe(true)
     const childrenOf2 = await executeRecall(session as any, { id: 'L2-1' })
     expect(childrenOf2.events.map(item => item.seq)).toEqual([3, 4])
+    expect(childrenOf2.text).toContain('id=L2-1 | level=2 | onScreen=true')
     expect(childrenOf2.text).toContain('LOD1级归档，id：L1-1')
     expect(childrenOf2.text).toContain('LOD1级归档，id：L1-2')
     expect(childrenOf2.text).not.toContain('ORIGINAL_GAMMA')
@@ -615,6 +618,7 @@ describe('historical LOD cards and short-id drill-down', () => {
     // id=L1-2 returns the raw events covered by its sourceSpans, with real pairing info.
     const rawFromL1 = await executeRecall(session as any, { id: 'L1-2' })
     expect(rawFromL1.events.map(item => item.seq)).toEqual([1, 2])
+    expect(rawFromL1.text).toContain('id=L1-2 | level=1 | onScreen=true')
     expect(rawFromL1.text).toContain('[seq=1 | user/message | folded(seq=6, level=lod3) | source=user]')
     expect(rawFromL1.text).toContain('ORIGINAL_BETA')
     expect(rawFromL1.text).toContain('[seq=2 | user/message | folded(seq=6, level=lod3) | source=user]')
@@ -813,16 +817,17 @@ describe('ctx_recall background brick inventory and lookup', () => {
     const listed = await executeRecall(session as any, { list: true })
     expect(listed.archives).toHaveLength(1)
     expect(listed.archives![0]).toMatchObject({
-      id: 'brick:0-3', kind: 'background', level: 1, committed: false, onScreen: false,
+      id: 'L1-1', kind: 'background', level: 1, committed: false, onScreen: false,
       turn: 1, seqStart: 1, seqEnd: 2, summaryStatus: 'ready',
     })
-    expect(listed.text).toContain('id=brick:0-3')
+    expect(listed.text).toContain('id=L1-1')
+    expect(listed.text).not.toContain('id=brick:0-3')
     expect(listed.text).toContain('summaryStatus=ready')
     expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, listed)).toEqual([])
 
     for (const args of [{ id: 'brick:0-3' }, { id: 'turn:1' }, { turn: 1 }]) {
       const got = await executeRecall(session as any, args)
-      expect(got.text).toContain('id="brick:0-3"')
+      expect(got.text).toContain('id="L1-1"')
       expect(got.text).toContain('summaryStatus=ready')
       expect(got.text).toContain('**本轮工作复盘**：')
       expect(got.text).toContain('BACKGROUND_SUMMARY_MARKER')
@@ -837,24 +842,52 @@ describe('ctx_recall background brick inventory and lookup', () => {
   it('returns a pending mechanical brick and structured not_committed/not_found outcomes', async () => {
     const session = new FakeSession('background-pending', backgroundEvents(false))
     const listed = await executeRecall(session as any, { list: true })
-    expect(listed.archives![0]).toMatchObject({ id: 'brick:0-3', summaryStatus: 'pending' })
+    expect(listed.archives![0]).toMatchObject({ id: 'L1-1', summaryStatus: 'pending' })
     const pending = await executeRecall(session as any, { id: 'brick:0-3' })
     expect(pending.text).toContain('summaryStatus=pending')
     expect(pending.text).toContain('BACKGROUND_ASSISTANT_BODY')
     expect(pending.text).not.toContain('**本轮工作复盘**：')
 
-    const notCommitted = await executeRecall(session as any, { id: 'L1-1' })
-    expect(notCommitted.code).toBe('not_committed')
-    expect(notCommitted.message).toContain('brick:0-3')
-    expect(notCommitted.message).toContain('summaryStatus=pending')
-    expect(notCommitted.text).toContain('[not_committed]')
+    const official = await executeRecall(session as any, { id: 'L1-1' })
+    expect(official.code).toBeUndefined()
+    expect(official.text).toContain('id="L1-1"')
+    expect(official.text).toContain('summaryStatus=pending')
+    expect(official.text).toContain('BACKGROUND_ASSISTANT_BODY')
 
     const missingBrick = await executeRecall(session as any, { id: 'brick:99-100' })
     expect(missingBrick.code).toBe('not_found')
     expect(missingBrick.events).toEqual([])
     const missingTurn = await executeRecall(session as any, { turn: 99 })
     expect(missingTurn.code).toBe('not_found')
-    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, notCommitted)).toEqual([])
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, official)).toEqual([])
+    expect((await executeRecall(session as any, { id: 'L1-99' })).code).toBe('not_found')
+  })
+
+  it('lists an uncommitted L2 artifact under its permanent id and returns its effective text without committing it', async () => {
+    const filler = 'persisted higher-level implementation detail '.repeat(500)
+    const parents: Lod2Parent[] = [
+      { seq: 1, level: 1, cardId: 'L1-1', text: 'LOD1级归档，id：L1-1\nPARENT_ONE\n' + filler, sourceSpans: [[1, 2]], rawTokens: 100 },
+      { seq: 2, level: 1, cardId: 'L1-2', text: 'LOD1级归档，id：L1-2\nPARENT_TWO\n' + filler, sourceSpans: [[3, 4]], rawTokens: 100 },
+    ]
+    const parsed = parseLod2Output('## 刚性约定与约束\n无\n## 阶段总览与用户诉求\nBACKGROUND_L2_BODY\n## 分阶段推进脉络\n- 已合并。\n## 未决事项与遗留问题\n无')
+    const rendered = renderLod2Artifact({ level: 2, parents, parsed, cardId: 'L2-1', id: 'l2-precommit-fixture' })
+    const events = [
+      event(0, 'turn/start', { turn: 1 }),
+      foldEvent(1, 'ctxlod-lod1', [[1, 2]], parents[0]!.text, 'L1-1'),
+      foldEvent(2, 'ctxlod-lod1', [[3, 4]], parents[1]!.text, 'L1-2'),
+      event(3, ARTIFACT_RECORD_TYPE, rendered.record, { ignorable: true }),
+    ]
+    const session = new FakeSession('background-l2', events)
+    session.setSurface([1, 2])
+    const listed = await executeRecall(session as any, { list: true })
+    expect(listed.archives).toContainEqual(expect.objectContaining({ id: 'L2-1', level: 2, kind: 'background', committed: false, onScreen: false }))
+    expect(listed.text).toContain('id=L2-1')
+    const got = await executeRecall(session as any, { id: 'L2-1' })
+    expect(got.text).toContain('id="L2-1"')
+    expect(got.text).toContain('onScreen=false')
+    expect(got.text).toContain('BACKGROUND_L2_BODY')
+    expect(got.code).toBeUndefined()
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, got)).toEqual([])
   })
 
   it('lists a committed archive instead of its absorbed background brick', async () => {

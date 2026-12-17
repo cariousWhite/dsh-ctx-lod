@@ -20,6 +20,9 @@ import {
 } from '../types.js'
 import { lodLevelOfKind, lodNameForLevel } from '../types.js'
 import { normalizeSourceSpans, ownFoldSourceOf } from '../core/spans.js'
+import { indexTurns, lod1CardIdForTurn } from '../core/turn-index.js'
+import { restoredLodArtifacts } from './baker.js'
+import { withLod1CardId } from '../core/lod1.js'
 import {
   buildMediaRegistry,
   imageBlocksOfEvent,
@@ -1092,26 +1095,19 @@ interface TurnSpan {
 }
 
 function turnSpansOf(events: readonly SessionEvent[]): TurnSpan[] {
-  const spans: TurnSpan[] = []
-  let open: { turn: number; startSeq: number; endSeq: number } | undefined
-  for (const event of events) {
-    if (event === undefined) continue
-    const data = event.data as unknown
-    if (event.type === 'turn/start' && isRecord(data) && typeof data.turn === 'number' && Number.isSafeInteger(data.turn)) {
-      if (open !== undefined) spans.push(open)
-      open = { turn: data.turn, startSeq: Number(event.seq), endSeq: Number(event.seq) }
-    } else if (event.type === 'turn/end' && open !== undefined) {
-      open.endSeq = Number(event.seq)
-      spans.push(open)
-      open = undefined
-    }
-  }
-  if (open !== undefined) spans.push(open)
-  return spans
+  return indexTurns(events).map(turn => ({
+    turn: turn.ordinal,
+    startSeq: turn.startSeq,
+    endSeq: turn.endSeq,
+  }))
 }
 
-function backgroundBrickId(record: Lod1BrickRecord): string {
-  return 'brick:' + String(record.turnStartSeq) + '-' + String(record.turnEndSeq)
+function backgroundBrickId(events: readonly SessionEvent[], record: Lod1BrickRecord): string {
+  // Natural turn identity wins even for legacy sidecars that may carry a
+  // stale commit-order cardId. Only turns without a start event fall back.
+  return lod1CardIdForTurn(events, record.turnStartSeq)
+    ?? normalizeCardId(record.cardId)
+    ?? ('brick:' + String(record.turnStartSeq) + '-' + String(record.turnEndSeq))
 }
 
 function parseBackgroundReference(raw: string): BackgroundReference | undefined {
@@ -1141,6 +1137,28 @@ function findBackgroundBrick(events: readonly SessionEvent[], reference: Backgro
   const span = turnSpansOf(events).find(item => item.turn === reference.turn)
   if (span === undefined) return undefined
   return bricks.find(record => record.turnStartSeq === span.startSeq)
+}
+
+function findBackgroundBrickByCardId(events: readonly SessionEvent[], cardId: string): Lod1BrickRecord | undefined {
+  const normalized = normalizeCardId(cardId)
+  if (normalized === undefined || !normalized.startsWith('L1-')) return undefined
+  return restoredLod1Bricks(events).find(record => backgroundBrickId(events, record) === normalized)
+}
+
+function backgroundArtifacts(events: readonly SessionEvent[], surfaceNodes: readonly number[]): ReturnType<typeof restoredLodArtifacts> {
+  const committed = new Set<string>()
+  for (const event of events) {
+    const source = ownFoldSourceOf(event)
+    const id = source === undefined || source.kind === 'ctxlod-segment' ? undefined : normalizeCardId(source.cardId)
+    if (id !== undefined) committed.add(id)
+  }
+  const surface = new Set(surfaceNodes.map(Number))
+  return restoredLodArtifacts(events).filter(artifact => {
+    const id = normalizeCardId(artifact.cardId)
+    if (id === undefined || committed.has(id)) return false
+    const parents = artifact.parentFoldSeqs ?? []
+    return parents.length > 0 && parents.every(seq => surface.has(Number(seq)))
+  })
 }
 
 function backgroundBrickView(events: readonly SessionEvent[], record: Lod1BrickRecord) {
@@ -1202,20 +1220,15 @@ function backgroundHintLines(events: readonly SessionEvent[], requestedId?: stri
   }
   for (const record of bricks) {
     const view = backgroundBrickView(events, record)
-    const id = backgroundBrickId(record)
+    const id = backgroundBrickId(events, record)
     lines.push('id="' + id + '" | turnStartSeq=' + String(record.turnStartSeq)
       + ' | summaryStatus=' + view.status
-      + ' | use ctx_recall(id="' + id + '") or ctx_recall(list=true)')
+      + ' | onScreen=false | use ctx_recall(id="' + id + '") or ctx_recall(list=true)')
   }
   return lines
 }
 
 function archiveUnavailableResult(events: readonly SessionEvent[], requestedId: string): RecallResult {
-  const hints = backgroundHintLines(events, requestedId)
-  const hasBackground = restoredLod1Bricks(events).some(record => !isBackgroundBrickCommitted(record, events))
-  if (hasBackground && /^L1-\d+$/i.test(requestedId)) {
-    return errorRecallResult('not_committed', 'archive id ' + requestedId + ' is not committed; ' + hints.join('; '))
-  }
   return errorRecallResult('not_found', 'archive id ' + requestedId + ' was not found in this session')
 }
 
@@ -1613,11 +1626,12 @@ async function runSelectedRecall(
   return assembleResult(body, eventsMeta, images, cursor, truncated, candidateSeqs[0] as number, includeList(include))
 }
 
-function archiveItems(events: readonly SessionEvent[]): RecallArchiveItem[] {
+function archiveItems(events: readonly SessionEvent[], surfaceNodes: readonly number[]): RecallArchiveItem[] {
   const items: RecallArchiveItem[] = []
   const turns = turnSpansOf(events)
   const summaries = restoredTurnSummaryEntries(events)
   const bricks = restoredLod1Bricks(events)
+  const committedIds = new Set<string>()
   for (const event of events) {
     const source = ownFoldSourceOf(event)
     if (source === undefined || source.kind === 'ctxlod-segment' || source.stage === 'in-turn-segment') continue
@@ -1628,50 +1642,49 @@ function archiveItems(events: readonly SessionEvent[]): RecallArchiveItem[] {
     const turnSpan = turns.find(span => span.startSeq <= seqStart && span.endSeq >= seqEnd)
     let summaryStatus: TurnSummaryStatus = 'not-needed'
     if (level === 1) {
-      if (source.hasTurnSummary === true) {
-        summaryStatus = 'ready'
-      } else if (selectTurnSummaryForRange(summaries, source.coveredMinSeq, source.coveredMaxSeq, spans) !== undefined) {
-        summaryStatus = 'ready'
-      } else {
-        const matchingBrick = bricks.find(brick =>
-          spansCover(spans, brick.sourceSpans) || spansCover(brick.sourceSpans, spans))
+      if (source.hasTurnSummary === true) summaryStatus = 'ready'
+      else if (selectTurnSummaryForRange(summaries, source.coveredMinSeq, source.coveredMaxSeq, spans) !== undefined) summaryStatus = 'ready'
+      else {
+        const matchingBrick = bricks.find(brick => spansCover(spans, brick.sourceSpans) || spansCover(brick.sourceSpans, spans))
         if (matchingBrick !== undefined) summaryStatus = backgroundBrickView(events, matchingBrick).status
       }
     }
+    const id = normalizeCardId(source.cardId)
+      ?? (level === 1 && turnSpan !== undefined ? lod1CardIdForTurn(events, turnSpan.startSeq) : undefined)
+      ?? ('archive@' + String(event.seq))
+    if (normalizeCardId(id) !== undefined) committedIds.add(normalizeCardId(id) as string)
     items.push({
-      id: source.cardId ?? ('archive@' + String(event.seq)),
-      kind: 'committed',
-      level,
-      committed: true,
-      onScreen: true,
+      id, kind: 'committed', level, committed: true, onScreen: true,
       ...(turnSpan === undefined ? {} : { turn: turnSpan.turn }),
-      seqStart,
-      seqEnd,
-      sourceSpans: spans,
-      summaryStatus,
-      eventSeq: Number(event.seq),
+      seqStart, seqEnd, sourceSpans: spans, summaryStatus, eventSeq: Number(event.seq),
     })
   }
   for (const record of bricks) {
     if (isBackgroundBrickCommitted(record, events)) continue
     const view = backgroundBrickView(events, record)
+    const id = backgroundBrickId(events, record)
+    if (committedIds.has(id)) continue
     const spans = normalizeSourceSpans(record.sourceSpans).map(([start, end]) => [start, end] as [number, number])
     const [seqStart, seqEnd] = minMaxOfSourceSpans(spans, record.turnStartSeq, record.turnEndSeq)
     const turnSpan = turns.find(span => span.startSeq === record.turnStartSeq)
       ?? turns.find(span => span.startSeq <= record.turnStartSeq && span.endSeq >= record.turnEndSeq)
     items.push({
-      id: backgroundBrickId(record),
-      kind: 'background',
-      level: 1,
-      committed: false,
-      onScreen: false,
+      id, kind: 'background', level: 1, committed: false, onScreen: false,
       ...(turnSpan === undefined ? {} : { turn: turnSpan.turn }),
-      turnStartSeq: record.turnStartSeq,
-      turnEndSeq: record.turnEndSeq,
-      seqStart,
-      seqEnd,
-      sourceSpans: spans,
-      summaryStatus: view.status,
+      turnStartSeq: record.turnStartSeq, turnEndSeq: record.turnEndSeq,
+      seqStart, seqEnd, sourceSpans: spans, summaryStatus: view.status,
+    })
+  }
+  for (const artifact of backgroundArtifacts(events, surfaceNodes)) {
+    const id = normalizeCardId(artifact.cardId)
+    if (id === undefined || committedIds.has(id)) continue
+    const spans = normalizeSourceSpans(artifact.sourceSpans).map(([start, end]) => [start, end] as [number, number])
+    const [seqStart, seqEnd] = minMaxOfSourceSpans(spans, 0, 0)
+    const turnSpan = turns.find(span => span.startSeq <= seqStart && span.endSeq >= seqEnd)
+    items.push({
+      id, kind: 'background', level: artifact.level, committed: false, onScreen: false,
+      ...(turnSpan === undefined ? {} : { turn: turnSpan.turn }),
+      seqStart, seqEnd, sourceSpans: spans, summaryStatus: 'not-needed',
     })
   }
   return items.sort((a, b) =>
@@ -1698,7 +1711,7 @@ function archiveListLine(item: RecallArchiveItem): string {
 
 async function executeListRecall(session: Session, rawArgs: RecallArgs): Promise<RecallResult> {
   const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
-  const items = archiveItems(events)
+  const items = archiveItems(events, [...session.surface.nodes].map(Number))
   const offset = resolveOffset(rawArgs.offset)
   const limit = rawArgs.limit === undefined ? MAX_SEQ_EVENTS : resolveLimit(rawArgs.limit)
   const page = items.slice(offset, offset + limit)
@@ -1730,14 +1743,18 @@ async function executeListRecall(session: Session, rawArgs: RecallArgs): Promise
 async function executeBackgroundRecall(session: Session, rawArgs: RecallArgs, record: Lod1BrickRecord): Promise<RecallResult> {
   const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
   const view = backgroundBrickView(events, record)
-  const id = backgroundBrickId(record)
+  const id = backgroundBrickId(events, record)
   const [seqStart, seqEnd] = minMaxOfSourceSpans(record.sourceSpans, record.turnStartSeq, record.turnEndSeq)
   const turnSpan = turnSpansOf(events).find(span => span.startSeq === record.turnStartSeq)
   const header = 'ctx_recall background LOD1\nid="' + id + '" | turn=' + String(turnSpan?.turn ?? '?')
     + ' | onScreen=false | summaryStatus=' + view.status
     + ' | turnSeq=' + String(record.turnStartSeq) + '-' + String(record.turnEndSeq)
     + ' | seqRange=' + String(seqStart) + '-' + String(seqEnd) + '\n'
-  const body = view.effectiveText
+  const legacyText = view.effectiveText
+  const headerLine = /^LOD1级归档，id：[^\r\n]*/.exec(legacyText)?.[0]
+  const body = headerLine !== undefined && /^L[1-9]\d*-[1-9]\d*$/.test(id) && headerLine.slice('LOD1级归档，id：'.length) !== id
+    ? withLod1CardId(legacyText, id)
+    : legacyText
   const offset = resolveOffset(rawArgs.offset)
   if (offset > body.length) {
     throw new ToolArgsError(['offset ' + String(offset) + ' exceeds background brick text length ' + String(body.length)])
@@ -1765,6 +1782,36 @@ async function executeBackgroundRecall(session: Session, rawArgs: RecallArgs, re
     images: [],
     text,
   }
+}
+
+async function executeBackgroundArtifactRecall(
+  session: Session,
+  rawArgs: RecallArgs,
+  artifact: ReturnType<typeof restoredLodArtifacts>[number],
+): Promise<RecallResult> {
+  const id = normalizeCardId(artifact.cardId)
+  if (id === undefined) throw new ToolArgsError(['background artifact has no official id'])
+  const body = artifact.text
+  const offset = resolveOffset(rawArgs.offset)
+  if (offset > body.length) throw new ToolArgsError(['offset ' + String(offset) + ' exceeds background artifact text length ' + String(body.length)])
+  const spans = normalizeSourceSpans(artifact.sourceSpans)
+  const [seqStart, seqEnd] = minMaxOfSourceSpans(spans, 0, 0)
+  const header = 'ctx_recall background LOD' + String(artifact.level) + '\nid="' + id
+    + '" | level=' + String(artifact.level) + ' | onScreen=false | summaryStatus=not-needed'
+    + ' | seqRange=' + String(seqStart) + '-' + String(seqEnd) + '\n'
+  if (offset === body.length) {
+    return { status: 'live', truncated: false, events: [], images: [],
+      text: PAGE_HEADER + header + '[offset ' + String(offset) + ' is at end of background artifact text; nothing left to page]\n' }
+  }
+  const footerReserve = 256
+  const budget = Math.max(1, MAX_PAGE_CHARS - PAGE_HEADER.length - header.length - footerReserve)
+  const slice = body.slice(offset, offset + budget)
+  const nextOffset = offset + slice.length < body.length ? offset + slice.length : undefined
+  const footer = nextOffset === undefined ? '' : '[truncated] nextOffset=' + String(nextOffset)
+    + ' (continue with ctx_recall(id="' + id + '", offset=' + String(nextOffset) + '))\n'
+  const text = PAGE_HEADER + header + slice + (slice.endsWith('\n') ? '' : '\n') + footer
+  if (text.length > MAX_PAGE_CHARS) throw new Error('ctx_recall internal error: background artifact page exceeds ' + String(MAX_PAGE_CHARS))
+  return { status: 'live', truncated: nextOffset !== undefined, ...(nextOffset === undefined ? {} : { nextOffset }), events: [], images: [], text }
 }
 
 async function executeArchiveRecall(session: Session, rawArgs: RecallArgs, cardId: string): Promise<RecallResult> {
@@ -1795,7 +1842,7 @@ async function executeArchiveRecall(session: Session, rawArgs: RecallArgs, cardI
     }
     return runSelectedRecall(session, seqs, rawArgs, {
       allowOffsetFirst: true,
-      ...(hint === undefined ? {} : { leadingNote: hint }),
+      leadingNote: '[ctxlod archive | id=' + cardId + ' | level=1 | onScreen=true]\n' + (hint ?? ''),
     })
   }
   const childSeqs: number[] = []
@@ -1807,7 +1854,10 @@ async function executeArchiveRecall(session: Session, rawArgs: RecallArgs, cardI
   if (childSeqs.length === 0) {
     throw new ToolArgsError(['archive id ' + cardId + ' has no structured parentFoldSeqs to drill down'])
   }
-  return runSelectedRecall(session, childSeqs, rawArgs, { allowOffsetFirst: true })
+  return runSelectedRecall(session, childSeqs, rawArgs, {
+    allowOffsetFirst: true,
+    leadingNote: '[ctxlod archive | id=' + cardId + ' | level=' + String(level) + ' | onScreen=true]\n',
+  })
 }
 
 /** Execute the recall logic against a live Session (separated for unit tests). */
@@ -1859,7 +1909,7 @@ export async function executeRecall(session: Session, rawArgs: RecallArgs): Prom
       return errorRecallResult('not_found', 'turn ' + String(rawArgs.turn) + ' has no background LOD1 brick in this session')
     }
     if (hasQuery) {
-      return executeQueryRecall(session, rawArgs, { id: backgroundBrickId(record), sourceSpans: record.sourceSpans })
+      return executeQueryRecall(session, rawArgs, { id: backgroundBrickId(events, record), sourceSpans: record.sourceSpans })
     }
     return executeBackgroundRecall(session, rawArgs, record)
   }
@@ -1882,7 +1932,7 @@ export async function executeRecall(session: Session, rawArgs: RecallArgs): Prom
         return errorRecallResult('not_found', 'background brick id ' + rawArgs.id + ' was not found in this session')
       }
       if (hasQuery) {
-        return executeQueryRecall(session, rawArgs, { id: backgroundBrickId(record), sourceSpans: record.sourceSpans })
+        return executeQueryRecall(session, rawArgs, { id: backgroundBrickId(events, record), sourceSpans: record.sourceSpans })
       }
       return executeBackgroundRecall(session, rawArgs, record)
     }
@@ -1891,7 +1941,25 @@ export async function executeRecall(session: Session, rawArgs: RecallArgs): Prom
     if (rawArgs.grep !== undefined) throw new ToolArgsError(['grep only applies to seq mode'])
     const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
     const target = findArchiveById(events, cardId)
-    if (target === undefined) return archiveUnavailableResult(events, cardId)
+    if (target === undefined) {
+      const background = findBackgroundBrickByCardId(events, cardId)
+      if (background !== undefined) {
+        if (hasQuery) {
+          return executeQueryRecall(session, rawArgs, { id: cardId, sourceSpans: background.sourceSpans })
+        }
+        return executeBackgroundRecall(session, rawArgs, background)
+      }
+      const requestedLevel = Number(cardId.slice(1, cardId.indexOf('-')))
+      if (requestedLevel >= 2) {
+        const artifact = backgroundArtifacts(events, [...session.surface.nodes].map(Number))
+          .find(item => normalizeCardId(item.cardId) === cardId)
+        if (artifact !== undefined) {
+          if (hasQuery) return executeQueryRecall(session, rawArgs, { id: cardId, sourceSpans: artifact.sourceSpans })
+          return executeBackgroundArtifactRecall(session, rawArgs, artifact)
+        }
+      }
+      return archiveUnavailableResult(events, cardId)
+    }
     if (hasQuery) {
       return executeQueryRecall(session, rawArgs, { id: cardId, sourceSpans: target.source.sourceSpans })
     }
@@ -2090,14 +2158,14 @@ export function createRecallTool(options: RecallToolOptions = {}) {
       '2. 关键词检索：ctx_recall(query="关键词") 搜索全会话原始日志事件，或 ctx_recall(id="L2-1", query="关键词") 仅在指定归档覆盖的原始范围内搜索；返回命中的 seq 与上下文片段，可用 offset / limit / nextOffset 续页。',
       '3. 媒体直达：ctx_recall(id="M-1") 直接返回对应原始图片块。',
       '4. 精确查原文：ctx_recall(seq="17") 或 ctx_recall(seq="10..30") 读取指定原始日志事件（含工具配对结果与图片），单 seq 支持 offset / grep 翻页。',
-      '5. 归档盘点与后台砖：已出现归档且需要核对时，ctx_recall(list=true) 可列出已上屏归档与尚未上屏的后台 LOD1 砖（附实时 summaryStatus）；后台砖用 ctx_recall(id="brick:<turnStartSeq>-<turnEndSeq>") 或 ctx_recall(turn=1) 直接取回，已就绪的摘要会合并进完整有效内容。',
+      '5. 归档盘点与后台预烤：已出现归档且需要核对时，ctx_recall(list=true) 可列出已上屏归档与尚未上屏的正式编号后台记录（L1-N 的实时 summaryStatus，以及预烤 L2-N 等 artifact）。后台 LOD1 可直接用 ctx_recall(id="L1-N") 取回；已就绪的摘要会合并进完整有效内容。旧 brick:/turn 入口仅作兼容。',
     ].join('\n'),
     host: 'independent',
     isConcurrencySafe: () => true,
     parameters: {
       id: {
         type: 'string',
-        description: 'Archive id such as L1-3, L2-1, L3-1, media id M-1, or a stable uncommitted brick key brick:<turnStartSeq>-<turnEndSeq> (also turn:<n>). Case-insensitive. LOD2+ returns its direct child cards; committed LOD1 returns its covered raw events; M-n returns the real image; a brick key returns the full effective background LOD1 text.',
+        description: 'Official archive id such as L1-3, L2-1, L3-1, or media id M-1. Case-insensitive. An on-screen LOD2+ returns its direct child cards and an on-screen LOD1 returns its covered raw events. Before on-screen: a turn-bound LOD1 brick returns its full effective LOD1 text (attached ready summary; real-time summaryStatus in the header), and a prebaked L2+ artifact returns its frozen artifact text. Old brick:<turnStartSeq>-<turnEndSeq> and turn:<n> are compatibility aliases for background LOD1 only.',
       },
       query: {
         type: 'string',
@@ -2126,7 +2194,7 @@ export function createRecallTool(options: RecallToolOptions = {}) {
       },
       list: {
         type: 'boolean',
-        description: 'When true, list committed archives (L1-1, L2-1, ...) and uncommitted background bricks with coverage, turn, on-screen flag, and real-time summaryStatus (not-needed/pending/ready/failed). Use only after an archive has appeared and inventory is actually needed.',
+        description: 'When true, list committed archives and uncommitted records under their official ids: on-screen items, background LOD1 bricks, and prebaked L2+ artifacts, with coverage, turn where available, onScreen flag, and real-time LOD1 summaryStatus (not-needed/pending/ready/failed). Use only after an archive has appeared and inventory is actually needed.',
       },
       turn: {
         type: 'integer',

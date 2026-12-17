@@ -13,6 +13,7 @@ import type { LlmRuntime, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionMessageProjection } from '@deepseek-ai/dsh-session'
 import { foldSurface } from '@deepseek-ai/dsh-session-store'
 import { normalizeSourceSpans, ownFoldSourceOf, planFoldSpan, surfaceNodeBelongsToTurn } from '../core/spans.js'
+import { indexTurns, lod1CardIdForTurn, turnOpenAt } from '../core/turn-index.js'
 import { rawEventText, renderLod1Card } from '../core/lod1.js'
 import { estimateTokens } from '../core/tokens.js'
 import {
@@ -73,6 +74,8 @@ export interface Lod1BrickSource {
   list(session: Session, events: readonly SessionEvent[]): readonly Lod1BrickView[]
   /** Ready intra-turn segment bricks for the currently open turn, not yet on surface. */
   listReadySegments?(session: Session, events: readonly SessionEvent[]): readonly Lod1SegmentReplacement[]
+  /** Mechanically backfill closed turns that have no formal or background brick yet. */
+  replenishClosedTurns?(session: Session, events?: readonly SessionEvent[]): Promise<boolean>
 }
 
 export interface TurnSummarizerOptions {
@@ -223,11 +226,9 @@ function openTurnAt(events: readonly SessionEvent[], endSeq: number): { startSeq
 }
 
 function isTurnOpen(events: readonly SessionEvent[], turnStartSeq: number): boolean {
-  if (events[turnStartSeq]?.type !== 'turn/start') return false
-  for (let seq = turnStartSeq + 1; seq < events.length; seq += 1) {
-    if (events[seq]?.type === 'turn/end') return false
-  }
-  return true
+  // A newer turn/start proves the previous turn was cut off (power loss or
+  // forced kill), even when no turn/end was ever persisted.
+  return turnOpenAt(events, turnStartSeq)
 }
 
 function findTurnUserSeq(events: readonly SessionEvent[], startSeq: number, endSeq: number): number | undefined {
@@ -568,12 +569,15 @@ export class TurnSummarizer implements Lod1BrickSource {
       const key = turnKey(record.turnStartSeq, record.turnEndSeq)
       let brick = state.bricks.get(key)
       if (brick === undefined) {
-        // A legacy pending brick from an abnormal (non-completed) turn must
-        // never restart a background summary after restore.
-        const status = record.turnSummaryStatus === 'pending'
-          && !turnEndCompletedAt(events, record.turnEndSeq)
-          ? 'failed'
-          : record.turnSummaryStatus
+        const completed = turnEndCompletedAt(events, record.turnEndSeq)
+        // A fresh process has no live job for a persisted pending marker.
+        // Completed turns are legal restartable summary work; interrupted or
+        // errored turns never spend a summary request and fall back to their
+        // durable mechanical brick. A persisted failed state gets one fresh
+        // process-local retry budget after restart.
+        let status: TurnSummaryStatus = record.turnSummaryStatus
+        if (!completed) status = 'failed'
+        else if (status === 'failed' && record.needsTurnSummary) status = 'pending'
         brick = { record, status }
         state.bricks.set(key, brick)
       }
@@ -586,7 +590,16 @@ export class TurnSummarizer implements Lod1BrickSource {
     }
     for (const record of restoredTurnSegments(events)) {
       const key = segmentKey(record.turnStartSeq, record.segmentStartSeq, record.segmentEndSeq)
-      if (!state.segments.has(key)) state.segments.set(key, { record })
+      if (!state.segments.has(key)) {
+        // There can be no in-memory worker for a record first discovered from
+        // disk. A pending segment is therefore a dead lock from a prior
+        // process: invalidate it. An open super-turn may create a fresh
+        // segment on its next step/end; closed turns are covered by backfill.
+        const cleaned = record.status === 'pending'
+          ? { ...record, status: 'failed' as const }
+          : record
+        state.segments.set(key, { record: cleaned })
+      }
     }
   }
 
@@ -596,6 +609,89 @@ export class TurnSummarizer implements Lod1BrickSource {
       .sort((a, b) =>
         a.record.segmentStartSeq - b.record.segmentStartSeq
         || a.record.segmentEndSeq - b.record.segmentEndSeq)
+  }
+
+  /**
+   * Pre-step mechanical backfill for every closed turn that has neither a
+   * formal fold nor a per-turn brick. This path performs no LLM work and no
+   * summary scheduling; it is the crash-safe invariants floor, not a baker.
+   */
+  async replenishClosedTurns(session: Session, suppliedEvents?: readonly SessionEvent[]): Promise<boolean> {
+    if (this.disposed || !this.guard.isManaged(session)) return false
+    const id = String(session.id)
+    const hadPendingHandler = this.eventChains.has(id)
+    const previous = this.eventChains.get(id) ?? Promise.resolve()
+    let changed = false
+    const next = previous.then(async () => {
+      if (this.disposed) return
+      // Reuse the orchestrator's just-read snapshot when no event handler can
+      // have appended behind it. Otherwise serialize, then read fresh.
+      const events = suppliedEvents !== undefined && !hadPendingHandler
+        ? suppliedEvents
+        : await session.readEvents()
+      // A queued turn/end handler may have appended a brick while we waited.
+      // Tell the orchestrator to refresh its pre-backfill snapshot in that case.
+      if (suppliedEvents !== undefined && events.length !== suppliedEvents.length) changed = true
+      if (this.disposed) return
+      const state = this.stateOf(id)
+      this.mergePersisted(state, events)
+      const surface = foldSurface(events, this.projections()).nodes.map(Number)
+      for (const turn of indexTurns(events)) {
+        if (!turn.closed) continue
+        const key = turnKey(turn.startSeq, turn.endSeq)
+        if (state.bricks.has(key)) continue
+        const surfaceNodes = turnSurfaceNodes(events, surface, turn.startSeq, turn.endSeq)
+        if (surfaceNodes.length === 0) continue
+        const cardId = lod1CardIdForTurn(events, turn.startSeq)
+        if (cardId === undefined) continue
+        let plan
+        try {
+          plan = planFoldSpan({ events, surfaceNodes }, 0, surfaceNodes.length - 1)
+        } catch (error: unknown) {
+          this.warn('closed-turn mechanical backfill could not plan turn ' + String(turn.startSeq) + ': ' + errorMessage(error))
+          continue
+        }
+        const card = renderLod1Card({ events, plan, configHash: this.configHash, cardId })
+        if (card.source.kind === 'ctxlod-segment') continue
+        const measurement = measureTurnNonBodyTokens(events, turn.startSeq, turn.endSeq)
+        const record: Lod1BrickRecord = {
+          schemaVersion: 1,
+          turnStartSeq: turn.startSeq,
+          turnEndSeq: turn.endSeq,
+          lastAssistantSeq: lastAssistantSeq(events, turn.startSeq, turn.endSeq),
+          nonBodyTokens: measurement.nonBodyTokens,
+          cardTokens: card.source.cardTokens,
+          rawTokens: card.source.rawTokens,
+          // Backfill is deliberately mechanical and never calls the summarizer.
+          needsTurnSummary: false,
+          turnSummaryStatus: 'not-needed',
+          contentHash: sha256Text(card.text),
+          text: card.text,
+          sourceSpans: normalizeSourceSpans(card.source.sourceSpans).map(span => [span[0], span[1]] as [number, number]),
+          configHash: this.configHash,
+          cardId,
+          mediaRefs: card.source.mediaRefs ?? [],
+          skills: card.source.skills ?? [],
+          files: card.source.files ?? [],
+        }
+        try {
+          await safeAppendLodRecord(session, LOD1_BRICK_RECORD_TYPE, record, this.appendRecord)
+        } catch (error: unknown) {
+          this.warn('could not persist mechanical closed-turn brick ' + key + ': ' + errorMessage(error))
+          continue
+        }
+        if (this.disposed) return
+        state.bricks.set(key, { record, status: 'not-needed' })
+        changed = true
+      }
+    }).catch((error: unknown) => {
+      this.warn('closed-turn mechanical backfill failed: ' + errorMessage(error))
+    }).finally(() => {
+      if (this.eventChains.get(id) === next) this.eventChains.delete(id)
+    })
+    this.eventChains.set(id, next)
+    await next
+    return changed
   }
 
   /**
@@ -760,7 +856,9 @@ export class TurnSummarizer implements Lod1BrickSource {
       const surfaceNodes = turnSurfaceNodes(events, surface.nodes.map(Number), range.startSeq, range.endSeq)
       if (surfaceNodes.length === 0) return
       const plan = planFoldSpan({ events, surfaceNodes }, 0, surfaceNodes.length - 1)
-      const card = renderLod1Card({ events, plan, configHash: this.configHash, cardId: null })
+      const cardId = lod1CardIdForTurn(events, range.startSeq)
+      if (cardId === undefined) throw new Error('turn closure has no canonical natural ordinal')
+      const card = renderLod1Card({ events, plan, configHash: this.configHash, cardId })
       const measurement = measureTurnNonBodyTokens(events, range.startSeq, range.endSeq)
       const needsTurnSummary = measurement.nonBodyTokens > this.thresholdTokens
       const record: Lod1BrickRecord = {
@@ -777,8 +875,7 @@ export class TurnSummarizer implements Lod1BrickSource {
         text: card.text,
         sourceSpans: normalizeSourceSpans(card.source.sourceSpans).map(span => [span[0], span[1]] as [number, number]),
         configHash: this.configHash,
-        // A background brick is deliberately unnumbered: L1-N is allocated
-        // from the committed surface order only at atomic fold time.
+        cardId,
         mediaRefs: card.source.mediaRefs ?? [],
         skills: card.source.skills ?? [],
         files: card.source.files ?? [],
@@ -844,7 +941,9 @@ export class TurnSummarizer implements Lod1BrickSource {
     const surfaceNodes = turnSurfaceNodes(events, surface.nodes.map(Number), range.startSeq, range.endSeq)
     if (surfaceNodes.length === 0) return
     const plan = planFoldSpan({ events, surfaceNodes }, 0, surfaceNodes.length - 1)
-    const card = renderLod1Card({ events, plan, configHash: this.configHash, cardId: null })
+    const cardId = lod1CardIdForTurn(events, range.startSeq)
+    if (cardId === undefined) throw new Error('super-turn closure has no canonical natural ordinal')
+    const card = renderLod1Card({ events, plan, configHash: this.configHash, cardId })
     if (card.source.kind === 'ctxlod-segment') throw new Error('super-turn closure requires a formal LOD1 render')
     const source = card.source
     const measurement = measureTurnNonBodyTokens(events, range.startSeq, range.endSeq)
@@ -862,7 +961,7 @@ export class TurnSummarizer implements Lod1BrickSource {
       text: card.text,
       sourceSpans: normalizeSourceSpans(source.sourceSpans).map(span => [span[0], span[1]] as [number, number]),
       configHash: this.configHash,
-      // Unnumbered brick; final L1-N is stamped during surface commit.
+      cardId,
       mediaRefs: source.mediaRefs ?? [],
       skills: source.skills ?? [],
       files: source.files ?? [],
@@ -1147,6 +1246,16 @@ export class TurnSummarizer implements Lod1BrickSource {
             job.brick.status = 'failed'
             this.warn('turn summary failed for ' + job.key + ' after ' + String(job.attempts)
               + ' attempt(s): ' + errorMessage(error))
+            // Persist the terminal fallback so ctx_recall/list report the true
+            // status. A fresh process reclassifies this completed-turn record
+            // as retryable work while this process immediately releases L1.
+            try {
+              const failed: Lod1BrickRecord = { ...job.brick.record, turnSummaryStatus: 'failed' }
+              await safeAppendLodRecord(job.session, LOD1_BRICK_RECORD_TYPE, failed, this.appendRecord)
+              if (job.brick.record.turnSummaryStatus === 'failed') job.brick.record = failed
+            } catch (persistError: unknown) {
+              this.warn('could not persist failed turn-summary state: ' + errorMessage(persistError))
+            }
           } else {
             job.segment.record = { ...job.segment.record, status: 'failed' }
             this.warn('turn segment summary failed for ' + job.key + ' after ' + String(job.attempts)
