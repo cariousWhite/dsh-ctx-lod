@@ -6,10 +6,13 @@
  *   LOD1: prebake 75k  / replace 100k
  *   LOD2+: prebake 35k / replace 50k per layer
  *
- * Reaching P_k selects the leftmost contiguous same-level cards until the
- * selection crosses P_k (at least two cards unless a single card alone is
- * large enough) and emits one deterministic pre-bake request. Reaching M_k
- * atomically promotes exactly that pre-baked k+1 brick. No layer may borrow
+ * Reaching P_k groups same-level cards across transparent system/retry nodes,
+ * selects a leftmost substantial island until the selection crosses P_k (at
+ * least two cards unless a single card alone is large enough) and emits one
+ * deterministic pre-bake request. Non-system barriers split islands; tiny
+ * fragments are skipped for a later substantial island, with a pressure
+ * fallback past M_k. Reaching M_k promotes exactly that pre-baked k+1 brick.
+ * No layer may borrow
  * tokens from another layer. The only global fallback is the 85% physical
  * emergency ceiling, which permits mechanical LOD1 folding of raw turns.
  */
@@ -43,6 +46,10 @@ export interface SolverBlock {
   readonly interim?: boolean
   /** True after coalescing a logical turn that contains interim segments. */
   readonly containsInterim?: boolean
+  /** An actual `system/message` surface node; transparent to formal layer grouping. */
+  readonly systemMessage?: boolean
+  /** An empty retry-control user message; transparent and safely swallowed by a fold. */
+  readonly retryMarker?: boolean
 }
 
 export interface Lod1Measurement {
@@ -138,6 +145,8 @@ export interface SolverAction {
   readonly replacementTokens: number
   readonly sourceSpans: readonly Span[]
   readonly parentFoldSeqs?: readonly number[]
+  /** System messages crossed by this contiguous higher-LOD replacement range. */
+  readonly interveningSystemSeqs?: readonly number[]
   readonly artifact?: LodArtifact
   /** Prebuilt per-turn brick for a raw-to-LOD1 fold, when one exists. */
   readonly lod1Brick?: SolverLod1Brick
@@ -154,6 +163,8 @@ export interface PrebakeRequest {
   readonly endIndex: number
   readonly sourceSpans: readonly Span[]
   readonly parentFoldSeqs: readonly number[]
+  /** System messages crossed while selecting this layer prefix. */
+  readonly interveningSystemSeqs?: readonly number[]
   /** Parent card ids for diagnostics/status; falls back to seq labels when unknown. */
   readonly parentCardIds?: readonly string[]
   readonly windowTokens: number
@@ -243,16 +254,10 @@ function normalizeSpanInput(raw: unknown): Span[] {
 
 function unionBlockSpans(blocks: readonly SolverBlock[], startBlock: number, endBlock: number): Span[] {
   return normalizeSourceSpans(
-    blocks.slice(startBlock, endBlock + 1).flatMap(block => block.sourceSpans),
+    blocks.slice(startBlock, endBlock + 1)
+      .filter(block => !isTransparentSurfaceBlock(block))
+      .flatMap(block => block.sourceSpans),
   )
-}
-
-function blockTokens(input: SolverInput, startIndex: number, endIndex: number): number {
-  let total = 0
-  for (let index = startIndex; index <= endIndex; index += 1) {
-    total += input.nodeTokens[index] ?? 0
-  }
-  return total
 }
 
 function singleHotRecompute(
@@ -302,6 +307,30 @@ function isPinned(block: SolverBlock): boolean {
   return block.protected || block.zoomHeat >= 2
 }
 
+/** System messages and empty retry controls never contribute layer quota or parents. */
+function isTransparentSurfaceBlock(block: SolverBlock): boolean {
+  return block.kind === 'opaque' && (block.systemMessage === true || block.retryMarker === true)
+}
+
+function isFormalLayerCard(block: SolverBlock, level: number): boolean {
+  return block.kind === 'artifact' && block.level === level && block.interim !== true
+}
+
+function interveningSystemSeqs(blocks: readonly SolverBlock[], startBlock: number, endBlock: number): number[] {
+  const seqs: number[] = []
+  for (let index = startBlock; index <= endBlock; index += 1) {
+    const block = blocks[index]
+    if (block?.kind !== 'opaque' || block.systemMessage !== true) continue
+    const seq = block.sourceSpans[0]?.[0]
+    if (Number.isSafeInteger(seq)) seqs.push(seq as number)
+    else {
+      const fallback = /^opaque:\d+:(\d+)$/.exec(block.id)
+      if (fallback !== null) seqs.push(Number(fallback[1]))
+    }
+  }
+  return seqs
+}
+
 function collectCandidates(input: SolverInput, blocks: readonly SolverBlock[]): ArtifactCandidate[] {
   const byFoldSeq = new Map<number, number>()
   for (let index = 0; index < blocks.length; index += 1) {
@@ -328,20 +357,25 @@ function collectCandidates(input: SolverInput, blocks: readonly SolverBlock[]): 
     indices.sort((a, b) => a - b)
     const startBlock = indices[0] as number
     const endBlock = indices[indices.length - 1] as number
-    if (indices.some((value, offset) => value !== startBlock + offset)) continue
-    if (endBlock - startBlock + 1 !== blocks.slice(startBlock, endBlock + 1).length) continue
     const covered = blocks.slice(startBlock, endBlock + 1)
-    if (covered.some(block => block.kind !== 'artifact' || block.level !== artifact.level - 1 || block.foldSeq === undefined)) {
+    if (covered.some(block => !isTransparentSurfaceBlock(block)
+      && (block.kind !== 'artifact' || block.level !== artifact.level - 1 || block.foldSeq === undefined))) {
       continue
     }
-    const actualParents = sortedUnique(covered.map(block => block.foldSeq as number))
+    const actualParents = sortedUnique(covered
+      .filter(block => !isTransparentSurfaceBlock(block))
+      .map(block => block.foldSeq as number))
     if (!sameNumbers(actualParents, parents)) continue
     const spans = unionBlockSpans(blocks, startBlock, endBlock)
     if (!spansEqual(spans, normalizeSpanInput(artifact.sourceSpans))) continue
     const startIndex = (blocks[startBlock] as SolverBlock).startIndex
     const endIndex = (blocks[endBlock] as SolverBlock).endIndex
-    // A ready brick that would grow its target is not consumable coverage.
-    if (artifact.cardTokens >= blockTokens(input, startIndex, endIndex)) continue
+    // System/retry barriers are retained (settled or merged), so they cannot
+    // subsidize a brick that is more expensive than the parent cards alone.
+    const parentTokens = covered
+      .filter(block => !isTransparentSurfaceBlock(block))
+      .reduce((sum, block) => sum + block.currentTokens, 0)
+    if (artifact.cardTokens >= parentTokens) continue
     candidates.push({ artifact, startBlock, endBlock, sourceSpans: spans, parentFoldSeqs: parents })
   }
   candidates.sort((a, b) =>
@@ -363,16 +397,19 @@ function makePrebakeRequest(
 ): PrebakeRequest {
   const selected = blocks.slice(startBlock, endBlock + 1)
   const spans = unionBlockSpans(blocks, startBlock, endBlock)
-  const parents = selected.map(block => block.foldSeq as number)
-  const parentCardIds = selected.map(block => block.cardId ?? ('seq:' + String(block.foldSeq)))
+  const cards = selected.filter(block => isFormalLayerCard(block, targetLevel - 1))
+  const parents = cards.map(block => block.foldSeq as number)
+  const parentCardIds = cards.map(block => block.cardId ?? ('seq:' + String(block.foldSeq)))
+  const systems = interveningSystemSeqs(blocks, startBlock, endBlock)
   return {
     key: input.sessionId + '|' + String(targetLevel) + '|' + spansText(spans) + '|' + parents.join(','),
     sessionId: input.sessionId,
     targetLevel,
-    startIndex: selected[0]?.startIndex ?? 0,
-    endIndex: selected[selected.length - 1]?.endIndex ?? 0,
+    startIndex: blocks[startBlock]?.startIndex ?? 0,
+    endIndex: blocks[endBlock]?.endIndex ?? 0,
     sourceSpans: spans,
     parentFoldSeqs: parents,
+    ...(systems.length === 0 ? {} : { interveningSystemSeqs: systems }),
     parentCardIds,
     windowTokens,
     targetTokens,
@@ -403,9 +440,12 @@ function findReadyPrefix(
     let total = 0
     for (let index = firstIndex; index <= candidate.endBlock; index += 1) {
       const block = blocks[index]
-      if (block === undefined || !eligible(block)) return false
+      if (block === undefined) return false
+      if (isTransparentSurfaceBlock(block)) continue
+      if (!eligible(block)) return false
       total += block.currentTokens
     }
+    if (blocks[candidate.endBlock] === undefined || !eligible(blocks[candidate.endBlock] as SolverBlock)) return false
     return total >= minimumTokens && candidate.artifact.cardTokens < total
   })
   found.sort((a, b) => a.endBlock - b.endBlock || a.artifact.id.localeCompare(b.artifact.id))
@@ -431,9 +471,11 @@ function hasActiveLeftmostPrebake(
     let total = 0
     let valid = true
     const seen = new Set<number>()
+    let cursor = firstIndex
     for (let offset = 0; offset < task.parentFoldSeqs.length; offset += 1) {
       const seq = task.parentFoldSeqs[offset] as number
-      const block = blocks[firstIndex + offset]
+      while (cursor < blocks.length && isTransparentSurfaceBlock(blocks[cursor] as SolverBlock)) cursor += 1
+      const block = blocks[cursor]
       if (
         block === undefined
         || block.kind !== 'artifact'
@@ -448,6 +490,7 @@ function hasActiveLeftmostPrebake(
       }
       seen.add(seq)
       total += block.currentTokens
+      cursor += 1
     }
     if (valid && total >= minimumTokens) return true
   }
@@ -457,8 +500,10 @@ function hasActiveLeftmostPrebake(
 function pushPromotion(prepared: PreparedSolve, candidate: ArtifactCandidate, actions: SolverAction[]): void {
   const { input, blocks, lastCachedIdx } = prepared
   const selectedBlocks = blocks.slice(candidate.startBlock, candidate.endBlock + 1)
-  const startIndex = (selectedBlocks[0] as SolverBlock).startIndex
-  const endIndex = (selectedBlocks[selectedBlocks.length - 1] as SolverBlock).endIndex
+  const cards = selectedBlocks.filter(block => !isTransparentSurfaceBlock(block))
+  const startIndex = (blocks[candidate.startBlock] as SolverBlock).startIndex
+  const endIndex = (blocks[candidate.endBlock] as SolverBlock).endIndex
+  const systems = interveningSystemSeqs(blocks, candidate.startBlock, candidate.endBlock)
   actions.push({
     kind: 'promote-artifact',
     startIndex,
@@ -466,9 +511,10 @@ function pushPromotion(prepared: PreparedSolve, candidate: ArtifactCandidate, ac
     targetLevel: candidate.artifact.level,
     replacementTokens: candidate.artifact.cardTokens,
     sourceSpans: candidate.sourceSpans,
-    parentFoldSeqs: selectedBlocks.map(block => block.foldSeq as number),
+    parentFoldSeqs: cards.map(block => block.foldSeq as number),
+    ...(systems.length === 0 ? {} : { interveningSystemSeqs: systems }),
     artifact: candidate.artifact,
-    rawTokens: selectedBlocks.reduce((sum, block) => sum + block.rawTokens, 0),
+    rawTokens: cards.reduce((sum, block) => sum + block.rawTokens, 0),
     recomputedHotTokens: singleHotRecompute(
       startIndex, endIndex, candidate.artifact.cardTokens, lastCachedIdx, input.nodeTokens,
     ),
@@ -751,162 +797,152 @@ function evaluateLevel0(
   }
 }
 
+interface LayerIsland {
+  readonly startBlock: number
+  readonly endBlock: number
+  readonly cards: readonly SolverBlock[]
+  readonly tokens: number
+  readonly sealed: boolean
+}
+
+/** Group same-level cards into islands separated only by hard, non-system barriers. */
+function collectLayerIslands(blocks: readonly SolverBlock[], level: number): LayerIsland[] {
+  const islands: LayerIsland[] = []
+  let startBlock = -1
+  let lastBlock = -1
+  let cards: SolverBlock[] = []
+  let tokens = 0
+  const close = (sealed: boolean): void => {
+    if (startBlock < 0) return
+    islands.push({ startBlock, endBlock: lastBlock, cards, tokens, sealed })
+    startBlock = -1
+    lastBlock = -1
+    cards = []
+    tokens = 0
+  }
+  for (let index = 0; index < blocks.length; index += 1) {
+    const block = blocks[index] as SolverBlock
+    if (isTransparentSurfaceBlock(block)) continue
+    if (isFormalLayerCard(block, level) && !isPinned(block)) {
+      if (startBlock < 0) startBlock = index
+      cards.push(block)
+      lastBlock = index
+      tokens += block.currentTokens
+      continue
+    }
+    close(true)
+  }
+  close(false)
+  return islands
+}
+
+interface IslandSelection {
+  readonly startBlock: number
+  readonly endBlock: number
+  readonly tokens: number
+}
+
+function selectIslandPrefix(
+  blocks: readonly SolverBlock[],
+  island: LayerIsland,
+  prebakeTokens: number,
+): IslandSelection {
+  let tokens = 0
+  let count = 0
+  for (let index = island.startBlock; index <= island.endBlock; index += 1) {
+    const block = blocks[index] as SolverBlock
+    if (isTransparentSurfaceBlock(block)) continue
+    tokens += block.currentTokens
+    count += 1
+    if (count >= 2 && tokens >= prebakeTokens) return { startBlock: island.startBlock, endBlock: index, tokens }
+  }
+  return { startBlock: island.startBlock, endBlock: island.endBlock, tokens: island.tokens }
+}
+
+/**
+ * Shared formal-layer evaluator (L1→L2 and L2+→higher). System messages and
+ * empty retry controls are transparent to grouping; all other non-card nodes
+ * split hard islands. Tiny islands (<40% Pk) are skipped while searching for
+ * a substantial island; if every island is fragmented and the whole layer has
+ * crossed Mk, the leftmost multi-card island is compacted as a bounded fallback.
+ */
+function evaluateFormalLayer(
+  prepared: PreparedSolve,
+  level: number,
+  actions: SolverAction[],
+  prebakeRequests: PrebakeRequest[],
+): void {
+  const { input, blocks, rules, layerTokens, lod1SegmentTokens, candidates } = prepared
+  const thresholds = layerThresholds(rules, level)
+  const formalTokens = layerTokens.get(level) ?? 0
+  const replacePressure = formalTokens + (level === 1 ? lod1SegmentTokens : 0)
+  const toleranceFloor = thresholds.prebake * SOLVER_PREFIX_TOLERANCE_RATIO
+  const tinyFloor = thresholds.prebake * 0.40
+  if (formalTokens < toleranceFloor) return
+  const islands = collectLayerIslands(blocks, level)
+  if (islands.length === 0) return
+  const isAvailablePrefix = (block: SolverBlock): boolean => isFormalLayerCard(block, level) && !isPinned(block)
+  const promoteOrRequest = (selection: IslandSelection, pressureReason: boolean): void => {
+    const candidate = candidates.find(item =>
+      item.startBlock === selection.startBlock
+      && item.endBlock === selection.endBlock
+      && item.artifact.level === level + 1)
+    if (candidate !== undefined) {
+      if (replacePressure >= thresholds.replace) pushPromotion(prepared, candidate, actions)
+      return
+    }
+    prebakeRequests.push(makePrebakeRequest(
+      input,
+      blocks,
+      selection.startBlock,
+      selection.endBlock,
+      level + 1,
+      selection.tokens,
+      pressureReason || replacePressure >= thresholds.replace ? 'pressure' : 'brick-target',
+      thresholds.prebake,
+    ))
+  }
+  for (const island of islands) {
+    const readyPrefix = findReadyPrefix(candidates, blocks, island.startBlock, level + 1, isAvailablePrefix, toleranceFloor)
+    if (readyPrefix !== undefined) {
+      if (replacePressure >= thresholds.replace) pushPromotion(prepared, readyPrefix, actions)
+      return
+    }
+  }
+  // New bakes (including sealed/fragment fallbacks) still require the whole
+  // formal layer to cross Pk. The tolerance floor only preserves already-paid
+  // ready/active prefixes across calibration drift.
+  if (formalTokens < thresholds.prebake) return
+  for (const island of islands) {
+    if (island.tokens < tinyFloor) continue
+    if (hasActiveLeftmostPrebake(blocks, island.startBlock, level + 1, toleranceFloor, input.activePrebakes)) return
+    const selection = selectIslandPrefix(blocks, island, thresholds.prebake)
+    if (selection.tokens < thresholds.prebake
+      && !(island.sealed && island.tokens >= toleranceFloor)) continue
+    promoteOrRequest(selection, false)
+    return
+  }
+  if (replacePressure < thresholds.replace) return
+  const fallback = islands.find(island => island.cards.length >= 2)
+  if (fallback === undefined) return
+  promoteOrRequest({ startBlock: fallback.startBlock, endBlock: fallback.endBlock, tokens: fallback.tokens }, true)
+}
+
 function evaluateLevel1(
   prepared: PreparedSolve,
   actions: SolverAction[],
   prebakeRequests: PrebakeRequest[],
 ): void {
-  const {
-    input, blocks, rules, lastCachedIdx, layerTokens,
-    lod1SegmentTokens, candidates,
-  } = prepared
-  const thresholds = layerThresholds(rules, 1)
-  const formalTokens = layerTokens.get(1) ?? 0
-  const replacePressure = formalTokens + lod1SegmentTokens
-  const toleranceFloor = thresholds.prebake * SOLVER_PREFIX_TOLERANCE_RATIO
-  // Pre-bake and parent selection need the formal LOD1 bucket to cross P1.
-  // Segment pressure alone can only trigger replacement of an already-picked
-  // formal prefix whose L2 brick is ready.
-  if (formalTokens < toleranceFloor) return
-  const isFormalLod1 = (block: SolverBlock): boolean =>
-    block.kind === 'artifact' && block.level === 1 && block.interim !== true
-  let firstIndex = -1
-  for (let index = 0; index < blocks.length; index += 1) {
-    const block = blocks[index] as SolverBlock
-    if (isFormalLod1(block)) { firstIndex = index; break }
-  }
-  if (firstIndex < 0) return
-  const firstBlock = blocks[firstIndex] as SolverBlock
-  if (isPinned(firstBlock)) return
-  const isAvailablePrefix = (block: SolverBlock): boolean => isFormalLod1(block) && !isPinned(block)
-  // Check a legal ready prefix before widening the preferred window to two
-  // cards. In particular, a single oversized L1 may already have its own L2.
-  // A legal already-baked leftmost prefix at >= 70% of P1 is consumed even if
-  // a small downward k recalibration moved its current price below P1.
-  const readyPrefix = findReadyPrefix(candidates, blocks, firstIndex, 2, isAvailablePrefix, toleranceFloor)
-  if (readyPrefix !== undefined) {
-    if (replacePressure >= thresholds.replace) pushPromotion(prepared, readyPrefix, actions)
-    return
-  }
-  // New bakes still require the real P1 line.
-  if (formalTokens < thresholds.prebake) return
-  // An in-flight/waiting legal leftmost prefix task must never be superseded
-  // by a wider conflicting request merely because k drifted down.
-  if (hasActiveLeftmostPrebake(blocks, firstIndex, 2, toleranceFloor, input.activePrebakes)) return
-  const selected: SolverBlock[] = []
-  let selectedTokens = 0
-  let cursor = firstIndex
-  while (cursor < blocks.length) {
-    const block = blocks[cursor] as SolverBlock
-    if (!isFormalLod1(block) || isPinned(block)) break
-    selected.push(block)
-    selectedTokens += block.currentTokens
-    cursor += 1
-    if (selected.length >= 2 && selectedTokens >= thresholds.prebake) break
-  }
-  if (selected.length === 0) return
-  // A permanent non-L1 surface node (for example the replacement system
-  // message appended on restart, or a retry notice) seals this run: later L1
-  // cards can never join it. Once the *whole* formal layer has crossed P1,
-  // allow that already-substantial sealed prefix to bake. Keep the tolerance
-  // floor so a tiny one-off card before a barrier is not turned into a wasteful
-  // L2 summary. Unsealed runs still must reach the real P1 line themselves.
-  const sealedRun = cursor < blocks.length
-  if (selectedTokens < thresholds.prebake
-    && !(sealedRun && selectedTokens >= toleranceFloor)) return
-  const startBlock = firstIndex
-  const endBlock = cursor - 1
-  const candidate = candidates.find(item =>
-    item.startBlock === startBlock
-    && item.endBlock === endBlock
-    && item.artifact.level === 2)
-  if (candidate !== undefined) {
-    if (replacePressure >= thresholds.replace) {
-      pushPromotion(prepared, candidate, actions)
-    }
-    return
-  }
-  prebakeRequests.push(makePrebakeRequest(
-    input,
-    blocks,
-    startBlock,
-    endBlock,
-    2,
-    selectedTokens,
-    replacePressure >= thresholds.replace ? 'pressure' : 'brick-target',
-    thresholds.prebake,
-  ))
+  evaluateFormalLayer(prepared, 1, actions, prebakeRequests)
 }
+
 function evaluateHigherLevel(
   prepared: PreparedSolve,
   level: number,
   actions: SolverAction[],
   prebakeRequests: PrebakeRequest[],
 ): void {
-  const { input, blocks, rules, lastCachedIdx, layerTokens, candidates } = prepared
-  const thresholds = layerThresholds(rules, level)
-  const tokens = layerTokens.get(level) ?? 0
-  const toleranceFloor = thresholds.prebake * SOLVER_PREFIX_TOLERANCE_RATIO
-  if (tokens < toleranceFloor) return
-  // Locate the leftmost formal card of this layer. Interim segments are not
-  // LODk cards for any k >= 2 and never become their parents.
-  let firstIndex = -1
-  for (let index = 0; index < blocks.length; index += 1) {
-    const block = blocks[index] as SolverBlock
-    if (block.kind === 'artifact' && block.level === level && block.interim !== true) { firstIndex = index; break }
-  }
-  if (firstIndex < 0) return
-  const firstBlock = blocks[firstIndex] as SolverBlock
-  if (isPinned(firstBlock)) return
-  const isAvailablePrefix = (block: SolverBlock): boolean =>
-    block.kind === 'artifact' && block.level === level && block.interim !== true && !isPinned(block)
-  const readyPrefix = findReadyPrefix(candidates, blocks, firstIndex, level + 1, isAvailablePrefix, toleranceFloor)
-  if (readyPrefix !== undefined) {
-    if (tokens >= thresholds.replace) pushPromotion(prepared, readyPrefix, actions)
-    return
-  }
-  if (tokens < thresholds.prebake) return
-  if (hasActiveLeftmostPrebake(blocks, firstIndex, level + 1, toleranceFloor, input.activePrebakes)) return
-  const selected: SolverBlock[] = []
-  let selectedTokens = 0
-  let cursor = firstIndex
-  while (cursor < blocks.length) {
-    const block = blocks[cursor] as SolverBlock
-    if (block.kind !== 'artifact' || block.level !== level || block.interim === true || isPinned(block)) break
-    selected.push(block)
-    selectedTokens += block.currentTokens
-    cursor += 1
-    if (selected.length >= 2 && selectedTokens >= thresholds.prebake) break
-  }
-  if (selected.length === 0) return
-  if (selectedTokens < thresholds.prebake
-    && !(cursor < blocks.length && selectedTokens >= toleranceFloor)) {
-    // A lone max-size card is allowed only when it alone already crosses Pk;
-    // otherwise wait for more same-layer material.
-    return
-  }
-  const startBlock = firstIndex
-  const endBlock = cursor - 1
-  const candidate = candidates.find(item =>
-    item.startBlock === startBlock
-    && item.endBlock === endBlock
-    && item.artifact.level === level + 1)
-  if (candidate !== undefined) {
-    if (tokens >= thresholds.replace) {
-      pushPromotion(prepared, candidate, actions)
-    }
-    return
-  }
-  prebakeRequests.push(makePrebakeRequest(
-    input,
-    blocks,
-    startBlock,
-    endBlock,
-    level + 1,
-    selectedTokens,
-    tokens >= thresholds.replace ? 'pressure' : 'brick-target',
-    thresholds.prebake,
-  ))
+  evaluateFormalLayer(prepared, level, actions, prebakeRequests)
 }
 
 function finalizeDecision(

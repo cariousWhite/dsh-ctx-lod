@@ -6,7 +6,7 @@
 
 import { randomUUID } from 'node:crypto'
 import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
-import type { UserMessage } from '@deepseek-ai/dsh-llm'
+import type { SystemMessage, UserMessage } from '@deepseek-ai/dsh-llm'
 import {
   lodKindForLevel,
   lodLevelOfKind,
@@ -22,6 +22,7 @@ import {
   type LodSkillRef,
 } from '../types.js'
 import { renderLod1Card, withLod1CardId } from '../core/lod1.js'
+import { mergeSystemMessages } from '../core/system-merge.js'
 import { collectLod1Anchors } from '../core/lod2.js'
 import { buildMediaRegistry, nextCardId, normalizeCardId, normalizeFileRefs, normalizeMediaRefs, normalizeSkillRefs } from '../core/card-meta.js'
 import { estimateTokens } from '../core/tokens.js'
@@ -109,6 +110,15 @@ export interface CommitHigherLodFoldResult {
   readonly baselineNodeCount: number
   readonly artifactId: string
   readonly parentFoldSeqs: readonly number[]
+  /** Earliest surface index changed, including a merged left system or inserted settled system. */
+  readonly changedStartIndex: number
+  /** Present when system/retry barriers were crossed and gravity compaction ran. */
+  readonly gravity?: {
+    readonly mergedSystemSeq?: SessionSeq
+    readonly settledSystemSeq?: SessionSeq
+    readonly consumedSystemSeqs: readonly number[]
+    readonly consumedRetrySeqs: readonly number[]
+  }
 }
 
 function nodesEqual(a: readonly number[], b: readonly number[]): boolean {
@@ -121,6 +131,55 @@ function nodesEqual(a: readonly number[], b: readonly number[]): boolean {
 
 function isSystemPromptNode(event: SessionEvent | undefined): boolean {
   return event?.type === 'system/message'
+}
+
+function isEmptyRetryControl(event: SessionEvent | undefined): boolean {
+  if (event?.type !== 'user/message') return false
+  const data = event.data as unknown
+  if (typeof data !== 'object' || data === null || Array.isArray(data)) return false
+  const record = data as Record<string, unknown>
+  const source = record['source']
+  return typeof source === 'object' && source !== null && !Array.isArray(source)
+    && (source as Record<string, unknown>)['kind'] === 'retry'
+    && Array.isArray(record['content']) && record['content'].length === 0
+}
+
+function systemMessageOf(event: SessionEvent): SystemMessage {
+  if (event.type !== 'system/message') throw new FoldConflictError('expected a system/message node')
+  const data = event.data as unknown
+  const record = typeof data === 'object' && data !== null ? data as Record<string, unknown> : undefined
+  const message = record?.['message'] as SystemMessage | undefined
+  if (message === undefined || message.role !== 'system') {
+    throw new FoldConflictError('system/message at seq ' + String(event.seq) + ' has no system message body')
+  }
+  return message
+}
+
+function assertSurfaceAt(session: Session, expectedNodes: readonly number[], expectedEventCount: number): void {
+  const current = [...session.surface.nodes].map(Number)
+  if (current.length !== expectedNodes.length || current.some((seq, index) => seq !== expectedNodes[index])) {
+    throw new FoldConflictError('surface changed while preparing gravity compaction')
+  }
+  if (Number(session.seq) !== expectedEventCount) {
+    throw new FoldConflictError('log changed while preparing gravity compaction')
+  }
+}
+
+/** Use the live turn/step envelope expected by system/message events. */
+function currentEnvelope(events: readonly SessionEvent[]): { readonly turn: number; readonly step: number } {
+  let turn = 1
+  let step = 1
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const data = events[index]?.data as unknown
+    if (typeof data !== 'object' || data === null || Array.isArray(data)) continue
+    const record = data as Record<string, unknown>
+    if (typeof record['turn'] === 'number' && Number.isSafeInteger(record['turn'])) {
+      turn = record['turn']
+      if (typeof record['step'] === 'number' && Number.isSafeInteger(record['step'])) step = record['step']
+      break
+    }
+  }
+  return { turn, step }
 }
 
 function finiteNonNegative(value: unknown): value is number {
@@ -454,12 +513,11 @@ export async function commitHigherLodFold(options: CommitHigherLodFoldOptions): 
         + String(startIndex) + '..' + String(endIndex) + ', aligned '
         + String(plan.startIndex) + '..' + String(plan.endIndex))
     }
-    if (!spansEqual(artifactSpans, plan.sourceSpans)) {
-      throw new FoldConflictError('higher-LOD artifact sourceSpans do not exactly cover the target range')
-    }
-
     const requiredParentLevel = artifact.level - 1
     const actualParents: number[] = []
+    const parentSpans: Span[] = []
+    const interveningSystemSeqs: number[] = []
+    const consumedRetrySeqs: number[] = []
     let rawTokens = 0
     for (const nodeSeq of plan.sourceEventSeqs) {
       const event = events[nodeSeq]
@@ -472,17 +530,27 @@ export async function commitHigherLodFold(options: CommitHigherLodFoldOptions): 
             + ', found ' + String(own.kind) + ' at seq ' + String(nodeSeq))
         }
         actualParents.push(Number(nodeSeq))
+        parentSpans.push(...normalizeSourceSpans(own.sourceSpans))
         rawTokens += own.rawTokens
         continue
       }
       if (isSystemPromptNode(event)) {
-        throw new FoldConflictError('higher-LOD artifact range contains a system/message node at seq ' + String(nodeSeq))
+        interveningSystemSeqs.push(Number(nodeSeq))
+        continue
+      }
+      if (isEmptyRetryControl(event)) {
+        consumedRetrySeqs.push(Number(nodeSeq))
+        continue
       }
       throw new FoldConflictError('higher-LOD artifact may only replace frozen own folds; seq '
         + String(nodeSeq) + ' is not a ctxlod level ' + String(requiredParentLevel) + ' artifact')
     }
     if (!sameSortedNumbers(expectedParents, actualParents)) {
       throw new FoldConflictError('higher-LOD artifact parentFoldSeqs do not match the selected frozen folds')
+    }
+    const actualParentSpans = normalizeSourceSpans(parentSpans)
+    if (!spansEqual(artifactSpans, actualParentSpans)) {
+      throw new FoldConflictError('higher-LOD artifact sourceSpans do not exactly cover the selected frozen folds')
     }
 
     const levelName = lodNameForLevel(artifact.level)
@@ -507,7 +575,7 @@ export async function commitHigherLodFold(options: CommitHigherLodFoldOptions): 
       level: artifact.level,
       coveredMinSeq: plan.coveredMinSeq,
       coveredMaxSeq: plan.coveredMaxSeq,
-      sourceSpans: plan.sourceSpans.map(([start, end]) => [start, end] as [number, number]),
+      sourceSpans: actualParentSpans.map(([start, end]) => [start, end] as [number, number]),
       parentFoldSeqs: actualParents,
       childCardIds,
       descendantRanges,
@@ -520,16 +588,112 @@ export async function commitHigherLodFold(options: CommitHigherLodFoldOptions): 
       cardTokens: artifact.cardTokens,
       nodeCount: plan.nodeCount,
     }
-    const appended = appendFrozenReplacement(session, baseline, artifact.text, source)
+    let seq: SessionSeq
+    let message: UserMessage
+    let changedStartIndex = startIndex
+    let mergedSystemSeq: SessionSeq | undefined
+    let settledSystemSeq: SessionSeq | undefined
+    if (interveningSystemSeqs.length === 0) {
+      const appended = appendFrozenReplacement(session, baseline, artifact.text, source)
+      seq = appended.seq
+      message = appended.message
+    } else {
+      const systemEvents = interveningSystemSeqs.map(nodeSeq => {
+        const event = events[nodeSeq]
+        if (event === undefined) throw new FoldConflictError('missing system/message at seq ' + String(nodeSeq))
+        return event
+      })
+      const leftIndex = startIndex - 1
+      const leftSeq = leftIndex >= 0 ? baseline.baselineNodes[leftIndex] as number : undefined
+      const leftEvent = leftSeq === undefined ? undefined : events[leftSeq]
+      if (leftEvent?.type === 'system/message') {
+        // Gravity lands on the adjacent system head: merge all collided sections
+        // into that existing position first, then collapse the card range.
+        const merged = mergeSystemMessages([
+          systemMessageOf(leftEvent),
+          ...systemEvents.map(systemMessageOf),
+        ])
+        assertSurfaceAt(session, baseline.baselineNodes, baseline.events.length)
+        const appendedSystem = session.append('system/message', { ...currentEnvelope(events), message: merged }, {
+          surfaceOp: { op: 'replace', startSeq: leftSeq as SessionSeq, endSeq: leftSeq as SessionSeq },
+          sourceEventSeqs: [leftSeq as number, ...interveningSystemSeqs] as SessionSeq[],
+        })
+        mergedSystemSeq = appendedSystem.seq
+        changedStartIndex = leftIndex
+        const afterSystem = [...baseline.baselineNodes]
+        afterSystem[leftIndex] = Number(appendedSystem.seq)
+        assertSurfaceAt(session, afterSystem, baseline.events.length + 1)
+        const cardMessage: UserMessage = {
+          id: randomUUID() as UserMessage['id'],
+          role: 'user',
+          content: [{ type: 'text', text: artifact.text }],
+          source,
+        }
+        const appended = session.append('user/message', cardMessage, {
+          surfaceOp: {
+            op: 'replace',
+            startSeq: baseline.baselineNodes[startIndex] as SessionSeq,
+            endSeq: baseline.baselineNodes[endIndex] as SessionSeq,
+          },
+          sourceEventSeqs: plan.sourceEventSeqs.map(Number) as SessionSeq[],
+        })
+        seq = appended.seq
+        message = cardMessage
+      } else {
+        // A frozen higher-level card floor is never crossed. Materials coalesce
+        // into one settled system message inserted just left of the new card.
+        const merged = mergeSystemMessages(systemEvents.map(systemMessageOf))
+        const firstSeq = baseline.baselineNodes[startIndex] as SessionSeq
+        assertSurfaceAt(session, baseline.baselineNodes, baseline.events.length)
+        const appendedSystem = session.append('system/message', { ...currentEnvelope(events), message: merged }, {
+          surfaceOp: { op: 'replace', startSeq: firstSeq, endSeq: firstSeq },
+          sourceEventSeqs: [Number(firstSeq), ...interveningSystemSeqs] as SessionSeq[],
+        })
+        settledSystemSeq = appendedSystem.seq
+        changedStartIndex = startIndex
+        const afterSystem = [...baseline.baselineNodes]
+        afterSystem[startIndex] = Number(appendedSystem.seq)
+        assertSurfaceAt(session, afterSystem, baseline.events.length + 1)
+        const remainingStart = baseline.baselineNodes[startIndex + 1]
+        if (remainingStart === undefined) {
+          throw new FoldConflictError('gravity settlement requires another parent card after its insertion slot')
+        }
+        const cardMessage: UserMessage = {
+          id: randomUUID() as UserMessage['id'],
+          role: 'user',
+          content: [{ type: 'text', text: artifact.text }],
+          source,
+        }
+        const appended = session.append('user/message', cardMessage, {
+          surfaceOp: {
+            op: 'replace',
+            startSeq: remainingStart as SessionSeq,
+            endSeq: baseline.baselineNodes[endIndex] as SessionSeq,
+          },
+          sourceEventSeqs: plan.sourceEventSeqs.map(Number) as SessionSeq[],
+        })
+        seq = appended.seq
+        message = cardMessage
+      }
+    }
     return {
-      seq: appended.seq,
+      seq,
       plan,
       source,
       text: artifact.text,
-      message: appended.message,
+      message,
       baselineNodeCount: baseline.baselineNodeCount,
       artifactId: artifact.id,
       parentFoldSeqs: actualParents,
+      changedStartIndex,
+      ...(interveningSystemSeqs.length === 0 && consumedRetrySeqs.length === 0 ? {} : {
+        gravity: {
+          ...(mergedSystemSeq === undefined ? {} : { mergedSystemSeq }),
+          ...(settledSystemSeq === undefined ? {} : { settledSystemSeq }),
+          consumedSystemSeqs: interveningSystemSeqs,
+          consumedRetrySeqs,
+        },
+      }),
     }
   })
 }

@@ -88,6 +88,14 @@ function isRecord(value: unknown): value is UnknownRecord {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
+/** Empty retry controls carry no user prose and are safe to drain inside a higher fold. */
+function isEmptyRetryMarker(event: SessionEvent): boolean {
+  if (event.type !== 'user/message') return false
+  const data = event.data as unknown
+  if (!isRecord(data) || !isRecord(data.source) || data.source.kind !== 'retry') return false
+  return Array.isArray(data.content) && data.content.length === 0
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
@@ -556,7 +564,8 @@ function buildBlocks(input: BuildBlocksInput): SolverBlock[] {
       continue
     }
 
-    const rawEligible = RAW_SURFACE_TYPES.has(event.type) && !isReplaceEvent(event)
+    const retryMarker = isEmptyRetryMarker(event)
+    const rawEligible = !retryMarker && RAW_SURFACE_TYPES.has(event.type) && !isReplaceEvent(event)
     const turn = turnIndex.seqToTurn.get(seq)
     if (!rawEligible || turn === undefined) {
       const spans: Span[] = [[seq, seq]]
@@ -571,6 +580,8 @@ function buildBlocks(input: BuildBlocksInput): SolverBlock[] {
         sourceSpans: spans,
         protected: true,
         zoomHeat: 0,
+        ...(event.type === 'system/message' ? { systemMessage: true as const } : {}),
+        ...(retryMarker ? { retryMarker: true as const } : {}),
       })
       index += 1
       continue
@@ -1339,6 +1350,7 @@ export class Orchestrator {
         assertCurrent()
         let committedSeq: number
         let committedSpans: readonly (readonly [number, number])[]
+        let cacheStartIndex = action.startIndex
         if (action.kind === 'fold-raw-to-lod1') {
           const brick = action.lod1Brick
           const committed = await commitLod1Fold({
@@ -1373,9 +1385,10 @@ export class Orchestrator {
           })
           committedSeq = Number(committed.seq)
           committedSpans = committed.source.sourceSpans
+          cacheStartIndex = committed.changedStartIndex
         }
         state.foldAliases.set(committedSeq, normalizeSourceSpans(committedSpans))
-        this.adjustCacheAfterCommit(state, action.startIndex)
+        this.adjustCacheAfterCommit(state, cacheStartIndex)
         expectedSurface = [...session.surface.nodes].map(Number)
         expectedEventCount = Number(session.seq)
       }
