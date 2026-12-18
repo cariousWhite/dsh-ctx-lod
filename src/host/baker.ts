@@ -622,13 +622,15 @@ export class Lod2Baker {
     while (true) {
       signal.throwIfAborted()
       const boundary = this.cachedBoundaries.get(sessionId)
+      const nodes = [...session.surface.nodes].map(Number)
+      const parentIndexes = requiredSeqs.map(seq => nodes.indexOf(seq))
+      // A parent consumed by another fold can never become cached again. Exit
+      // immediately so bakeOnce rejects the stale request and releases the lane.
+      if (parentIndexes.some(index => index < 0)) return
       if (typeof boundary === 'number') {
-        const nodes = [...session.surface.nodes].map(Number)
         const cachedIndex = nodes.indexOf(boundary)
-        const parentIndexes = requiredSeqs.map(seq => nodes.indexOf(seq))
         if (
           cachedIndex >= 0
-          && parentIndexes.every(index => index >= 0)
           && Math.max(...parentIndexes) <= cachedIndex
         ) return
       }
@@ -913,7 +915,8 @@ export class Lod2Baker {
       const lastParentSeq = Math.max(...job.request.parentFoldSeqs)
       let headerAvailable = false
       try {
-        headerAvailable = replayBoundary(events, lastParentSeq, this.projections()).header !== undefined
+        const replayEndSeq = Math.max(lastParentSeq, events.length - 1)
+        headerAvailable = replayBoundary(events, replayEndSeq, this.projections()).header !== undefined
       } catch {
         headerAvailable = false
       }
@@ -937,7 +940,10 @@ export class Lod2Baker {
         parents = collectLod2Parents(events, job.request, cwd)
         job.parentCardIds = parents.map(parent => parent.cardId ?? ('seq:' + String(parent.seq)))
         prompt = buildLod2Prompt({ targetLevel: job.request.targetLevel, parents })
-        hotBoundarySeq = lastParentSeq
+        // Replay through the newest log snapshot so left-side replacements with
+        // higher seqs and the latest request/header are included; throughNodeSeq
+        // then cuts strictly at the rightmost target parent in surface order.
+        hotBoundarySeq = Math.max(lastParentSeq, events.length - 1)
         hotThroughNodeSeq = rightmostParentSurfaceSeq(job.session, job.request.parentFoldSeqs)
         if (hotThroughNodeSeq === undefined) {
           throw new Lod2InputError('pre-bake parents are no longer present on the current surface (stale request)')

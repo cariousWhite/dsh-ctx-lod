@@ -77,6 +77,7 @@ function sha256(text: string): string {
 export function reconstructToolHistoryAt(
   events: readonly SessionEvent[],
   endSeq: number,
+  visibleNodes?: readonly number[],
 ): ToolHistory | undefined {
   const limit = Math.min(endSeq, events.length - 1)
   const pool: ToolSchema[] = []
@@ -107,6 +108,7 @@ export function reconstructToolHistoryAt(
     }
     return { ids, texts }
   }
+  const visible = visibleNodes === undefined ? undefined : new Set(visibleNodes.map(Number))
 
   for (let seq = 0; seq <= limit; seq += 1) {
     const event = events[seq]
@@ -133,6 +135,7 @@ export function reconstructToolHistoryAt(
       continue
     }
     if (event.type !== 'developer/message') continue
+    if (visible !== undefined && !visible.has(Number(event.seq))) continue
     const data = event.data as any
     const message = data?.message
     if (!isRecord(message) || !Array.isArray(message.content)) continue
@@ -228,7 +231,7 @@ export function replayBoundary(
     nodes,
     messages,
     header,
-    toolHistory: reconstructToolHistoryAt(events, endSeq),
+    toolHistory: reconstructToolHistoryAt(events, endSeq, nodes),
   }
 }
 

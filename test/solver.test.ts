@@ -591,4 +591,45 @@ describe('SPEC v3 per-layer independent-quota solver', () => {
     const active = [{ targetLevel: 2, parentFoldSeqs: [10, 11] }]
     expect(run(blocks, { activePrebakes: active }).prebakeRequests).toEqual([])
   })
+
+  it('suppresses duplicate fragmented-island fallback requests even when the active island is below the tolerance floor', () => {
+    const blocks = makeBlocks([
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 10 },
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 11 },
+      { kind: 'opaque', tokens: 1 },
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 20 },
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 21 },
+      { kind: 'opaque', tokens: 1 },
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 30 },
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 31 },
+      { kind: 'opaque', tokens: 1 },
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 40 },
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 41 },
+    ])
+    const baseline = run(blocks)
+    expect(baseline.prebakeRequests).toHaveLength(1)
+    expect(baseline.prebakeRequests[0]).toMatchObject({
+      targetLevel: 2, parentFoldSeqs: [10, 11], reason: 'pressure',
+    })
+    const active = [{ targetLevel: 2, parentFoldSeqs: [10, 11] }]
+    expect(run(blocks, { activePrebakes: active }).prebakeRequests).toEqual([])
+  })
+
+  it('promotes a ready low-tolerance artifact under interim M1 pressure while still refusing new prebakes below P1', () => {
+    const blocks = makeBlocks([
+      { kind: 'artifact', level: 1, tokens: 150, foldSeq: 10 },
+      { kind: 'artifact', level: 1, tokens: 150, foldSeq: 11 },
+      { kind: 'artifact', level: 1, tokens: 800, foldSeq: 99 },
+    ])
+    blocks[2] = { ...blocks[2]!, interim: true }
+    const ready = artifact('l2-ready-low-tolerance', 2, [10, 11], 50, unionSpans(blocks, 0, 1))
+    const promoted = run(blocks, { availableArtifacts: [ready] })
+    expect(promoted.actions).toHaveLength(1)
+    expect(promoted.actions[0]).toMatchObject({
+      kind: 'promote-artifact', startIndex: 0, endIndex: 1, targetLevel: 2,
+      parentFoldSeqs: [10, 11],
+    })
+    expect(promoted.prebakeRequests).toEqual([])
+    expect(run(blocks).prebakeRequests).toEqual([])
+  })
 })

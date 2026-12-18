@@ -12,6 +12,7 @@ import type { LodArtifact } from '../src/types.js'
 import { estimateTokens } from '../src/core/tokens.js'
 import { buildDescendantRanges } from '../src/core/lod2.js'
 import * as turnIndex from '../src/core/turn-index.js'
+import * as solver from '../src/core/solver.js'
 import {
   appendAssistantMessage,
   appendToolCall,
@@ -828,6 +829,25 @@ describe('Orchestrator', () => {
     } finally {
       contextBuild.mockRestore()
       idLookup.mockRestore()
+      orchestrator.dispose()
+    }
+  })
+
+  it('passes the event snapshot to logical-turn coalescing during stall diagnostics', async () => {
+    const { session, guard } = await managedSession('orchestrator-stall-events-passed')
+    appendUserMessage(session, 'snapshot for coalesce diagnostics')
+    const harness = createHarness()
+    const orchestrator = makeOrchestrator(harness.ctx, guard)
+    orchestrator.attach(harness.ctx)
+    const coalesce = vi.spyOn(solver, 'coalesceLogicalTurnBlocks')
+    try {
+      await harness.preStep(session)
+      expect(coalesce).toHaveBeenCalled()
+      const latest = await session.readEvents()
+      const lastCall = coalesce.mock.calls.at(-1)
+      expect(lastCall?.[1]).toEqual(latest)
+    } finally {
+      coalesce.mockRestore()
       orchestrator.dispose()
     }
   })

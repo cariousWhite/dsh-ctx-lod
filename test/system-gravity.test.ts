@@ -40,6 +40,26 @@ function systemMessage(id: string, sections: readonly SectionSpec[]): SystemMess
   }
 }
 
+function retiredSystemMessage(
+  id: string,
+  name: string,
+  notices: readonly string[],
+): SystemMessage {
+  return {
+    id,
+    role: 'system',
+    content: notices.map(text => ({ type: 'text' as const, text })),
+    source: {
+      kind: 'system-prompt',
+      sections: [{
+        name,
+        state: 'retired',
+        ...(notices.length === 0 ? {} : { noticeIndex: notices.map((_, index) => index) }),
+      }],
+    },
+  } as unknown as SystemMessage
+}
+
 function appendSystem(session: Session, message: SystemMessage): AnyRecord {
   return session.append('system/message', { turn: 1, step: 1, message } as any, { surfaceOp: 'append' }) as AnyRecord
 }
@@ -367,8 +387,182 @@ describe('Tetris system-message gravity compaction', () => {
       source: { kind: 'system-prompt', reset: true, sections: [] },
     } as unknown as SystemMessage
     const empty = mergeSystemMessages([initial], { laterMessages: [resetLater] })
-    expect(empty.content).toEqual([])
+    expect(empty.content.map(block => block.type === 'text' ? block.text : ''))
+      .toEqual(['IDENTITY_KEEP', 'ALPHA_OLD', 'BETA_KEEP'])
     expect((empty.source as any).sections).toEqual([])
+  })
+
+  it('never wipes merged content for opaque/reset/complete later writes while suppressing host section rollback', () => {
+    const initial = systemMessage('head-content-safety', [
+      { name: 'identity', order: -1000, text: 'IDENTITY_KEEP' },
+      { name: 'alpha', order: 200, text: 'ALPHA_OLD' },
+    ])
+    const completeLater = {
+      ...systemMessage('complete-later', [{ name: 'beta', order: 300, text: 'BETA_COMPLETE' }]),
+      source: {
+        kind: 'system-prompt',
+        complete: true,
+        sections: [{ name: 'beta', order: 300, state: 'active', contentIndex: 0 }],
+      },
+    } as unknown as SystemMessage
+    const opaqueLater = {
+      id: 'custom-later',
+      role: 'system',
+      content: [{ type: 'text', text: 'CUSTOM_SYSTEM_LATER' }],
+      source: { kind: 'custom-provider', sections: [] },
+    } as unknown as SystemMessage
+    const resetLater = {
+      ...systemMessage('reset-later', []),
+      source: { kind: 'system-prompt', reset: true, sections: [] },
+    } as unknown as SystemMessage
+    for (const later of [completeLater, opaqueLater, resetLater]) {
+      const merged = mergeSystemMessages([initial], { laterMessages: [later] })
+      expect(merged.content.map(block => block.type === 'text' ? block.text : ''))
+        .toEqual(['IDENTITY_KEEP', 'ALPHA_OLD'])
+      expect((merged.source as any).sections).toEqual([])
+      const before = admissionState([
+        { seq: 0, type: 'system/message', data: { message: initial } },
+        { seq: 1, type: 'system/message', data: { message: later } },
+      ] as AnyRecord[])
+      const after = admissionState([
+        { seq: 0, type: 'system/message', data: { message: initial } },
+        { seq: 1, type: 'system/message', data: { message: later } },
+        { seq: 2, type: 'system/message', data: { message: merged } },
+        { seq: 3, type: 'system/message', data: { message: merged } },
+      ] as AnyRecord[])
+      expect(after).toEqual(before)
+    }
+  })
+
+  it('suppresses a stale GRAVITY section even when its group source seq is older than an external write at a lower log seq than the merged head', () => {
+    const staleHead = systemMessage('merged-head-no-beta', [
+      { name: 'identity', order: -1000, text: 'IDENTITY_KEEP' },
+    ])
+    const olderGroupMember = systemMessage('mid-old-beta', [
+      { name: 'beta', order: 300, text: 'BETA_ONE' },
+    ])
+    const externalTail = systemMessage('tail-new-beta', [
+      { name: 'beta', order: 300, text: 'BETA_TWO' },
+      { name: 'gamma', order: 400, text: 'GAMMA_NEW' },
+    ])
+    const merged = mergeSystemMessages([staleHead, olderGroupMember], {
+      sourceSeqs: [500, 200],
+      externalMessages: [{ seq: 300, message: externalTail }],
+      laterMessages: [externalTail],
+    })
+    const mergedText = merged.content.map(block => block.type === 'text' ? block.text : '').join('\n')
+    expect(mergedText).toContain('IDENTITY_KEEP')
+    expect(mergedText).not.toContain('BETA_ONE')
+    expect((merged.source as any).sections.map((section: AnyRecord) => section.name)).toEqual(['identity'])
+    const before = admissionState([
+      { seq: 0, type: 'system/message', data: { message: olderGroupMember } },
+      { seq: 1, type: 'system/message', data: { message: externalTail } },
+      { seq: 2, type: 'system/message', data: { message: staleHead } },
+    ] as AnyRecord[])
+    const after = admissionState([
+      { seq: 0, type: 'system/message', data: { message: olderGroupMember } },
+      { seq: 1, type: 'system/message', data: { message: externalTail } },
+      { seq: 2, type: 'system/message', data: { message: staleHead } },
+      { seq: 3, type: 'system/message', data: { message: merged } },
+    ] as AnyRecord[])
+    const projected = new Map((after.sections as AnyRecord[]).map(section => [section.name, section.text]))
+    expect(projected.get('beta')).toBe('BETA_TWO')
+    expect(projected.get('gamma')).toBe('GAMMA_NEW')
+    expect(after).toEqual(before)
+  })
+
+  it('keeps an in-group active-then-retired notice after a frozen floor when an earlier live section exists', async () => {
+    const { session } = createRealSession('gravity-floor-retired-notice')
+    appendSystem(session, systemMessage('head-alpha', [
+      { name: 'alpha', order: 200, text: 'ALPHA_HEAD_LIVE' },
+    ]))
+    appendCard(session, 2, 'L2-1', 50)
+    const first = appendCard(session, 1, 'L1-1', 101)
+    appendSystem(session, systemMessage('mid-alpha-two', [
+      { name: 'alpha', order: 200, text: 'ALPHA_TWO' },
+    ]))
+    appendSystem(session, retiredSystemMessage('mid-alpha-retired', 'alpha', ['ALPHA_RETIRED_NOTICE']))
+    const second = appendCard(session, 1, 'L1-2', 102)
+    const artifact = readyArtifact('floor-sink', 2, 'L2-2', [first, second], 20)
+    const committed = await commitHigherLodFold({
+      session,
+      startIndex: session.surface.nodes.map(Number).indexOf(Number(first.seq)),
+      endIndex: session.surface.nodes.map(Number).indexOf(Number(second.seq)),
+      configHash: 'cfg',
+      artifact: artifact as any,
+    })
+    const events = await session.readEvents() as AnyRecord[]
+    expect(committed.gravity?.settledSystemSeq).toBeDefined()
+    const settled = events[Number(committed.gravity?.settledSystemSeq)]!.data.message as SystemMessage
+    const settledText = settled.content.map(block => block.type === 'text' ? block.text : '').join('\n')
+    expect(settledText).toContain('ALPHA_RETIRED_NOTICE')
+    expect((settled.source as any).sections).toEqual([
+      { name: 'alpha', state: 'retired', noticeIndex: [0] },
+    ])
+    const state = admissionState(events)
+    expect((state.sections as AnyRecord[]).some(section => section.name === 'alpha')).toBe(false)
+    expect(assembleSystemAdmission(state as any, [] as any)).toEqual({ kind: 'append', messages: [] })
+  })
+
+  it('second gravity merge cannot roll back an external SYS_tail that is older in seq than the merged head', async () => {
+    const { session } = createRealSession('gravity-second-merge-tail')
+    appendSystem(session, systemMessage('head-old', [
+      { name: 'identity', order: -1000, text: 'IDENTITY' },
+      { name: 'beta', order: 300, text: 'BETA_ONE' },
+    ]))
+    const c1 = appendCard(session, 1, 'L1-1', 101)
+    appendSystem(session, systemMessage('mid-one', [
+      { name: 'alpha', order: 200, text: 'ALPHA_ONLY' },
+    ]))
+    const c2 = appendCard(session, 1, 'L1-2', 102)
+    appendSystem(session, systemMessage('mid-beta', [
+      { name: 'beta', order: 300, text: 'BETA_ONE' },
+    ]))
+    const c3 = appendCard(session, 1, 'L1-3', 103)
+    const c4 = appendCard(session, 1, 'L1-4', 104)
+    appendSystem(session, systemMessage('tail-beta-two', [
+      { name: 'beta', order: 300, text: 'BETA_TWO' },
+      { name: 'gamma', order: 400, text: 'GAMMA_TAIL' },
+    ]))
+    let surface = session.surface.nodes.map(Number)
+    const l2a = readyArtifact('second-head-l2a', 2, 'L2-1', [c1, c2], 20)
+    await commitHigherLodFold({
+      session,
+      startIndex: surface.indexOf(Number(c1.seq)),
+      endIndex: surface.indexOf(Number(c2.seq)),
+      configHash: 'cfg',
+      artifact: l2a as any,
+    })
+    surface = session.surface.nodes.map(Number)
+    const l2b = readyArtifact('second-head-l2b', 2, 'L2-2', [c3, c4], 20)
+    await commitHigherLodFold({
+      session,
+      startIndex: surface.indexOf(Number(c3.seq)),
+      endIndex: surface.indexOf(Number(c4.seq)),
+      configHash: 'cfg',
+      artifact: l2b as any,
+    })
+    const eventsBefore = await session.readEvents() as AnyRecord[]
+    surface = session.surface.nodes.map(Number)
+    const mergedL2 = surface
+      .map(seq => eventsBefore[seq])
+      .filter((event): event is AnyRecord => event !== undefined && event.data?.source?.kind === 'ctxlod-lod2')
+    expect(mergedL2).toHaveLength(2)
+    const l3 = readyArtifact('second-head-l3', 3, 'L3-1', mergedL2, 10)
+    const committed = await commitHigherLodFold({
+      session,
+      startIndex: surface.indexOf(Number(mergedL2[0]!.seq)),
+      endIndex: surface.indexOf(Number(mergedL2[1]!.seq)),
+      configHash: 'cfg',
+      artifact: l3 as any,
+    })
+    const events = await session.readEvents() as AnyRecord[]
+    const mergedSystem = events[Number(committed.gravity?.mergedSystemSeq)]!.data.message as SystemMessage
+    expect((mergedSystem.source as any).sections.some((section: AnyRecord) => section.name === 'beta')).toBe(false)
+    const projected = new Map((admissionState(events).sections as AnyRecord[]).map(section => [section.name, section.text]))
+    expect(projected.get('beta')).toBe('BETA_TWO')
+    expect(projected.get('gamma')).toBe('GAMMA_TAIL')
+    expect(projected.get('identity')).toBe('IDENTITY')
   })
 
   it('scenario 5: skips tiny non-system islands for a later big one and falls back only past the replace line', () => {

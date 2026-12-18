@@ -2,7 +2,9 @@ import { describe, expect, it } from 'vitest'
 import type { StreamChunk, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { SessionGuard } from '../src/host/guard.js'
 import { Lod2Baker } from '../src/host/baker.js'
-import { commitLod1Fold } from '../src/host/commit.js'
+import { commitHigherLodFold, commitLod1Fold } from '../src/host/commit.js'
+import { reconstructToolHistoryAt, replayBoundary } from '../src/host/hot-prefix.js'
+import { normalizeSourceSpans } from '../src/core/spans.js'
 import {
   appendAssistantMessage,
   appendUserMessage,
@@ -16,6 +18,7 @@ import {
   managedLod1Session,
   quietLogger,
   successPlan,
+  waitFor,
 } from './baker-helpers.js'
 
 const TOOL: ToolSchema = {
@@ -238,6 +241,215 @@ describe('Lod2Baker hot-prefix truncation with cache gate', () => {
     } finally {
       baker.dispose()
     }
+  })
+
+  it('releases a waiting bake when its parent cards are removed and keeps the session lane usable', async () => {
+    const fixture = await managedLod1Session('baker-hot-stale-parent-lane', 4)
+    const { session, folds } = fixture
+    session.append('request/header', {
+      header: {
+        config: { provider: 'main-provider', model: 'main-model' },
+        tools: [TOOL],
+      },
+      reason: 'initial',
+    } as any)
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: successPlan(markdownAnswer('Next bake after stale parent release.')),
+    })
+    const baker = new Lod2Baker({ llm: fake }, {
+      logger: quietLogger(), maxRetries: 0, retryBaseDelayMs: 1, retryMaxDelayMs: 2,
+    })
+    try {
+      const stalePromise = baker.enqueue(
+        makePrebakeRequest(session, [folds[0]!, folds[1]!]),
+        { session, modelSelection: { provider: 'main-provider', model: 'main-model' } },
+      )
+      await waitFor(() => baker.listTasks(String(session.id)).some(task => task.status === 'waiting-cache'))
+      const replaced = {
+        id: 'replace-parents-with-l2',
+        level: 2,
+        text: 'LOD2级归档，id：L2-1\nLEFT_PARENTS_REPLACED',
+        cardTokens: 30,
+        sourceSpans: normalizeSourceSpans([
+          ...folds[0]!.source.sourceSpans,
+          ...folds[1]!.source.sourceSpans,
+        ]),
+        parentFoldSeqs: [Number(folds[1]!.seq), Number(folds[0]!.seq)],
+      }
+      await commitHigherLodFold({
+        session,
+        startIndex: 0,
+        endIndex: 1,
+        configHash: 'cfg',
+        artifact: replaced,
+      })
+      baker.noteCachedBoundary(String(session.id), Number(folds[2]!.seq))
+      await expect(stalePromise).resolves.toBeUndefined()
+
+      const nextRequest = makePrebakeRequest(session, [folds[2]!, folds[3]!])
+      const next = await baker.enqueue(nextRequest, {
+        session,
+        lastCachedNodeSeq: Number(folds[3]!.seq),
+        modelSelection: { provider: 'main-provider', model: 'main-model' },
+      })
+      expect(next?.level).toBe(2)
+      expect(fake.calls).toHaveLength(1)
+    } finally {
+      baker.dispose()
+    }
+  })
+
+  it('replays left-side gravity/L2 replacements and the latest header before truncating at the rightmost target parent', async () => {
+    const { session } = createRealSession('baker-hot-left-replaced')
+    const head = session.append('system/message', {
+      turn: 1,
+      step: 1,
+      message: {
+        id: 'left-head-old',
+        role: 'system',
+        content: [{ type: 'text', text: 'LEFT_HEAD_IDENTITY' }],
+        source: {
+          kind: 'system-prompt',
+          sections: [{ name: 'identity', order: 1, state: 'active', contentIndex: 0 }],
+        },
+      },
+    } as any, { surfaceOp: 'append' })
+    expect(head.seq).toBeGreaterThanOrEqual(0)
+    const appendTurn = (turn: number, marker: string): { user: any; assistant: any } => {
+      session.append('turn/start', { turn } as any)
+      const user = appendUserMessage(session, marker + ' ' + 'u'.repeat(250))
+      const assistant = appendAssistantMessage(session, [textBlock(marker + '_ANSWER ' + 'a'.repeat(250))])
+      session.append('turn/end', { turn, reason: { kind: 'completed' } } as any)
+      return { user, assistant }
+    }
+    const surfaceIndex = (seq: number): number => session.surface.nodes.map(Number).indexOf(Number(seq))
+    const turn1 = appendTurn(1, 'LEFT_TURN_1_SECRET')
+    session.append('system/message', {
+      turn: 1,
+      step: 2,
+      message: {
+        id: 'left-mid-head',
+        role: 'system',
+        content: [{ type: 'text', text: 'MIDDLE_SECTION_IN_MERGED_HEAD' }],
+        source: {
+          kind: 'system-prompt',
+          sections: [{ name: 'mid', order: 2, state: 'active', contentIndex: 0 }],
+        },
+      },
+    } as any, { surfaceOp: 'append' })
+    const turn2 = appendTurn(2, 'LEFT_TURN_2_SECRET')
+    const turn3 = appendTurn(3, 'RIGHT_TARGET_3')
+    const turn4 = appendTurn(4, 'RIGHT_TARGET_4')
+    const foldTurn = async (turn: { user: any; assistant: any }) => commitLod1Fold({
+      session,
+      startIndex: surfaceIndex(Number(turn.user.seq)),
+      endIndex: surfaceIndex(Number(turn.assistant.seq)),
+      configHash: 'cfg',
+    })
+    const f1 = await foldTurn(turn1)
+    const f2 = await foldTurn(turn2)
+    const f3 = await foldTurn(turn3)
+    const f4 = await foldTurn(turn4)
+    const l2 = await commitHigherLodFold({
+      session,
+      startIndex: surfaceIndex(Number(f1.seq)),
+      endIndex: surfaceIndex(Number(f2.seq)),
+      configHash: 'cfg',
+      artifact: {
+        id: 'left-collapse-l2',
+        level: 2,
+        text: 'LOD2级归档，id：L2-1\nLEFT_COLLAPSED_L2',
+        cardTokens: 40,
+        sourceSpans: normalizeSourceSpans([...f1.source.sourceSpans, ...f2.source.sourceSpans]),
+        parentFoldSeqs: [Number(f2.seq), Number(f1.seq)],
+      },
+    })
+    session.append('request/header', {
+      header: {
+        config: { provider: 'main-provider', model: 'main-model-v2' },
+        tools: [TOOL],
+      },
+      reason: 'replacement',
+    } as any)
+    const future = appendTurn(5, 'FUTURE_TURN_5_SECRET')
+    expect(future.user.seq).toBeGreaterThan(0)
+    const events = await session.readEvents()
+    const latestHeaderSeq = [...events].reverse().find(event => event?.type === 'request/header')?.seq
+    expect(Number(latestHeaderSeq)).toBeGreaterThan(Number(l2.seq))
+
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: successPlan(markdownAnswer('Left-side replacement hot replay.')),
+    })
+    const baker = new Lod2Baker({ llm: fake }, {
+      logger: quietLogger(), maxRetries: 0, retryBaseDelayMs: 1, retryMaxDelayMs: 2,
+    })
+    try {
+      const artifact = await baker.enqueue(makePrebakeRequest(session, [f3, f4]), {
+        session,
+        lastCachedNodeSeq: Number(f4.seq),
+        modelSelection: { provider: 'main-provider', model: 'main-model-v2' },
+      })
+      expect(artifact?.level).toBe(2)
+      expect(fake.calls).toHaveLength(1)
+      expect(fake.calls[0]?.config).toMatchObject({ provider: 'main-provider', model: 'main-model-v2' })
+      const options = fake.calls[0]!.options as any
+      const messages = options.messages as Array<{ role: string; content: Array<{ text?: string }> }>
+      const serialized = JSON.stringify(messages.slice(0, -1))
+      expect(serialized).toContain('MIDDLE_SECTION_IN_MERGED_HEAD')
+      expect(serialized).toContain('LOD2级归档，id：L2-1')
+      expect(serialized).toContain('RIGHT_TARGET_3')
+      expect(serialized).toContain('RIGHT_TARGET_4')
+      expect(serialized).not.toContain('LEFT_TURN_1_SECRET')
+      expect(serialized).not.toContain('LEFT_TURN_2_SECRET')
+      expect(serialized).not.toContain('FUTURE_TURN_5_SECRET')
+      const expected = replayBoundary(events, events.length - 1, [], Number(f4.seq))
+      expect(JSON.stringify(messages.slice(0, -1))).toBe(JSON.stringify(expected.messages))
+    } finally {
+      baker.dispose()
+    }
+  })
+
+  it('keeps tool-history updates only for developer messages inside the visible hot-prefix nodes', () => {
+    const events: any[] = [
+      {
+        seq: 0,
+        type: 'request/header',
+        data: {
+          header: { config: { provider: 'main-provider', model: 'main-model' }, tools: [TOOL] },
+          reason: 'initial',
+        },
+      },
+      { seq: 1, type: 'user/message', data: { content: [{ type: 'text', text: 'visible user' }], source: { kind: 'user' } } },
+      {
+        seq: 2,
+        type: 'developer/message',
+        data: {
+          headerSeq: 0,
+          message: {
+            id: 'visible-tool-addition',
+            role: 'developer',
+            content: [{ type: 'tool-addition', toolName: 'probe' }],
+          },
+        },
+      },
+      {
+        seq: 3,
+        type: 'developer/message',
+        data: {
+          headerSeq: 0,
+          message: {
+            id: 'future-tool-removal',
+            role: 'developer',
+            content: [{ type: 'tool-removal', toolName: 'probe' }],
+          },
+        },
+      },
+    ]
+    const history = reconstructToolHistoryAt(events, 3, [2])
+    expect(history?.tools.map(tool => tool.name)).toEqual(['probe'])
+    expect(history?.updates.map(update => update.messageId)).toEqual(['visible-tool-addition'])
   })
 
   it('waits until the last target card is confirmed cached by the next main-model request', async () => {

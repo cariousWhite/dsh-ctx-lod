@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   renderLod1Card,
   escapeLodMarkers,
@@ -8,6 +8,7 @@ import {
   escapeNestedArchiveBoundaries,
 } from '../src/core/lod1.js'
 import { sha256Text } from '../src/core/turn-summary.js'
+import * as turnSummary from '../src/core/turn-summary.js'
 import { LOD1_BRICK_RECORD_TYPE } from '../src/types.js'
 import { eventsForSpans, planFoldSpan } from '../src/core/spans.js'
 import { estimateTokens } from '../src/core/tokens.js'
@@ -265,6 +266,27 @@ describe('LOD1 embedded archive safety', () => {
     expect(card.text).not.toContain('X'.repeat(200))
     expect(card.text.split('\n').filter(line => /^LOD1级归档，id：/.test(line))).toHaveLength(1)
     expect(card.text.length).toBeLessThan(oldText.length)
+  })
+
+  it('builds the prior archive corpus once per card even when several messages quote old archives', () => {
+    const oldText = oldArchiveText('MULTI_MESSAGE_CORPUS_MARKER')
+    const events: any[] = [
+      oldBrickEvent(0, oldText),
+      userEvent(1, 'first quote\n' + oldText),
+      assistantEvent(2, 'second quote\n' + oldText),
+      userEvent(3, 'third quote\n' + oldText),
+      assistantEvent(4, 'final answer'),
+    ]
+    const spy = vi.spyOn(turnSummary, 'restoredTurnSummaries')
+    try {
+      const plan = planFoldSpan({ events, surfaceNodes: [1, 2, 3, 4] }, 0, 3)
+      const card = renderLod1Card({ events, plan, configHash: 'cfg' })
+      expect(spy).toHaveBeenCalledTimes(1)
+      expect(card.text).not.toContain('MULTI_MESSAGE_CORPUS_MARKER')
+      expect(card.text.split('已去重省略').length - 1).toBeGreaterThanOrEqual(3)
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   it('keeps three mutually quoting rounds bounded with only one unquoted top-level header', () => {

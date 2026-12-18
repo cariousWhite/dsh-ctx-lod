@@ -238,8 +238,12 @@ function priorArchiveCorpus(events: readonly SessionEvent[], beforeSeq: number):
 
 /** Replace exact long pastes of older own archives with a tiny retrieval reference. */
 export function dedupeEmbeddedArchiveText(body: string, events: readonly SessionEvent[], beforeSeq: number): string {
+  return dedupeWithCorpus(body, priorArchiveCorpus(events, beforeSeq))
+}
+
+function dedupeWithCorpus(body: string, corpus: readonly ArchivedTextCorpusEntry[]): string {
   let out = body
-  for (const entry of priorArchiveCorpus(events, beforeSeq)) {
+  for (const entry of corpus) {
     if (out.includes(entry.text)) out = out.split(entry.text).join(entry.placeholder)
   }
   return out
@@ -266,9 +270,10 @@ export function renderLod1Card(input: Lod1RenderInput): Lod1RenderResult {
   }
   const registry = buildMediaRegistry(input.events)
   const beforeSeq = selected.length > 0 ? Number(selected[0]!.seq) : Number.POSITIVE_INFINITY
+  const archiveCorpus = priorArchiveCorpus(input.events, beforeSeq)
   const transcript = buildTranscript(selected, {
     mediaRegistry: registry,
-    transformText: text => dedupeEmbeddedArchiveText(text, input.events, beforeSeq),
+    transformText: text => dedupeWithCorpus(text, archiveCorpus),
   })
   const range = String(input.plan.coveredMinSeq) + '-' + String(input.plan.coveredMaxSeq)
   let body = transcript.lines.length > 0 ? transcript.lines.join('\n') : ''

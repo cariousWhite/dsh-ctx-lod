@@ -516,7 +516,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     }
     const lateAppended = await inheritForkLodRecords(session, beforeFollow, refreshedPeers, this.appendRecord)
     if (this.disposed) return
-    if (lateAppended > 0) this.mergePersisted(state, await session.readEvents(), false, session.header?.cwd)
+    if (lateAppended > 0) this.mergePersisted(state, await session.readEvents(), true, session.header?.cwd)
     for (const brick of state.bricks.values()) {
       if (brick.status !== 'pending' || brick.record.turnSummaryStatus !== 'pending') continue
       this.followParentBrickJob(state, session, brick)
@@ -674,7 +674,8 @@ export class TurnSummarizer implements Lod1BrickSource {
     }
     for (const record of restoredTurnSegments(events, scope)) {
       const key = segmentKey(record.turnStartSeq, record.segmentStartSeq, record.segmentEndSeq)
-      if (!state.segments.has(key)) {
+      const existing = state.segments.get(key)
+      if (existing === undefined) {
         // There can be no in-memory worker for a record first discovered from
         // disk. A pending segment is therefore a dead lock from a prior
         // process: invalidate it. An open super-turn may create a fresh
@@ -683,6 +684,10 @@ export class TurnSummarizer implements Lod1BrickSource {
           ? { ...record, status: 'failed' as const }
           : record
         state.segments.set(key, { record: cleaned })
+      } else if (existing.record.status === 'pending' && record.status !== 'pending') {
+        // A live parent may finish between the two inheritance passes. Adopt
+        // its newly persisted ready/failed record instead of keeping pending.
+        existing.record = record
       }
     }
   }
@@ -1044,6 +1049,11 @@ export class TurnSummarizer implements Lod1BrickSource {
       segment.completion = deferred.completion
       segment.resolveCompletion = deferred.resolve
     }
+    if (segment.waitingOnParentJob !== undefined) {
+      const waiting = this.jobs.get(segment.waitingOnParentJob)
+      if (waiting?.kind === 'segment') return
+      segment.waitingOnParentJob = undefined
+    }
     this.enqueueSegmentJob(state, session, segment)
   }
 
@@ -1161,7 +1171,10 @@ export class TurnSummarizer implements Lod1BrickSource {
         now: this.now,
       })
       signal.throwIfAborted()
-      if (!result.complete) throw new Error(result.error ?? 'incremental tail summary returned incomplete output')
+      if (!result.complete) {
+        if (result.failure !== undefined) throw failureToError(result.failure)
+        throw new Error(result.error ?? 'incremental tail summary returned incomplete output')
+      }
       tailMarkdown = validateTurnSummaryMarkdown(result.summaryMarkdown)
       if (tailMarkdown === undefined) throw new Error('incremental tail summary returned empty Markdown')
       tailUsage = usageRecordOf(result.usage)
@@ -1645,6 +1658,8 @@ export class TurnSummarizer implements Lod1BrickSource {
       } catch (error: unknown) {
         follower.segment.waitingOnParentJob = undefined
         this.warn('could not mirror inherited turn-segment to ' + follower.key + ': ' + errorMessage(error))
+      } finally {
+        follower.segment.resolveCompletion?.()
       }
     }
   }
@@ -1661,6 +1676,7 @@ export class TurnSummarizer implements Lod1BrickSource {
       for (const follower of job.followers ?? []) {
         if (follower.segment.waitingOnParentJob !== job.key) continue
         follower.segment.waitingOnParentJob = undefined
+        follower.segment.resolveCompletion?.()
       }
     }
   }

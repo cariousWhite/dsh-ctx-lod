@@ -11,7 +11,7 @@ import { executeRecall } from '../src/host/recall.js'
 import { ownFoldSourceOf } from '../src/core/spans.js'
 import { Lod2Baker, restoredLodArtifacts } from '../src/host/baker.js'
 import { discoverForkPeers, inheritedRecordFromEvent } from '../src/host/fork-inheritance.js'
-import { TURN_SUMMARY_RECORD_TYPE } from '../src/types.js'
+import { TURN_SEGMENT_RECORD_TYPE, TURN_SUMMARY_RECORD_TYPE } from '../src/types.js'
 import {
   appendAssistantMessage, appendUserMessage, createRealSession, reasoningBlock, restoreRealSession, textBlock,
 } from './fixtures.js'
@@ -363,6 +363,208 @@ describe('zero-rebake Fork sidecar inheritance', () => {
     }
   })
 
+  it('updates an inherited pending segment to ready when the second inheritance pass reads the finished parent record', async () => {
+    const { session: parent, guard } = await managedParent('fork-second-merge-ready')
+    parent.append('turn/start', { turn: 1 } as any)
+    appendUserMessage(parent, 'SECOND_MERGE_PARENT_QUESTION')
+    parent.append('request/header', {
+      header: { config: { provider: 'test-provider', model: 'test-model' } },
+      reason: 'initial',
+    } as any)
+    parent.append('step/start', { turn: 1, step: 1 } as any)
+    appendAssistantMessage(parent, [reasoningBlock('R'.repeat(20_000)), textBlock('SECOND_MERGE_WORK')])
+    const end = parent.append('step/end', { turn: 1, step: 1 } as any)
+    const prefix = await parent.readEvents()
+    const cut = prefix.length
+    const child = restoreRealSession('fork-second-merge-ready-child', prefix, true, cut).session
+    expect(await guard.classify(child)).toBe('managed')
+    const gate = deferred<void>()
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* () {
+        await gate.promise
+        yield* successChunks('## 工作总览\nPARENT_JOB_PENDING_SUMMARY')
+      },
+    })
+    const lookup = {
+      resolveSession: (id: string) => id === String(parent.id) ? parent : undefined,
+      listSessions: () => [parent],
+    }
+    const parentSummarizer = new TurnSummarizer({ llm: fake as any }, {
+      guard, configHash: 'cfg', logger: { warn() {} }, maxRetries: 0,
+      lod0PrebakeTokens: 50, minSegmentRawTokens: 0, getProjections: () => [], forkLookup: lookup,
+    })
+    let flipped = false
+    const appendRecord = (target: Session, type: any, data: any): number => {
+      const seq = appendPluginRecord(target as any, type, data as any)
+      if (target === child && type === TURN_SEGMENT_RECORD_TYPE && data.status === 'pending' && !flipped) {
+        flipped = true
+        const summaryMarkdown = '## 工作总览\nPARENT_FINISHED_BEFORE_SECOND_MERGE'
+        appendPluginRecord(parent, TURN_SEGMENT_RECORD_TYPE, {
+          ...data,
+          status: 'ready',
+          summaryMarkdown,
+          summaryHash: sha256Text(summaryMarkdown),
+          selfSummaryTokens: estimateTokens(summaryMarkdown),
+        } as any)
+      }
+      return seq
+    }
+    const childSummarizer = new TurnSummarizer({ llm: fake as any }, {
+      guard, configHash: 'cfg', logger: { warn() {} }, maxRetries: 0,
+      lod0PrebakeTokens: 50, minSegmentRawTokens: 0, getProjections: () => [], forkLookup: lookup,
+      appendRecord,
+    })
+    try {
+      await parentSummarizer.handleStepEnd(parent, prefix[Number(end.seq)] as any)
+      await waitFor(() => fake.calls.length === 1)
+      expect(restoredTurnSegments(await parent.readEvents())[0]?.status).toBe('pending')
+      await childSummarizer.prepare(child)
+      expect(flipped).toBe(true)
+      const inherited = restoredTurnSegments(await child.readEvents())[0]
+      expect(inherited?.status).toBe('ready')
+      expect(inherited?.summaryMarkdown).toContain('PARENT_FINISHED_BEFORE_SECOND_MERGE')
+    } finally {
+      gate.resolve()
+      childSummarizer.dispose()
+      parentSummarizer.dispose()
+    }
+  })
+
+  it('keeps a newly appearing parent pending segment pending through the second inheritance pass', async () => {
+    const { session: parent, guard } = await managedParent('fork-second-pass-new-pending')
+    parent.append('turn/start', { turn: 1 } as any)
+    appendUserMessage(parent, 'SECOND_PASS_NEW_PENDING_QUESTION')
+    parent.append('request/header', {
+      header: { config: { provider: 'test-provider', model: 'test-model' } },
+      reason: 'initial',
+    } as any)
+    parent.append('step/start', { turn: 1, step: 1 } as any)
+    appendAssistantMessage(parent, [reasoningBlock('R'.repeat(20_000)), textBlock('FIRST_STEP_PENDING_WORK')])
+    const step1End = parent.append('step/end', { turn: 1, step: 1 } as any)
+    parent.append('step/start', { turn: 1, step: 2 } as any)
+    appendAssistantMessage(parent, [reasoningBlock('R'.repeat(200)), textBlock('SECOND_STEP_RESERVED_RANGE')])
+    const step2End = parent.append('step/end', { turn: 1, step: 2 } as any)
+    const prefix = await parent.readEvents()
+    const cut = prefix.length
+    const child = restoreRealSession('fork-second-pass-new-pending-child', prefix, true, cut).session
+    expect(await guard.classify(child)).toBe('managed')
+    const gate = deferred<void>()
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* () {
+        await gate.promise
+        yield* successChunks('## 工作总览\nFIRST_PENDING_SHARED_SUMMARY')
+      },
+    })
+    const lookup = {
+      resolveSession: (id: string) => id === String(parent.id) ? parent : undefined,
+      listSessions: () => [parent],
+    }
+    const parentSummarizer = new TurnSummarizer({ llm: fake as any }, {
+      guard, configHash: 'cfg', logger: { warn() {} }, maxRetries: 0,
+      lod0PrebakeTokens: 50, minSegmentRawTokens: 0, getProjections: () => [], forkLookup: lookup,
+    })
+    let injected = false
+    const appendRecord = (target: Session, type: any, data: any): number => {
+      const seq = appendPluginRecord(target as any, type, data as any)
+      if (!injected && target === child && type === TURN_SEGMENT_RECORD_TYPE && data.segmentId === 'S1-1') {
+        injected = true
+        const s2 = Number(data.segmentEndSeq) + 1
+        const e2 = s2 + 2
+        appendPluginRecord(parent, TURN_SEGMENT_RECORD_TYPE, {
+          ...data,
+          segmentId: 'S1-2',
+          boundarySeq: e2,
+          segmentStartSeq: s2,
+          segmentEndSeq: e2,
+          surfaceStartSeq: s2,
+          surfaceEndSeq: e2,
+          previousSegmentEndSeq: Number(data.segmentEndSeq),
+          coveredMinSeq: s2,
+          coveredMaxSeq: e2,
+          sourceSpans: [[s2, e2]],
+        } as any)
+      }
+      return seq
+    }
+    const childSummarizer = new TurnSummarizer({ llm: fake as any }, {
+      guard, configHash: 'cfg', logger: { warn() {} }, maxRetries: 0,
+      lod0PrebakeTokens: 50, minSegmentRawTokens: 0, getProjections: () => [], forkLookup: lookup,
+      appendRecord,
+    })
+    const follow = vi.fn(() => true)
+    ;(childSummarizer as any).followParentSegmentJob = follow
+    try {
+      await parentSummarizer.handleStepEnd(parent, prefix[Number(step1End.seq)] as any)
+      await waitFor(() => fake.calls.length === 1)
+      await childSummarizer.prepare(child)
+      expect(injected).toBe(true)
+      expect(follow.mock.calls.some(call => call[2]?.record?.segmentId === 'S1-2')).toBe(true)
+      const segments = restoredTurnSegments(await child.readEvents())
+      expect(segments.map(segment => segment.segmentId).sort()).toEqual(['S1-1', 'S1-2'])
+      expect(segments.every(segment => segment.status === 'pending')).toBe(true)
+      expect(Number(step2End.seq)).toBeLessThan(cut)
+    } finally {
+      gate.resolve()
+      childSummarizer.dispose()
+      parentSummarizer.dispose()
+    }
+  })
+
+  it('skips a duplicate child segment summary while waiting on the parent job and completes closure after mirroring', async () => {
+    const { session: parent, guard } = await managedParent('fork-no-duplicate-waiting-child')
+    parent.append('turn/start', { turn: 1 } as any)
+    appendUserMessage(parent, 'WAITING_CHILD_PARENT_QUESTION')
+    parent.append('request/header', {
+      header: { config: { provider: 'test-provider', model: 'test-model' } },
+      reason: 'initial',
+    } as any)
+    parent.append('step/start', { turn: 1, step: 1 } as any)
+    appendAssistantMessage(parent, [reasoningBlock('R'.repeat(20_000)), textBlock('WAITING_CHILD_WORK')])
+    const end = parent.append('step/end', { turn: 1, step: 1 } as any)
+    const gate = deferred<void>()
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* () {
+        await gate.promise
+        yield* successChunks('## 工作总览\nWAITING_CHILD_SHARED_SUMMARY')
+      },
+    })
+    const lookup = {
+      resolveSession: (id: string) => id === String(parent.id) ? parent : undefined,
+      listSessions: () => [parent],
+    }
+    const summarizer = new TurnSummarizer({ llm: fake as any }, {
+      guard, configHash: 'cfg', logger: { warn() {} }, maxRetries: 0,
+      lod0PrebakeTokens: 50, minSegmentRawTokens: 0, getProjections: () => [], forkLookup: lookup,
+    })
+    try {
+      const before = await parent.readEvents()
+      await summarizer.handleStepEnd(parent, before[Number(end.seq)] as any)
+      await waitFor(() => fake.calls.length === 1)
+      const inheritedPrefix = await parent.readEvents()
+      const cut = inheritedPrefix.length
+      const child = restoreRealSession('fork-no-duplicate-waiting-child-id', inheritedPrefix, true, cut).session
+      expect(await guard.classify(child)).toBe('managed')
+      await summarizer.prepare(child)
+      appendAssistantMessage(child, 'CHILD_FINAL_AFTER_SEGMENT')
+      const turnEnd = child.append('turn/end', { turn: 1, reason: { kind: 'completed' } } as any)
+      await summarizer.handleTurnEnd(child, turnEnd)
+      expect(fake.calls).toHaveLength(1)
+      gate.resolve()
+      await waitFor(async () => restoredTurnSummaries(await child.readEvents()).size === 1)
+      await waitFor(async () => restoredLod1Bricks(await child.readEvents())
+        .some(brick => brick.summaryEmbedded === true))
+      expect(fake.calls).toHaveLength(1)
+      expect([...restoredTurnSummaries(await child.readEvents()).values()][0]?.summaryMarkdown)
+        .toContain('WAITING_CHILD_SHARED_SUMMARY')
+    } finally {
+      gate.resolve()
+      summarizer.dispose()
+    }
+  })
+
   it('refreshes live peer events before the second inheritance pass', async () => {
     const { session: parent, guard } = await managedParent('fork-source-refresh-peers')
     const end1 = appendCompletedTurn(parent, 1, false, 'REFRESH_ONE')
@@ -616,5 +818,38 @@ describe('persisted Fork parent discovery', () => {
     expect(candidates['fork-anchor-first-miss']!.calls).toEqual([[0, 1]])
     expect(candidates['fork-anchor-last-miss']!.calls).toEqual([[0, 1], [cut - 1, 1]])
     expect(candidates['fork-anchor-match']!.calls).toEqual([[0, 1], [cut - 1, 1], [0, cut], [cut, undefined]])
+  })
+
+  it('slices persisted prefix reads defensively when a handle ignores the requested length', async () => {
+    const { session } = createRealSession('fork-slice-ignored-length')
+    session.append('turn/start', { turn: 1 } as any)
+    appendUserMessage(session, 'slice anchor question')
+    appendAssistantMessage(session, 'slice anchor answer')
+    const childEvents = await session.readEvents()
+    const cut = childEvents.length
+    const child = seededForkView(session, cut)
+    const candidateEvents = [
+      ...childEvents,
+      { ...childEvents[cut - 1], seq: cut, time: 123 } as any,
+    ]
+    const calls: [number, number | undefined][] = []
+    const createdAt = Number(session.header?.createdAt ?? 0)
+    const lookup: any = {
+      getPersistence: () => ({
+        list: async () => [{ header: { id: 'fork-slice-parent', createdAt } }],
+        open: async () => ({
+          read: async (offset = 0, length?: number) => {
+            calls.push([offset, length])
+            return { events: candidateEvents.slice(offset) }
+          },
+          close: async () => undefined,
+        }),
+      }),
+    }
+    const peers = await discoverForkPeers(child, childEvents, lookup)
+    expect(peers).toHaveLength(1)
+    expect(peers[0]!.events.map(event => Number(event.seq))).toEqual(candidateEvents.map(event => Number(event.seq)))
+    expect(new Set(peers[0]!.events.map(event => Number(event.seq))).size).toBe(peers[0]!.events.length)
+    expect(calls).toEqual([[0, 1], [cut - 1, 1], [0, cut], [cut, undefined]])
   })
 })

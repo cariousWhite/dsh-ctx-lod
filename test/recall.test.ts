@@ -25,6 +25,7 @@ import {
 } from './fixtures.js'
 import { estimateTokens } from '../src/core/tokens.js'
 import { sha256Text } from '../src/core/turn-summary.js'
+import * as turnIndex from '../src/core/turn-index.js'
 import { LOD1_BRICK_RECORD_TYPE, TURN_SUMMARY_RECORD_TYPE, type Lod1BrickRecord } from '../src/types.js'
 
 function sessionWith(count: number, fill = 'filler'): FakeSession {
@@ -868,6 +869,23 @@ describe('ctx_recall background brick inventory and lookup', () => {
     expect(missingTurn.code).toBe('not_found')
     expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, official)).toEqual([])
     expect((await executeRecall(session as any, { id: 'L1-99' })).code).toBe('not_found')
+  })
+
+  it('reuses one turn-index context for an official-id background brick lookup', async () => {
+    const session = new FakeSession('background-id-context', backgroundEvents(true))
+    const buildContext = vi.spyOn(turnIndex, 'buildLod1CardIdContext')
+    const idForTurn = vi.spyOn(turnIndex, 'lod1CardIdForTurn')
+    try {
+      const official = await executeRecall(session as any, { id: 'L1-1' })
+      expect(official.code).toBeUndefined()
+      expect(buildContext).toHaveBeenCalledTimes(1)
+      expect(idForTurn).toHaveBeenCalled()
+      const context = buildContext.mock.results[0]?.value
+      expect(idForTurn.mock.calls.some(call => call[2] === context)).toBe(true)
+    } finally {
+      buildContext.mockRestore()
+      idForTurn.mockRestore()
+    }
   })
 
   it('lists an uncommitted L2 artifact under its permanent id and returns its effective text without committing it', async () => {

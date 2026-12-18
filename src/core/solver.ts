@@ -910,8 +910,9 @@ function evaluateFormalLayer(
   // At LOD1, interim segments may independently push replace pressure past
   // M1 while the formal LOD1 bucket is still below P1. Do not discard an
   // already-paid tolerance prefix before checking ready artifacts.
-  if (formalTokens < toleranceFloor
-    && !(level === 1 && replacePressure >= thresholds.replace)) return
+  const segmentReplaceRelief = level === 1 && replacePressure >= thresholds.replace
+  if (formalTokens < toleranceFloor && !segmentReplaceRelief) return
+  const readyMinimum = segmentReplaceRelief && formalTokens < toleranceFloor ? 0 : toleranceFloor
   const islands = collectLayerIslands(blocks, level)
   if (islands.length === 0) return
   const isAvailablePrefix = (block: SolverBlock): boolean => isFormalLayerCard(block, level) && !isPinned(block)
@@ -936,7 +937,7 @@ function evaluateFormalLayer(
     ))
   }
   for (const island of islands) {
-    const readyPrefix = findReadyPrefix(candidates, blocks, island.startBlock, level + 1, isAvailablePrefix, toleranceFloor)
+    const readyPrefix = findReadyPrefix(candidates, blocks, island.startBlock, level + 1, isAvailablePrefix, readyMinimum)
     if (readyPrefix !== undefined) {
       if (replacePressure >= thresholds.replace) pushPromotion(prepared, readyPrefix, actions)
       return
@@ -958,7 +959,7 @@ function evaluateFormalLayer(
   if (replacePressure < thresholds.replace) return
   const fallback = islands.find(island => island.cards.length >= 2)
   if (fallback === undefined) return
-  if (hasActiveLeftmostPrebake(blocks, fallback.startBlock, level + 1, toleranceFloor, input.activePrebakes)) return
+  if (hasActiveLeftmostPrebake(blocks, fallback.startBlock, level + 1, 0, input.activePrebakes)) return
   promoteOrRequest({ startBlock: fallback.startBlock, endBlock: fallback.endBlock, tokens: fallback.tokens }, true)
 }
 

@@ -31,6 +31,11 @@ interface StructuredInput {
   readonly sections: readonly unknown[]
 }
 
+export interface SequencedSystemMessage {
+  readonly seq: number
+  readonly message: SystemMessage
+}
+
 export interface MergeSystemMessagesOptions {
   /**
    * System messages appended after the merged group in the complete session
@@ -38,6 +43,16 @@ export interface MergeSystemMessagesOptions {
    * not be written back to the host projection by the newer merged event.
    */
   readonly laterMessages?: readonly SystemMessage[]
+  /** True when a surviving system message exists left of this merge group. */
+  readonly hasEarlierSystemMessages?: boolean
+  /** Event seqs parallel to `messages`, used to avoid overwriting newer deltas. */
+  readonly sourceSeqs?: readonly number[]
+  /**
+   * Every system/message outside the merge group with its log seq. Host
+   * projection is append-only, so any non-group delta newer than a section's
+   * own source seq must suppress writing that section at the new merged seq.
+   */
+  readonly externalMessages?: readonly SequencedSystemMessage[]
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -51,21 +66,38 @@ function structuredInput(message: SystemMessage): StructuredInput | undefined {
   if (!isRecord(source) || source.kind !== 'system-prompt') return undefined
   if (source.reset === true || source.complete === true) return undefined
   if (!Array.isArray(source.sections) || !Array.isArray(message.content)) return undefined
+  for (const block of message.content) {
+    if (!isRecord(block) || block.type !== 'text' || typeof block.text !== 'string') return undefined
+  }
   const names = new Set<string>()
+  const referenced = new Set<number>()
   for (const raw of source.sections) {
     if (!isRecord(raw) || typeof raw.name !== 'string' || raw.name.length === 0) return undefined
     if (names.has(raw.name)) return undefined
     names.add(raw.name)
     if (raw.state === 'retired') {
       if ('contentIndex' in raw && raw.contentIndex !== undefined) return undefined
-      if (raw.noticeIndex !== undefined && !validNoticeIndexes(message, raw.noticeIndex)) return undefined
+      if (raw.noticeIndex !== undefined) {
+        if (!validNoticeIndexes(message, raw.noticeIndex)) return undefined
+        for (const index of raw.noticeIndex) referenced.add(index)
+      }
       continue
     }
     if (raw.state !== 'active' || !Number.isFinite(raw.order)) return undefined
     if (typeof raw.contentIndex !== 'number' || !Number.isSafeInteger(raw.contentIndex) || raw.contentIndex < 0) return undefined
     const block = message.content[raw.contentIndex] as unknown
     if (!isRecord(block) || block.type !== 'text' || typeof block.text !== 'string') return undefined
-    if (raw.noticeIndex !== undefined && !validNoticeIndexes(message, raw.noticeIndex)) return undefined
+    referenced.add(raw.contentIndex)
+    if (raw.noticeIndex !== undefined) {
+      if (!validNoticeIndexes(message, raw.noticeIndex)) return undefined
+      for (const index of raw.noticeIndex) referenced.add(index)
+    }
+  }
+  // Unindexed blocks are invisible to section folding. Treat such messages as
+  // opaque so a subsequent merge concatenates them instead of silently losing
+  // their content (important for safe `sections: []` no-op replacements).
+  for (let index = 0; index < message.content.length; index += 1) {
+    if (!referenced.has(index)) return undefined
   }
   return { sections: source.sections }
 }
@@ -116,30 +148,64 @@ export function mergeSystemMessages(
   if (messages.some(message => !canonicalMessage(message))) return fallbackMessage(messages)
   const effective = new Map<string, EffectiveSection>()
   const activeInGroup = new Set<string>()
-  for (const message of messages) {
+  const sourceSeqByName = new Map<string, number>()
+  for (let messageIndex = 0; messageIndex < messages.length; messageIndex += 1) {
+    const message = messages[messageIndex] as SystemMessage
+    const sourceSeq = options.sourceSeqs?.[messageIndex]
     const source = message.source as unknown as StructuredInput
     for (const raw of source.sections) {
       const section = raw as Record<string, unknown>
       const name = section.name as string
       if (section.state === 'retired') {
-        if (activeInGroup.has(name)) {
+        if (activeInGroup.has(name) && options.hasEarlierSystemMessages !== true) {
           effective.delete(name)
+          sourceSeqByName.delete(name)
         } else {
           const noticeIndexes = section.noticeIndex as readonly number[] | undefined
           const notices = (noticeIndexes ?? []).map(index =>
             (message.content[index] as unknown as { readonly text: string }).text)
           effective.set(name, { kind: 'retired', name, notices })
+          if (sourceSeq !== undefined) sourceSeqByName.set(name, sourceSeq)
+          else sourceSeqByName.delete(name)
         }
         continue
       }
       const block = message.content[section.contentIndex as number] as { readonly text: string }
       activeInGroup.add(name)
       effective.set(name, { kind: 'active', name, order: section.order as number, text: block.text })
+      if (sourceSeq !== undefined) sourceSeqByName.set(name, sourceSeq)
+      else sourceSeqByName.delete(name)
     }
   }
-  const superseded = collectLaterSupersession(options.laterMessages ?? [])
-  const remaining = [...effective.values()].filter(section =>
-    !superseded.all && !superseded.names.has(section.name))
+  const later = inspectLaterMessages(options.laterMessages ?? [])
+  let contentSupersededNames: ReadonlySet<string> = new Set<string>()
+  let sourceSupersededNames: ReadonlySet<string> = new Set<string>()
+  let suppressAllSourceSections = false
+  if (options.externalMessages !== undefined) {
+    const externalNames = new Set<string>()
+    for (const item of options.externalMessages) {
+      const inspected = inspectIncrementalSystemMessage(item.message)
+      if (inspected === undefined) {
+        suppressAllSourceSections = true
+        break
+      }
+      for (const name of inspected.touched) {
+        const sourceSeq = sourceSeqByName.get(name)
+        if (sourceSeq === undefined || item.seq > sourceSeq) externalNames.add(name)
+      }
+    }
+    sourceSupersededNames = externalNames
+    // Model-visible content may only drop an old section for a confirmed,
+    // valid right-side update. Reset/complete/opaque later messages preserve all
+    // merged content and only suppress host section write-back.
+    if (!later.unsafe) contentSupersededNames = later.activeNames
+  } else if (later.unsafe) {
+    suppressAllSourceSections = true
+  } else {
+    sourceSupersededNames = later.touched
+    contentSupersededNames = later.activeNames
+  }
+  const remaining = [...effective.values()].filter(section => !contentSupersededNames.has(section.name))
   const active = remaining
     .filter((section): section is EffectiveActive => section.kind === 'active')
     .sort((a, b) => a.order - b.order || compareText(a.name, b.name))
@@ -154,7 +220,9 @@ export function mergeSystemMessages(
   for (const section of active) {
     const contentIndex = content.length
     content.push({ type: 'text', text: section.text })
-    sections.push({ name: section.name, order: section.order, state: 'active', contentIndex })
+    if (!suppressAllSourceSections && !sourceSupersededNames.has(section.name)) {
+      sections.push({ name: section.name, order: section.order, state: 'active', contentIndex })
+    }
   }
   for (const section of retired) {
     const noticeIndex: number[] = []
@@ -162,9 +230,11 @@ export function mergeSystemMessages(
       noticeIndex.push(content.length)
       content.push({ type: 'text', text: notice })
     }
-    sections.push(noticeIndex.length === 0
-      ? { name: section.name, state: 'retired' }
-      : { name: section.name, state: 'retired', noticeIndex })
+    if (!suppressAllSourceSections && !sourceSupersededNames.has(section.name)) {
+      sections.push(noticeIndex.length === 0
+        ? { name: section.name, state: 'retired' }
+        : { name: section.name, state: 'retired', noticeIndex })
+    }
   }
   return {
     id: randomUUID() as SystemMessage['id'],
@@ -177,20 +247,40 @@ export function mergeSystemMessages(
   }
 }
 
-function collectLaterSupersession(messages: readonly SystemMessage[]): {
-  readonly all: boolean
-  readonly names: ReadonlySet<string>
+interface IncrementalInspection {
+  readonly touched: ReadonlySet<string>
+  readonly activeNames: ReadonlySet<string>
+}
+
+function inspectIncrementalSystemMessage(message: SystemMessage): IncrementalInspection | undefined {
+  const source = message.source as unknown
+  if (!isRecord(source) || source.kind !== 'system-prompt') return undefined
+  if (source.reset === true || source.complete === true) return undefined
+  const structured = structuredInput(message)
+  if (structured === undefined) return undefined
+  const touched = new Set<string>()
+  const activeNames = new Set<string>()
+  for (const raw of structured.sections) {
+    const section = raw as Record<string, unknown>
+    const name = section.name as string
+    touched.add(name)
+    if (section.state === 'active') activeNames.add(name)
+  }
+  return { touched, activeNames }
+}
+
+function inspectLaterMessages(messages: readonly SystemMessage[]): {
+  readonly unsafe: boolean
+  readonly touched: ReadonlySet<string>
+  readonly activeNames: ReadonlySet<string>
 } {
   const names = new Set<string>()
+  const activeNames = new Set<string>()
   for (const message of messages) {
-    const source = message.source as unknown
-    if (!isRecord(source) || source.kind !== 'system-prompt') return { all: true, names }
-    if (source.reset === true || source.complete === true) return { all: true, names }
-    if (!Array.isArray(source.sections)) return { all: true, names }
-    for (const raw of source.sections) {
-      if (!isRecord(raw) || typeof raw.name !== 'string') return { all: true, names }
-      names.add(raw.name)
-    }
+    const inspected = inspectIncrementalSystemMessage(message)
+    if (inspected === undefined) return { unsafe: true, touched: new Set(), activeNames: new Set() }
+    for (const name of inspected.touched) names.add(name)
+    for (const name of inspected.activeNames) activeNames.add(name)
   }
-  return { all: false, names }
+  return { unsafe: false, touched: names, activeNames }
 }

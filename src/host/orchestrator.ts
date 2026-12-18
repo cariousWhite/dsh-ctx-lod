@@ -998,7 +998,7 @@ export class Orchestrator {
       ...block,
       zoomHeat: zoomHeatFor(block, state.heatHits),
     }))
-    const blocks = coalesceLogicalTurnBlocks(solverBlocks).map(block => ({
+    const blocks = coalesceLogicalTurnBlocks(solverBlocks, events).map(block => ({
       ...block,
       zoomHeat: zoomHeatFor(block, state.heatHits),
     }))

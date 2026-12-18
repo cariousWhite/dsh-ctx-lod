@@ -187,10 +187,11 @@ export async function discoverForkPeers(
         if (last === undefined || JSON.stringify(last) !== JSON.stringify(childEvents[cut - 1])) continue
       }
       const prefix = await handle.read(0, cut)
-      if (prefix.events.length < cut || !sameInheritedPrefix(childEvents, prefix.events, cut)) continue
+      const prefixEvents = prefix.events.slice(0, cut)
+      if (prefixEvents.length < cut || !sameInheritedPrefix(childEvents, prefixEvents, cut)) continue
       const tail = await handle.read(cut)
       const tailEvents = tail.events.filter(event => Number(event.seq) >= cut)
-      peers.set(id, { id, events: [...prefix.events, ...tailEvents] })
+      peers.set(id, { id, events: [...prefixEvents, ...tailEvents] })
     } catch {
       // Absent/migration-blocked/unreadable historical sessions degrade quietly.
     } finally {

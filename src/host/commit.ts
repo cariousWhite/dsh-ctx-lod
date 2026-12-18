@@ -610,14 +610,26 @@ export async function commitHigherLodFold(options: CommitHigherLodFoldOptions): 
       if (leftEvent?.type === 'system/message') {
         // Gravity lands on the adjacent system head: merge all collided sections
         // into that existing position and collapse the card range in one host batch.
-        const groupMaxSeq = Math.max(Number(leftSeq), ...interveningSystemSeqs)
-        const laterMessages = events
-          .filter(event => Number(event.seq) > groupMaxSeq && event.type === 'system/message')
+        const groupSeqs = [Number(leftSeq), ...interveningSystemSeqs]
+        const groupSet = new Set(groupSeqs)
+        const externalMessages = events
+          .filter(event => event.type === 'system/message' && !groupSet.has(Number(event.seq)))
+          .map(event => ({ seq: Number(event.seq), message: systemMessageOf(event) }))
+        const laterMessages = baseline.baselineNodes.slice(endIndex + 1)
+          .map(nodeSeq => events[nodeSeq])
+          .filter((event): event is SessionEvent => event?.type === 'system/message')
           .map(systemMessageOf)
+        const hasEarlierSystemMessages = baseline.baselineNodes.slice(0, leftIndex)
+          .some(nodeSeq => events[nodeSeq]?.type === 'system/message')
         const merged = mergeSystemMessages([
           systemMessageOf(leftEvent),
           ...systemEvents.map(systemMessageOf),
-        ], { laterMessages })
+        ], {
+          sourceSeqs: groupSeqs,
+          externalMessages,
+          laterMessages,
+          hasEarlierSystemMessages,
+        })
         const cardMessage: UserMessage = {
           id: randomUUID() as UserMessage['id'],
           role: 'user',
@@ -649,11 +661,21 @@ export async function commitHigherLodFold(options: CommitHigherLodFoldOptions): 
         // A frozen higher-level card floor is never crossed. Materials coalesce
         // into one settled system message inserted just left of the new card,
         // then the remaining parent range collapses in the same atomic batch.
-        const groupMaxSeq = Math.max(...interveningSystemSeqs)
-        const laterMessages = events
-          .filter(event => Number(event.seq) > groupMaxSeq && event.type === 'system/message')
+        const groupSeqs = [...interveningSystemSeqs]
+        const groupSet = new Set(groupSeqs)
+        const externalMessages = events
+          .filter(event => event.type === 'system/message' && !groupSet.has(Number(event.seq)))
+          .map(event => ({ seq: Number(event.seq), message: systemMessageOf(event) }))
+        const laterMessages = baseline.baselineNodes.slice(endIndex + 1)
+          .map(nodeSeq => events[nodeSeq])
+          .filter((event): event is SessionEvent => event?.type === 'system/message')
           .map(systemMessageOf)
-        const merged = mergeSystemMessages(systemEvents.map(systemMessageOf), { laterMessages })
+        const merged = mergeSystemMessages(systemEvents.map(systemMessageOf), {
+          sourceSeqs: groupSeqs,
+          externalMessages,
+          laterMessages,
+          hasEarlierSystemMessages: true,
+        })
         const firstSeq = baseline.baselineNodes[startIndex] as SessionSeq
         const remainingStart = baseline.baselineNodes[startIndex + 1]
         if (remainingStart === undefined) {

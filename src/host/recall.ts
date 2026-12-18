@@ -1171,10 +1171,11 @@ function findBackgroundBrickByCardId(
   events: readonly SessionEvent[],
   cardId: string,
   scope?: ArchiveFileScope,
+  context?: Lod1CardIdContext,
 ): Lod1BrickRecord | undefined {
   const normalized = normalizeCardId(cardId)
   if (normalized === undefined || !normalized.startsWith('L1-')) return undefined
-  return restoredLod1Bricks(events, scope).find(record => backgroundBrickId(events, record) === normalized)
+  return restoredLod1Bricks(events, scope).find(record => backgroundBrickId(events, record, context) === normalized)
 }
 
 function backgroundArtifacts(
@@ -1244,7 +1245,7 @@ function errorRecallResult(code: 'not_found' | 'not_committed', message: string)
   }
 }
 
-function archiveUnavailableResult(events: readonly SessionEvent[], requestedId: string): RecallResult {
+function archiveUnavailableResult(requestedId: string): RecallResult {
   return errorRecallResult('not_found', 'archive id ' + requestedId + ' was not found in this session')
 }
 
@@ -2103,7 +2104,12 @@ export async function executeRecall(
     const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
     const target = findArchiveById(events, cardId, new Set([...session.surface.nodes].map(Number)))
     if (target === undefined) {
-      const background = findBackgroundBrickByCardId(events, cardId, session.header?.cwd)
+      const background = findBackgroundBrickByCardId(
+        events,
+        cardId,
+        session.header?.cwd,
+        buildLod1CardIdContext(events),
+      )
       if (background !== undefined) {
         if (hasQuery) {
           return executeQueryRecall(session, rawArgs, { id: cardId, sourceSpans: background.sourceSpans }, events)
@@ -2121,7 +2127,7 @@ export async function executeRecall(
           return executeBackgroundArtifactRecall(session, rawArgs, artifact)
         }
       }
-      return archiveUnavailableResult(events, cardId)
+      return archiveUnavailableResult(cardId)
     }
     if (hasQuery) {
       return executeQueryRecall(session, rawArgs, { id: cardId, sourceSpans: target.source.sourceSpans }, events)

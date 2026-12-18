@@ -516,6 +516,64 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
     summarizer.dispose()
   })
 
+  it('does not retry an AUTH failure from the super-turn tail LLM call', async () => {
+    const { session, guard } = await managed('super-tail-auth-no-retry')
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* (index: number) {
+        if (index === 0) {
+          for (const chunk of successChunks(SEGMENT_MD)) yield chunk
+          return
+        }
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: { message: 'bad credentials', code: 'AUTH', status: 401 },
+          },
+        } as StreamChunk
+      },
+    })
+    const waits: number[] = []
+    const summarizer = new TurnSummarizer({ llm: fake as any }, {
+      guard,
+      configHash: 'cfg',
+      logger: { warn() {} },
+      thresholdTokens: 100,
+      lod0PrebakeTokens: 400,
+      minSegmentRawTokens: 1,
+      maxRetries: 2,
+      retryBaseDelayMs: 10,
+      retryMaxDelayMs: 20,
+      wait: async (delay: number) => { waits.push(delay) },
+    })
+    try {
+      session.append('turn/start', { turn: 1 } as any)
+      appendUserMessage(session, 'SUPER_TAIL_AUTH_USER')
+      appendHeader(session)
+      appendStep(session, 1, 1, 'R'.repeat(1000), 'STEP_ONE_WORK')
+      const step2 = appendStep(session, 1, 2, 'R'.repeat(1000), 'STEP_TWO_WORK')
+      const before = await session.readEvents()
+      await summarizer.handleStepEnd(session, before[step2.endSeq] as any)
+      await waitFor(async () => restoredTurnSegments(await session.readEvents())
+        .some(segment => segment.status === 'ready'))
+      expect(fake.calls).toHaveLength(1)
+
+      appendStep(session, 1, 3, 'T'.repeat(1000), 'TAIL_WORK_AUTH')
+      appendAssistantMessage(session, 'FINAL_REPLY_AUTH')
+      const turnEnd = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } } as any)
+      await summarizer.handleTurnEnd(session, turnEnd)
+      await waitFor(() => fake.calls.length === 2)
+      await waitFor(async () => restoredLod1Bricks(await session.readEvents())
+        .some(brick => brick.turnSummaryStatus === 'failed'))
+      await new Promise<void>(resolve => setTimeout(resolve, 20))
+      expect(fake.calls).toHaveLength(2)
+      expect(waits).toEqual([])
+    } finally {
+      summarizer.dispose()
+    }
+  })
+
   it('restores a ready Segment sidecar on restart/fork and commits identical frozen bytes with no extra model call', async () => {
     const { session, guard } = await managed('super-restore')
     const fake = createFakeLlm({
