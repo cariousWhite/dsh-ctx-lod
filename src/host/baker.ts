@@ -35,7 +35,7 @@ import {
   lodArtifactFromRecord,
 } from '../core/lod2.js'
 import { formatCardId, nextCardId, parseCardId } from '../core/card-meta.js'
-import type { BackgroundBakeStatus, BackgroundBakeTask, LodArtifact, LodArtifactRecord } from '../types.js'
+import type { BackgroundBakeStatus, BackgroundBakeTask, BakeAdmission, LodArtifact, LodArtifactRecord } from '../types.js'
 import { replayBoundary, runHotPrefixSummary } from './hot-prefix.js'
 import { withActiveFoldLock } from './commit.js'
 import {
@@ -91,6 +91,24 @@ interface SessionWarehouse {
   readonly cooled: Set<string>
   /** Permanently cooled jobs retained only for read-only status visibility. */
   readonly failed: Map<string, BakerJob>
+  /** Synchronous admission refusals that never became a runnable job. */
+  readonly rejected: Map<string, RejectedBake>
+}
+
+interface RejectedBake {
+  readonly key: string
+  readonly targetLevel?: number
+  readonly parentFoldSeqs: readonly number[]
+  readonly parentCardIds: readonly string[]
+  readonly reason: string
+  readonly at: number
+}
+
+interface MirrorMeta {
+  readonly sessionId: string
+  readonly request: PrebakeRequest
+  readonly parentCardIds: readonly string[]
+  readonly at: number
 }
 
 interface BakerJob {
@@ -340,6 +358,7 @@ export class Lod2Baker {
   private readonly prepared = new Map<string, Promise<void>>()
   private readonly forkPeerIds = new Map<string, readonly string[]>()
   private readonly mirrorJobs = new Map<string, Promise<LodArtifact | undefined>>()
+  private readonly mirrorMeta = new Map<string, MirrorMeta>()
   private readonly cachedBoundaries = new Map<string, number | null>()
   private readonly cacheWaiters = new Map<string, Set<() => void>>()
   private readonly lanes = new Map<string, SessionLane>()
@@ -450,6 +469,12 @@ export class Lod2Baker {
     const existing = this.mirrorJobs.get(key)
     if (existing !== undefined) return existing
     const childId = String(child.id)
+    this.mirrorMeta.set(key, {
+      sessionId: childId,
+      request: parentJob.request,
+      parentCardIds: [...parentJob.parentCardIds],
+      at: this.now(),
+    })
     const mirrored = parentJob.promise.then(async (artifact) => {
       if (artifact === undefined || this.disposed || !this.stores.has(childId)) return undefined
       if (this.guard !== undefined && !this.guard.isManaged(child)) return undefined
@@ -478,7 +503,10 @@ export class Lod2Baker {
       }
     }).catch(() => undefined)
     const tracked = mirrored.finally(() => {
-      if (this.mirrorJobs.get(key) === tracked) this.mirrorJobs.delete(key)
+      if (this.mirrorJobs.get(key) === tracked) {
+        this.mirrorJobs.delete(key)
+        this.mirrorMeta.delete(key)
+      }
     })
     this.mirrorJobs.set(key, tracked)
     return tracked
@@ -506,7 +534,7 @@ export class Lod2Baker {
       }
     }
     const now = this.now()
-    return jobs
+    const result: BackgroundBakeTask[] = jobs
       .sort((a, b) => a.startedAt - b.startedAt || a.key.localeCompare(b.key))
       .map(job => ({
         kind: 'lod2',
@@ -519,6 +547,41 @@ export class Lod2Baker {
         attempts: job.attempts,
         ...(job.lastError === undefined ? {} : { lastError: job.lastError }),
       }))
+    if (store !== undefined) {
+      for (const rejected of store.rejected.values()) {
+        if (jobs.some(job => job.key === rejected.key)) continue
+        result.push({
+          kind: 'lod2',
+          key: rejected.key,
+          ...(rejected.targetLevel === undefined ? {} : { targetLevel: rejected.targetLevel }),
+          ...(rejected.parentFoldSeqs.length === 0 ? {} : { parentFoldSeqs: [...rejected.parentFoldSeqs] }),
+          parentCardIds: [...rejected.parentCardIds],
+          status: 'rejected',
+          elapsedMs: Math.max(0, Math.round(now - rejected.at)),
+          attempts: 0,
+          lastError: rejected.reason,
+        })
+      }
+    }
+    for (const [key, mirror] of this.mirrorMeta) {
+      if (mirror.sessionId !== sessionId) continue
+      result.push({
+        kind: 'lod2', key,
+        targetLevel: mirror.request.targetLevel,
+        parentFoldSeqs: [...mirror.request.parentFoldSeqs],
+        parentCardIds: [...mirror.parentCardIds],
+        status: 'waiting-cache',
+        elapsedMs: Math.max(0, Math.round(now - mirror.at)),
+        attempts: 0,
+        lastError: 'mirroring an ancestor bake',
+      })
+    }
+    return result.sort((a, b) => a.key.localeCompare(b.key))
+  }
+
+  /** ArtifactSource spelling used by the orchestrator's live-prefix lock. */
+  listBakeTasks(sessionId: string): BackgroundBakeTask[] {
+    return this.listTasks(sessionId)
   }
 
   /** Called by Orchestrator whenever the main-model cached prefix boundary changes. */
@@ -564,72 +627,108 @@ export class Lod2Baker {
     }
   }
 
-  /**
-   * Enqueue one pre-bake request. The returned promise never rejects: permanent
-   * failures cool the key and resolve undefined so callers cannot leak an
-   * unhandled rejection into the main conversation.
-   */
+  /** Compatibility wrapper for callers that only consume the eventual artifact. */
   enqueue(request: PrebakeRequest, trigger?: BakerTrigger): Promise<LodArtifact | undefined> {
-    if (this.disposed) return Promise.resolve(undefined)
+    return this.submit(request, trigger).promise
+  }
+
+  /**
+   * Admit one pre-bake request and synchronously return why it did or did not
+   * become a runnable job. The eventual promise still never rejects. Every
+   * refusal with a session id is also retained as a visible rejected task.
+   */
+  submit(request: PrebakeRequest, trigger?: BakerTrigger): { admission: BakeAdmission; promise: Promise<LodArtifact | undefined> } {
     const sessionId = typeof request?.sessionId === 'string' ? request.sessionId : ''
-    const session = trigger?.session ?? (sessionId.length > 0 ? this.resolveSession?.(sessionId) : undefined)
-    if (session === undefined || String(session.id) !== sessionId
-      || !Number.isSafeInteger(request.targetLevel) || request.targetLevel < 2
-      || !Array.isArray(request.parentFoldSeqs) || request.parentFoldSeqs.length === 0) {
-      this.logger.warn('dsh-ctx-lod: ignored malformed or unresolvable pre-bake request')
-      return Promise.resolve(undefined)
+    let key = sessionId.length > 0 ? sessionId + '|invalid' : 'invalid'
+    const rejected = (reason: string): { admission: BakeAdmission; promise: Promise<LodArtifact | undefined> } => {
+      if (sessionId.length > 0 && !this.disposed) {
+        const store = this.storeOf(sessionId)
+        store.rejected.set(key, {
+          key, reason, at: this.now(),
+          ...(Number.isSafeInteger(request?.targetLevel) ? { targetLevel: request.targetLevel } : {}),
+          parentFoldSeqs: Array.isArray(request?.parentFoldSeqs)
+            ? request.parentFoldSeqs.filter((seq): seq is number => typeof seq === 'number' && Number.isSafeInteger(seq))
+            : [],
+          parentCardIds: request?.parentCardIds !== undefined && request.parentCardIds.length > 0
+            ? [...request.parentCardIds]
+            : (Array.isArray(request?.parentFoldSeqs) ? request.parentFoldSeqs.map(seq => 'seq:' + String(seq)) : []),
+        })
+      }
+      this.logger.warn('dsh-ctx-lod: pre-bake request rejected (' + reason + ')')
+      return { admission: { accepted: false, status: 'rejected', key, reason }, promise: Promise.resolve(undefined) }
     }
-    if (this.guard !== undefined && !this.guard.isManaged(session)) return Promise.resolve(undefined)
-    if (!this.statusBindings.has(session as unknown as object)) {
-      this.statusBindings.add(session as unknown as object)
-      registerBackgroundTaskProvider(session, () => this.listTasks(String(session.id)))
-    }
-    if (trigger?.lastCachedNodeSeq !== undefined) {
-      this.noteCachedBoundary(sessionId, trigger.lastCachedNodeSeq ?? null)
-    }
+    try {
+      if (this.disposed) return { admission: { accepted: false, status: 'rejected', key, reason: 'baker disposed' }, promise: Promise.resolve(undefined) }
+      const session = trigger?.session ?? (sessionId.length > 0 ? this.resolveSession?.(sessionId) : undefined)
+      if (session === undefined || String(session.id) !== sessionId) return rejected('session unavailable or id mismatch')
+      if (!Number.isSafeInteger(request.targetLevel) || request.targetLevel < 2) return rejected('invalid targetLevel')
+      if (!Array.isArray(request.parentFoldSeqs) || request.parentFoldSeqs.length === 0) return rejected('empty parentFoldSeqs')
+      key = bakerJobKey(sessionId, request.targetLevel, request.parentFoldSeqs)
+      if (this.guard !== undefined && !this.guard.isManaged(session)) return rejected('session is not managed')
+      if (!this.statusBindings.has(session as unknown as object)) {
+        this.statusBindings.add(session as unknown as object)
+        registerBackgroundTaskProvider(session, () => this.listTasks(String(session.id)))
+      }
+      if (trigger?.lastCachedNodeSeq !== undefined) {
+        this.noteCachedBoundary(sessionId, trigger.lastCachedNodeSeq ?? null)
+      }
 
-    const key = bakerJobKey(sessionId, request.targetLevel, request.parentFoldSeqs)
-    const existingJob = this.inFlight.get(key)
-    if (existingJob !== undefined) return existingJob.promise
-    const store = this.storeOf(sessionId)
-    const existingArtifact = store.byKey.get(key)
-    if (existingArtifact !== undefined) return Promise.resolve(existingArtifact)
-    if (store.cooled.has(key)) return Promise.resolve(undefined)
+      const existingJob = this.inFlight.get(key)
+      if (existingJob !== undefined) {
+        return { admission: { accepted: false, status: 'duplicate', key, reason: 'same-key task already in flight' }, promise: existingJob.promise }
+      }
+      const store = this.storeOf(sessionId)
+      const existingArtifact = store.byKey.get(key)
+      if (existingArtifact !== undefined) {
+        return { admission: { accepted: false, status: 'duplicate', key, reason: 'artifact already prepared' }, promise: Promise.resolve(existingArtifact) }
+      }
+      if (store.cooled.has(key)) {
+        return { admission: { accepted: false, status: 'rejected', key, reason: 'cooldown active after failed task (clears on restart)' }, promise: Promise.resolve(undefined) }
+      }
 
-    // Scenario B: a Fork whose cut precedes this bake mirrors the exact parent
-    // job promise. No second LLM request is queued for the identical parents.
-    const ancestorJob = this.findAncestorBakerJob(sessionId, request)
-    if (ancestorJob !== undefined) return this.mirrorAncestorArtifact(session, key, ancestorJob)
+      // Scenario B: a Fork whose cut precedes this bake mirrors the exact parent
+      // job promise. No second LLM request is queued for the identical parents.
+      const ancestorJob = this.findAncestorBakerJob(sessionId, request)
+      if (ancestorJob !== undefined) {
+        return {
+          admission: { accepted: true, status: 'waiting-cache', key, reason: 'mirroring ancestor bake' },
+          promise: this.mirrorAncestorArtifact(session, key, ancestorJob),
+        }
+      }
 
-    let resolveJob: (artifact: LodArtifact | undefined) => void = () => undefined
-    const promise = new Promise<LodArtifact | undefined>((resolve) => { resolveJob = resolve })
-    const headerAtEnqueue = headerRouteOf(session)
-    const job: BakerJob = {
-      key,
-      request,
-      session,
-      ...(trigger?.modelSelection === undefined ? {} : { selection: trigger.modelSelection }),
-      ...(headerAtEnqueue === undefined ? {} : { headerAtEnqueue }),
-      controller: new AbortController(),
-      promise,
-      resolve: resolveJob,
-      attempts: 0,
-      settled: false,
-      phase: 'queued',
-      startedAt: this.now(),
-      parentCardIds: request.parentCardIds !== undefined && request.parentCardIds.length > 0
-        ? [...request.parentCardIds]
-        : request.parentFoldSeqs.map(seq => 'seq:' + String(seq)),
+      let resolveJob: (artifact: LodArtifact | undefined) => void = () => undefined
+      const promise = new Promise<LodArtifact | undefined>((resolve) => { resolveJob = resolve })
+      const headerAtEnqueue = headerRouteOf(session)
+      const job: BakerJob = {
+        key,
+        request,
+        session,
+        ...(trigger?.modelSelection === undefined ? {} : { selection: trigger.modelSelection }),
+        ...(headerAtEnqueue === undefined ? {} : { headerAtEnqueue }),
+        controller: new AbortController(),
+        promise,
+        resolve: resolveJob,
+        attempts: 0,
+        settled: false,
+        phase: 'queued',
+        startedAt: this.now(),
+        parentCardIds: request.parentCardIds !== undefined && request.parentCardIds.length > 0
+          ? [...request.parentCardIds]
+          : request.parentFoldSeqs.map(seq => 'seq:' + String(seq)),
+      }
+      store.rejected.delete(key)
+      this.inFlight.set(key, job)
+      let lane = this.lanes.get(sessionId)
+      if (lane === undefined || lane.cancelled) {
+        lane = { sessionId, queue: [], running: false, cancelled: false }
+        this.lanes.set(sessionId, lane)
+      }
+      lane.queue.push(job)
+      this.pump(lane)
+      return { admission: { accepted: true, status: job.phase, key }, promise }
+    } catch (error: unknown) {
+      return rejected('admission exception: ' + errorMessage(error))
     }
-    this.inFlight.set(key, job)
-    let lane = this.lanes.get(sessionId)
-    if (lane === undefined || lane.cancelled) {
-      lane = { sessionId, queue: [], running: false, cancelled: false }
-      this.lanes.set(sessionId, lane)
-    }
-    lane.queue.push(job)
-    this.pump(lane)
-    return promise
   }
 
   /** Abort and forget every queued/in-flight bake for one disposed session. */
@@ -672,12 +771,13 @@ export class Lod2Baker {
     this.prepared.clear()
     this.forkPeerIds.clear()
     this.mirrorJobs.clear()
+    this.mirrorMeta.clear()
   }
 
   private storeOf(sessionId: string): SessionWarehouse {
     let store = this.stores.get(sessionId)
     if (store === undefined) {
-      store = { artifacts: [], byKey: new Map(), cooled: new Set(), failed: new Map() }
+      store = { artifacts: [], byKey: new Map(), cooled: new Set(), failed: new Map(), rejected: new Map() }
       this.stores.set(sessionId, store)
     }
     return store

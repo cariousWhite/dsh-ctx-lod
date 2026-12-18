@@ -203,7 +203,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     brickSource: turnSummarizer,
     solverRules: resolvedConfig.rules,
     onPrebakeRequest: (request, trigger) => {
-      void baker.enqueue(request, trigger)
+      return baker.submit(request, trigger).admission
     },
   })
   let tornDown = false
@@ -219,6 +219,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       ...baker.listTasks(String(session.id)),
       ...turnSummarizer.listTasks(String(session.id)),
     ],
+    diagnostics: session => orchestrator.diagnostics(String(session.id)),
   })), 'ctxlod.ctx_recall'))
   if (resolvedConfig.enableExpTools === true) {
     disposers.push(ctx.effect(() => ctx.tools.register(createExpTurnSummaryTool({

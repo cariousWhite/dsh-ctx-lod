@@ -70,7 +70,7 @@ describe('Phase 3B end-to-end closed loop', () => {
       artifactSource: baker,
       onPrebakeRequest: (request, trigger) => {
         requests.push(request)
-        void baker.enqueue(request, trigger)
+        return baker.submit(request, trigger).admission
       },
     })
     orchestrator.attach(ctx)
@@ -110,8 +110,18 @@ describe('Phase 3B end-to-end closed loop', () => {
         guard: restoredGuard,
         logger: restoredHarness.ctx.logger,
         solverRules: RULES,
-        artifactSource: { list: () => [] },
-        onPrebakeRequest: (request) => { restoredRequests.push(request) },
+        artifactSource: {
+          list: () => [],
+          listBakeTasks: () => restoredRequests.map(request => ({
+            kind: 'lod2' as const, key: request.key, targetLevel: request.targetLevel,
+            parentFoldSeqs: [...request.parentFoldSeqs], parentCardIds: [...(request.parentCardIds ?? [])],
+            status: 'waiting-cache' as const, elapsedMs: 0, attempts: 1,
+          })),
+        },
+        onPrebakeRequest: (request) => {
+          restoredRequests.push(request)
+          return { accepted: true, status: 'queued', key: request.key }
+        },
       })
       restoredOrchestrator.attach(restoredHarness.ctx)
       try {

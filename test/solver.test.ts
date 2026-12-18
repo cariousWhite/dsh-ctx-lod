@@ -237,6 +237,32 @@ describe('SPEC v3 per-layer independent-quota solver', () => {
     ])
   })
 
+  it('bakes a substantial sealed L1 run when a non-L1 barrier splits the layer past P1', () => {
+    // Mirrors the real incident: a restart-injected system message and a retry
+    // notice split the formal L1 cards. The first run alone is below P1, while
+    // the whole formal L1 layer is above it and can never grow across the barrier.
+    const sealed = run(makeBlocks([
+      { kind: 'artifact', level: 1, tokens: 150, foldSeq: 10 },
+      { kind: 'artifact', level: 1, tokens: 150, foldSeq: 11 },
+      { kind: 'artifact', level: 1, tokens: 150, foldSeq: 12 },
+      { kind: 'opaque', tokens: 200 },
+      { kind: 'artifact', level: 1, tokens: 100, foldSeq: 13 },
+      { kind: 'artifact', level: 1, tokens: 100, foldSeq: 14 },
+      { kind: 'artifact', level: 1, tokens: 100, foldSeq: 15 },
+    ]))
+    expect(sealed.prebakeRequests).toEqual([
+      expect.objectContaining({ targetLevel: 2, parentFoldSeqs: [10, 11, 12], windowTokens: 450 }),
+    ])
+    // A trivial run below the 70% tolerance floor is not turned into a wasteful L2.
+    const tiny = run(makeBlocks([
+      { kind: 'artifact', level: 1, tokens: 100, foldSeq: 10 },
+      { kind: 'opaque', tokens: 200 },
+      { kind: 'artifact', level: 1, tokens: 250, foldSeq: 11 },
+      { kind: 'artifact', level: 1, tokens: 250, foldSeq: 12 },
+    ]))
+    expect(tiny.prebakeRequests).toEqual([])
+  })
+
   it('keeps LOD0/LOD1/LOD2+ quotas independent with zero cross-layer borrowing', () => {
     const blocks = makeBlocks([
       { kind: 'artifact', level: 2, tokens: 60, foldSeq: 20 },

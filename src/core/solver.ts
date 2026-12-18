@@ -805,7 +805,15 @@ function evaluateLevel1(
     if (selected.length >= 2 && selectedTokens >= thresholds.prebake) break
   }
   if (selected.length === 0) return
-  if (selectedTokens < thresholds.prebake) return
+  // A permanent non-L1 surface node (for example the replacement system
+  // message appended on restart, or a retry notice) seals this run: later L1
+  // cards can never join it. Once the *whole* formal layer has crossed P1,
+  // allow that already-substantial sealed prefix to bake. Keep the tolerance
+  // floor so a tiny one-off card before a barrier is not turned into a wasteful
+  // L2 summary. Unsealed runs still must reach the real P1 line themselves.
+  const sealedRun = cursor < blocks.length
+  if (selectedTokens < thresholds.prebake
+    && !(sealedRun && selectedTokens >= toleranceFloor)) return
   const startBlock = firstIndex
   const endBlock = cursor - 1
   const candidate = candidates.find(item =>
@@ -871,7 +879,8 @@ function evaluateHigherLevel(
     if (selected.length >= 2 && selectedTokens >= thresholds.prebake) break
   }
   if (selected.length === 0) return
-  if (selectedTokens < thresholds.prebake) {
+  if (selectedTokens < thresholds.prebake
+    && !(cursor < blocks.length && selectedTokens >= toleranceFloor)) {
     // A lone max-size card is allowed only when it alone already crosses Pk;
     // otherwise wait for more same-layer material.
     return

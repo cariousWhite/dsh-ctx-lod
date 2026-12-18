@@ -476,7 +476,18 @@ describe('Orchestrator', () => {
     const { ctx, preStep } = createHarness()
     const orchestrator = makeOrchestrator(ctx, guard, {
       solverRules: { ...RULES },
-      onPrebakeRequest: request => { emitted.push(request) },
+      artifactSource: {
+        list: () => [],
+        listBakeTasks: () => emitted.map(request => ({
+          kind: 'lod2' as const, key: request.key, targetLevel: request.targetLevel,
+          parentFoldSeqs: [...request.parentFoldSeqs], parentCardIds: [...(request.parentCardIds ?? [])],
+          status: 'waiting-cache' as const, elapsedMs: 0, attempts: 1,
+        })),
+      },
+      onPrebakeRequest: request => {
+        emitted.push(request)
+        return { accepted: true, status: 'queued', key: request.key }
+      },
     })
     orchestrator.attach(ctx)
     await preStep(session)

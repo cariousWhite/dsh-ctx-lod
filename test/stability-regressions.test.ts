@@ -170,6 +170,90 @@ describe('calibrated prefix tolerance locks L2+ pre-bake targets', () => {
   })
 })
 
+describe('level-triggered pre-bake reconciliation and diagnostics', () => {
+  it('records a rejected admission, retries from live state, dedupes active work, and exposes diagnostics', async () => {
+    const id = 'reconcile-rejected-admission'
+    const fixture = await hotRestartFixture(id)
+    const rules: SolverRules = { ...RULES, lod1PrebakeTokens: 100, lod1ReplaceTokens: 1_000_000 }
+    let release!: () => void
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* () {
+        await gate
+        yield* successChunks(markdownAnswer('Reconciliation bake completed.'))
+      },
+    })
+    let managed = false
+    const baker = new Lod2Baker({ llm: fake }, {
+      guard: { isManaged: () => managed }, logger: quietLogger(),
+      maxRetries: 0, retryBaseDelayMs: 1, retryMaxDelayMs: 2,
+    })
+    const h = orchestrationContext(fake, 1_000_000)
+    const requests: PrebakeRequest[] = []
+    const orchestrator = new Orchestrator(h.ctx, {
+      configHash: 'cfg', guard: fixture.guard, logger: h.ctx.logger, solverRules: rules,
+      artifactSource: baker,
+      onPrebakeRequest: (request, trigger) => {
+        requests.push(request)
+        return baker.submit(request, trigger).admission
+      },
+    })
+    orchestrator.attach(h.ctx)
+    const options = {
+      backgroundTasks: (session: Session) => baker.listTasks(String(session.id)),
+      diagnostics: (session: Session) => orchestrator.diagnostics(String(session.id)),
+    }
+    try {
+      await emitPreStep(h.bus, fixture.session, { provider: 'main-provider', model: 'main-model' })
+      await notifyMainRequest(h.bus, fixture.session, 'main-provider', 'main-model')
+      await notifyUsage(h.bus, fixture.session, 5)
+      await emitPreStep(h.bus, fixture.session, { provider: 'main-provider', model: 'main-model' })
+      expect(requests).toHaveLength(1)
+      expect(baker.listTasks(id)).toEqual([expect.objectContaining({
+        status: 'rejected', attempts: 0, lastError: expect.stringContaining('not managed'),
+      })])
+      expect(orchestrator.diagnostics(id)).toMatchObject({
+        calibrated: true,
+        restartGateActive: false,
+        lastPrebakeDispatch: {
+          status: 'rejected', admission: 'rejected', reason: expect.stringContaining('not managed'),
+        },
+      })
+      const refused = await executeRecall(fixture.session, { list: true } as any, options)
+      expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, refused)).toEqual([])
+      expect(refused.diagnostics).toMatchObject({
+        calibrated: true, lastCachedNodeSeq: expect.any(Number), restartGateActive: false,
+        lastPrebakeDispatch: { status: 'rejected' },
+      })
+      expect(refused.text).toContain('[ctxlod orchestration diagnostics]')
+      expect(refused.text).toContain('lastPrebakeDispatch: status=rejected')
+      expect(refused.text).toContain('status=rejected')
+      expect(refused.bakeTasks?.[0]).toMatchObject({ status: 'rejected', lastError: expect.stringContaining('not managed') })
+
+      managed = true
+      await emitPreStep(h.bus, fixture.session, { provider: 'main-provider', model: 'main-model' })
+      expect(requests).toHaveLength(2)
+      await waitFor(() => baker.listTasks(id).some(task => task.status === 'baking' || task.status === 'waiting-cache'))
+      expect(orchestrator.diagnostics(id)).toMatchObject({
+        lastPrebakeDispatch: { status: 'accepted', admission: expect.stringMatching(/queued|baking|waiting-cache/) },
+      })
+      // The solver's active-prefix lock plus the live task snapshot prevent a third request.
+      await emitPreStep(h.bus, fixture.session, { provider: 'main-provider', model: 'main-model' })
+      expect(requests).toHaveLength(2)
+      const accepted = await executeRecall(fixture.session, { list: true } as any, options)
+      expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, accepted)).toEqual([])
+      expect(accepted.diagnostics?.lastPrebakeDispatch?.status).toBe('accepted')
+      expect(accepted.text).toContain('layerTokens:')
+      expect(accepted.text).toContain('calibrated=true')
+    } finally {
+      release()
+      orchestrator.dispose()
+      baker.dispose()
+    }
+  })
+})
+
 interface RestartFixture {
   readonly session: Session
   readonly guard: SessionGuard

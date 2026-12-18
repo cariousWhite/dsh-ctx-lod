@@ -46,6 +46,7 @@ import type {
   FoldedInfo,
   Lod1BrickRecord,
   LodLevel,
+  OrchestratorDiagnostics,
   RecallArchiveItem,
   RecallCardInfo,
   RecallArgs,
@@ -1725,6 +1726,7 @@ function archiveListLine(item: RecallArchiveItem): string {
 /** Execution-time injection for memory-only background worker status. */
 export interface RecallExecutionOptions {
   readonly backgroundTasks?: (session: Session) => readonly BackgroundBakeTask[]
+  readonly diagnostics?: (session: Session) => OrchestratorDiagnostics | undefined
 }
 
 function oneLine(value: string, maxChars = 240): string {
@@ -1760,6 +1762,33 @@ function bakeTaskSection(tasks: readonly BackgroundBakeTask[]): string {
     + (tasks.length === 0 ? 'none\n' : tasks.map(renderBakeTaskLine).join('\n') + '\n')
 }
 
+function diagnosticsSection(d: OrchestratorDiagnostics | undefined): string {
+  if (d === undefined) return ''
+  const layers = d.layerTokens.map(layer => 'lod' + String(layer.level) + '=' + String(layer.tokens)).join(',') || 'none'
+  const lines = [
+    '[ctxlod orchestration diagnostics]',
+    'calibrated=' + String(d.calibrated)
+      + ' | calibrationK=' + String(d.calibrationK)
+      + ' | lastCachedNodeSeq=' + String(d.lastCachedNodeSeq)
+      + ' | restartGateActive=' + String(d.restartGateActive)
+      + (d.restartGateReason === undefined ? '' : ' | restartGateReason=' + oneLine(d.restartGateReason)),
+    'layerTokens: ' + layers,
+  ]
+  if (d.lastPrebakeDispatch === undefined) {
+    lines.push('lastPrebakeDispatch=none')
+  } else {
+    const x = d.lastPrebakeDispatch
+    lines.push('lastPrebakeDispatch: status=' + x.status
+      + (x.admission === undefined ? '' : ' | admission=' + x.admission)
+      + ' | targetLevel=' + String(x.targetLevel)
+      + ' | key=' + oneLine(x.key, 180)
+      + (x.triggerSeq === undefined ? '' : ' | triggerSeq=' + String(x.triggerSeq))
+      + ' | parentCardIds=' + (x.parentCardIds.length === 0 ? 'none' : x.parentCardIds.join(','))
+      + (x.reason === undefined ? '' : ' | reason=' + oneLine(x.reason)))
+  }
+  return lines.join('\n') + '\n'
+}
+
 async function executeListRecall(
   session: Session,
   rawArgs: RecallArgs,
@@ -1784,13 +1813,19 @@ async function executeListRecall(
     : '[truncated] nextOffset=' + String(nextOffset) + ' (continue with ctx_recall(list=true, offset=' + String(nextOffset) + ', limit=' + String(limit) + '))\n'
   const bakeTasks = resolveBakeTasks(session, options)
   const tasksText = bakeTaskSection(bakeTasks)
+  let diagnostics: OrchestratorDiagnostics | undefined
+  if (options.diagnostics !== undefined) {
+    try { diagnostics = options.diagnostics(session) } catch { diagnostics = undefined }
+  }
+  const diagnosticsText = diagnosticsSection(diagnostics)
   const baseText = PAGE_HEADER + body + footer
   let text = baseText
-  if (baseText.length + tasksText.length <= MAX_PAGE_CHARS) {
-    text = baseText + tasksText
+  const suffix = diagnosticsText + tasksText
+  if (baseText.length + suffix.length <= MAX_PAGE_CHARS) {
+    text = baseText + suffix
   } else {
     const remaining = MAX_PAGE_CHARS - baseText.length
-    if (remaining > 64) text = baseText + tasksText.slice(0, remaining - 1) + '\n'
+    if (remaining > 64) text = baseText + suffix.slice(0, remaining - 1) + '\n'
   }
   if (text.length > MAX_PAGE_CHARS) throw new Error('ctx_recall internal error: list page exceeds ' + String(MAX_PAGE_CHARS))
   return {
@@ -1802,6 +1837,7 @@ async function executeListRecall(
     text,
     archives: items,
     bakeTasks,
+    ...(diagnostics === undefined ? {} : { diagnostics }),
   }
 }
 
@@ -2083,6 +2119,38 @@ export const RECALL_OUTPUT_SCHEMA = {
         },
       },
     },
+    diagnostics: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        calibrated: { type: 'boolean', required: true },
+        calibrationK: { type: 'number', required: true },
+        lastCachedNodeSeq: { oneOf: [{ type: 'integer' }, { type: 'null' }], required: true },
+        restartGateActive: { type: 'boolean', required: true },
+        restartGateReason: { type: 'string' },
+        layerTokens: {
+          type: 'array', required: true,
+          items: {
+            type: 'object', additionalProperties: false,
+            properties: { level: { type: 'integer', required: true }, tokens: { type: 'number', required: true } },
+          },
+        },
+        lastPrebakeDispatch: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            triggerSeq: { type: 'integer' },
+            status: { type: 'string', enum: ['accepted', 'rejected', 'skipped'], required: true },
+            key: { type: 'string', required: true },
+            targetLevel: { type: 'integer', required: true },
+            parentFoldSeqs: { type: 'array', required: true, items: { type: 'integer' } },
+            parentCardIds: { type: 'array', required: true, items: { type: 'string' } },
+            admission: { type: 'string', enum: ['queued', 'waiting-cache', 'baking', 'cooling-down', 'failed', 'rejected', 'duplicate'] },
+            reason: { type: 'string' },
+          },
+        },
+      },
+    },
     bakeTasks: {
       type: 'array',
       items: {
@@ -2094,7 +2162,7 @@ export const RECALL_OUTPUT_SCHEMA = {
           targetLevel: { type: 'integer' },
           parentFoldSeqs: { type: 'array', items: { type: 'integer' } },
           parentCardIds: { type: 'array', required: true, items: { type: 'string' } },
-          status: { type: 'string', enum: ['queued', 'waiting-cache', 'baking', 'cooling-down', 'failed'], required: true },
+          status: { type: 'string', enum: ['queued', 'waiting-cache', 'baking', 'cooling-down', 'failed', 'rejected'], required: true },
           elapsedMs: { type: 'integer', required: true },
           attempts: { type: 'integer', required: true },
           lastError: { type: 'string' },
@@ -2236,6 +2304,8 @@ export interface RecallToolOptions {
   }) => void | Promise<void>
   /** Optional explicit provider for live background bake/summary task status. */
   readonly backgroundTasks?: (session: Session) => readonly BackgroundBakeTask[]
+  /** Optional read-only orchestrator diagnostics for list mode. */
+  readonly diagnostics?: (session: Session) => OrchestratorDiagnostics | undefined
 }
 
 export function createRecallTool(options: RecallToolOptions = {}) {
@@ -2247,7 +2317,7 @@ export function createRecallTool(options: RecallToolOptions = {}) {
       '2. 关键词检索：ctx_recall(query="关键词") 搜索全会话原始日志事件，或 ctx_recall(id="L2-1", query="关键词") 仅在指定归档覆盖的原始范围内搜索；返回命中的 seq 与上下文片段，可用 offset / limit / nextOffset 续页。',
       '3. 媒体直达：ctx_recall(id="M-1") 直接返回对应原始图片块。',
       '4. 精确查原文：ctx_recall(seq="17") 或 ctx_recall(seq="10..30") 读取指定原始日志事件（含工具配对结果与图片），单 seq 支持 offset / grep 翻页。',
-      '5. 归档盘点与后台预烤：已出现归档且需要核对时，ctx_recall(list=true) 可列出已上屏归档与尚未上屏的正式编号后台记录（L1-N 的实时 summaryStatus，以及预烤 L2-N 等 artifact），并在末尾附带后台烘焙任务快照（L2+ 与重活 turn-summary 的实时状态 waiting-cache / baking / cooling-down / failed、目标 parentCardIds、已耗时、尝试次数与 lastError）。后台 LOD1 可直接用 ctx_recall(id="L1-N") 取回；已就绪的摘要会合并进完整有效内容。旧 brick:/turn 入口仅作兼容。',
+      '5. 归档盘点与后台预烤：已出现归档且需要核对时，ctx_recall(list=true) 可列出已上屏归档与尚未上屏的正式编号后台记录（L1-N 的实时 summaryStatus，以及预烤 L2-N 等 artifact），并在末尾附带后台烘焙任务快照（waiting-cache / baking / cooling-down / failed / rejected、目标 parentCardIds、已耗时、尝试次数与 lastError）和纯内存诊断（校准态、layerTokens、重启门控及 lastPrebakeDispatch）。后台 LOD1 可直接用 ctx_recall(id="L1-N") 取回；已就绪的摘要会合并进完整有效内容。旧 brick:/turn 入口仅作兼容。',
     ].join('\n'),
     host: 'independent',
     isConcurrencySafe: () => true,
@@ -2283,7 +2353,7 @@ export function createRecallTool(options: RecallToolOptions = {}) {
       },
       list: {
         type: 'boolean',
-        description: 'When true, list committed archives and uncommitted records under their official ids: on-screen items, background LOD1 bricks, and prebaked L2+ artifacts, with coverage, turn where available, onScreen flag, and real-time LOD1 summaryStatus (not-needed/pending/ready/failed), plus a live background bake task snapshot (waiting-cache/baking/cooling-down/failed, target parentCardIds, elapsedMs, attempts, lastError). Use only after an archive has appeared and inventory is actually needed.',
+        description: 'When true, list committed archives and uncommitted records under their official ids: on-screen items, background LOD1 bricks, and prebaked L2+ artifacts, with coverage, turn where available, onScreen flag, and real-time LOD1 summaryStatus, plus a live task snapshot (waiting-cache/baking/cooling-down/failed/rejected, target parentCardIds, elapsedMs, attempts, lastError) and memory-only diagnostics (calibrated, calibrationK, lastCachedNodeSeq, restartGateActive/reason, layerTokens, lastPrebakeDispatch). Use only after an archive has appeared and inventory is actually needed.',
       },
       turn: {
         type: 'integer',
@@ -2300,7 +2370,10 @@ export function createRecallTool(options: RecallToolOptions = {}) {
       }
       const session = exec.agent.session
       const recallArgs = args as RecallArgs
-      const result = await executeRecall(session, recallArgs, { backgroundTasks: options.backgroundTasks })
+      const result = await executeRecall(session, recallArgs, {
+        backgroundTasks: options.backgroundTasks,
+        diagnostics: options.diagnostics,
+      })
       if (options.onRecalled !== undefined) {
         try {
           const requestedSeqs = typeof recallArgs.seq === 'string'

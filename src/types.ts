@@ -208,7 +208,38 @@ export interface CtxlodStateRecord {
 }
 
 /** Live state of one background bake job exposed by ctx_recall(list=true). */
-export type BackgroundBakeStatus = 'queued' | 'waiting-cache' | 'baking' | 'cooling-down' | 'failed'
+export type BackgroundBakeStatus = 'queued' | 'waiting-cache' | 'baking' | 'cooling-down' | 'failed' | 'rejected'
+
+/** Structured synchronous admission outcome for one pre-bake request. */
+export interface BakeAdmission {
+  readonly accepted: boolean
+  readonly status: BackgroundBakeStatus | 'duplicate'
+  readonly key: string
+  readonly reason?: string
+}
+
+/** Last level-triggered reconciliation result for diagnostics. */
+export interface PrebakeDispatchDiagnostic {
+  readonly triggerSeq?: number
+  readonly status: 'accepted' | 'rejected' | 'skipped'
+  readonly key: string
+  readonly targetLevel: number
+  readonly parentFoldSeqs: number[]
+  readonly parentCardIds: string[]
+  readonly admission?: BackgroundBakeStatus | 'duplicate'
+  readonly reason?: string
+}
+
+/** Read-only process-memory diagnostics exposed by ctx_recall(list=true). */
+export interface OrchestratorDiagnostics {
+  readonly calibrated: boolean
+  readonly calibrationK: number
+  readonly lastCachedNodeSeq: number | null
+  readonly restartGateActive: boolean
+  readonly restartGateReason?: string
+  readonly layerTokens: { level: number; tokens: number }[]
+  readonly lastPrebakeDispatch?: PrebakeDispatchDiagnostic
+}
 
 /** Read-only memory snapshot of one in-flight/waiting/failed background job. */
 export interface BackgroundBakeTask {
@@ -423,6 +454,8 @@ export interface RecallResult {
   archives?: RecallArchiveItem[]
   /** Present for list mode: live background bake jobs (memory-only snapshot). */
   bakeTasks?: BackgroundBakeTask[]
+  /** Present for list mode when an orchestrator is attached to this session. */
+  diagnostics?: OrchestratorDiagnostics
 }
 
 export interface RecallArgs {

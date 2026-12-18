@@ -53,9 +53,12 @@ import {
   isInterimSegmentSource,
   lodLevelOfKind,
   type BackgroundBakeTask,
+  type BakeAdmission,
   type CtxlodStateRecord,
   type Lod1BrickView,
   type LodArtifact,
+  type OrchestratorDiagnostics,
+  type PrebakeDispatchDiagnostic,
 } from '../types.js'
 import {
   FoldConflictError,
@@ -87,6 +90,12 @@ function isRecord(value: unknown): value is UnknownRecord {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function stateLayerTotals(s: SettleContext, decision: SolverDecision): void {
+  const totals: Record<string, number> = {}
+  for (const layer of decision.telemetry.layers) totals[String(layer.level)] = layer.tokens
+  s.state.lastLayerTokens = totals
 }
 
 function finiteNonNegative(value: unknown): value is number {
@@ -250,7 +259,7 @@ export interface OrchestratorOptions {
   /** Per-turn brick factory view used to consume mechanical/summary LOD1 cards. */
   readonly brickSource?: Lod1BrickSource
   /** Second argument carries the managed session and current step selection for the baker. */
-  readonly onPrebakeRequest?: (request: PrebakeRequest, trigger: BakerTrigger) => void
+  readonly onPrebakeRequest?: (request: PrebakeRequest, trigger: BakerTrigger) => BakeAdmission | void
   readonly solverRules?: Partial<SolverRules>
 }
 
@@ -288,8 +297,10 @@ interface SessionState {
   readonly heatHits: RecallHeat[]
   /** Every observed own-fold seq -> immutable original source spans. */
   readonly foldAliases: Map<number, readonly Span[]>
-  readonly emittedPrebake: Set<string>
-  readonly requestedPrebakeParents: Set<number>
+  /** Latest solver layer totals, refreshed by every level decision. */
+  lastLayerTokens: Record<string, number>
+  /** Last level-triggered admission decision (pure memory, no log writes). */
+  lastPrebakeDispatch?: PrebakeDispatchDiagnostic
   /** Last emitted stall signature, to keep the invariant warning lightweight. */
   lastStallSignature?: string
   /** Calibration restore/restart-gate state for this process. */
@@ -641,7 +652,7 @@ export class Orchestrator {
   private readonly calibratorOptions: TokenCalibratorOptions
   private readonly artifactSource: ArtifactSource
   private readonly brickSource: Lod1BrickSource | undefined
-  private readonly onPrebakeRequest: ((request: PrebakeRequest, trigger: BakerTrigger) => void) | undefined
+  private readonly onPrebakeRequest: ((request: PrebakeRequest, trigger: BakerTrigger) => BakeAdmission | void) | undefined
   private readonly solverRules: Partial<SolverRules> | undefined
   private readonly states = new Map<string, SessionState>()
   private readonly listeners: (() => void)[] = []
@@ -707,6 +718,33 @@ export class Orchestrator {
     this.contextWindows.clear()
   }
 
+  /** Read-only process-memory diagnostics; never creates session state. */
+  diagnostics(sessionId: string): OrchestratorDiagnostics | undefined {
+    const state = this.states.get(String(sessionId))
+    if (state === undefined) return undefined
+    const restartGateActive = state.lastCachedNodeSeq === null && !state.calibrated && state.historicalUsage
+    const dispatch = state.lastPrebakeDispatch
+    return {
+      calibrated: state.calibrated,
+      calibrationK: state.calibrator.k,
+      lastCachedNodeSeq: state.lastCachedNodeSeq,
+      restartGateActive,
+      ...(restartGateActive
+        ? { restartGateReason: 'historical main-request usage exists, but this process has neither observed usage nor a hot cache boundary' }
+        : {}),
+      layerTokens: Object.entries(state.lastLayerTokens)
+        .map(([level, tokens]) => ({ level: Number(level), tokens }))
+        .sort((a, b) => a.level - b.level),
+      ...(dispatch === undefined ? {} : {
+        lastPrebakeDispatch: {
+          ...dispatch,
+          parentFoldSeqs: [...dispatch.parentFoldSeqs],
+          parentCardIds: [...dispatch.parentCardIds],
+        },
+      }),
+    }
+  }
+
   private ensureState(session: Session): SessionState {
     const id = String(session.id)
     const existing = this.states.get(id)
@@ -721,8 +759,7 @@ export class Orchestrator {
       blocks: [],
       heatHits: [],
       foldAliases: new Map(),
-      emittedPrebake: new Set(),
-      requestedPrebakeParents: new Set(),
+      lastLayerTokens: {},
       hydrated: false,
       calibrated: false,
       historicalUsage: false,
@@ -1118,7 +1155,8 @@ export class Orchestrator {
       s.halted = true
       return snapshot
     }
-    this.emitPrebakeRequests(decision, s)
+    stateLayerTotals(s, decision)
+    this.emitPrebakeRequests(decision, s, snapshot)
     let committed = false
     if (decision.actions.length > 0) {
       try {
@@ -1194,28 +1232,71 @@ export class Orchestrator {
     return false
   }
 
-  private emitPrebakeRequests(decision: SolverDecision, s: SettleContext): void {
+  private emitPrebakeRequests(decision: SolverDecision, s: SettleContext, snapshot: SettlementSnapshot): void {
     const { state, session, selection } = s
     // Restart calibration gate: do not schedule a brand-new L2+ bake from an
     // uncalibrated default k and a missing in-process hot boundary. The next
     // pre-step after the first main usage will emit with a reliable target.
     if (state.lastCachedNodeSeq === null && !state.calibrated && state.historicalUsage) return
+    const triggerSeq = snapshot.events.length === 0 ? undefined : Number(snapshot.events[snapshot.events.length - 1]?.seq)
+    const samePrefixFamily = (left: readonly number[], right: readonly number[]): boolean => {
+      const shorter = Math.min(left.length, right.length)
+      if (shorter === 0 || left[0] !== right[0]) return false
+      for (let index = 0; index < shorter; index += 1) if (left[index] !== right[index]) return false
+      return true
+    }
+    const remember = (diagnostic: PrebakeDispatchDiagnostic): void => {
+      state.lastPrebakeDispatch = diagnostic
+    }
     for (const request of decision.prebakeRequests) {
-      if (state.emittedPrebake.has(request.key)) continue
-      if (request.reason === 'pressure'
-        && request.parentFoldSeqs.some(seq => state.requestedPrebakeParents.has(seq))) continue
-      state.emittedPrebake.add(request.key)
-      for (const seq of request.parentFoldSeqs) state.requestedPrebakeParents.add(seq)
-      if (this.onPrebakeRequest !== undefined) {
-        try {
-          this.onPrebakeRequest(request, {
-            session,
-            modelSelection: selection,
-            lastCachedNodeSeq: state.lastCachedNodeSeq,
-          })
-        } catch (error: unknown) {
-          this.logger.warn('dsh-ctx-lod: prebake sink failed: ' + errorMessage(error))
+      const base = {
+        ...(triggerSeq === undefined || !Number.isFinite(triggerSeq) ? {} : { triggerSeq }),
+        key: request.key,
+        targetLevel: request.targetLevel,
+        parentFoldSeqs: [...request.parentFoldSeqs],
+        parentCardIds: [...(request.parentCardIds ?? [])],
+      }
+      const ready = [...snapshot.originalsById.values()].find(artifact => {
+        const parents = artifact.parentFoldSeqs
+        return artifact.level === request.targetLevel && parents !== undefined
+          && parents.length >= request.parentFoldSeqs.length
+          && request.parentFoldSeqs.every((seq, index) => parents[index] === seq)
+      })
+      if (ready !== undefined) {
+        remember({ ...base, status: 'skipped', reason: 'covered by ready artifact ' + ready.id })
+        continue
+      }
+      const active = this.activePrebakesFor(String(session.id)).find(task =>
+        task.targetLevel === request.targetLevel && samePrefixFamily(task.parentFoldSeqs, request.parentFoldSeqs))
+      if (active !== undefined) {
+        remember({ ...base, status: 'skipped', reason: 'covered by live bake task ' + active.parentFoldSeqs.join(',') })
+        continue
+      }
+      if (this.onPrebakeRequest === undefined) {
+        remember({ ...base, status: 'skipped', reason: 'no pre-bake sink is configured' })
+        continue
+      }
+      try {
+        const sink = this.onPrebakeRequest
+        const rawAdmission = sink(request, {
+          session,
+          modelSelection: selection,
+          lastCachedNodeSeq: state.lastCachedNodeSeq,
+        })
+        const admission = rawAdmission as BakeAdmission | undefined
+        if (admission === undefined) {
+          remember({ ...base, status: 'accepted', admission: 'queued', reason: 'sink accepted without a structured result' })
+        } else if (admission.accepted) {
+          remember({ ...base, status: 'accepted', admission: admission.status, ...(admission.reason === undefined ? {} : { reason: admission.reason }) })
+        } else if (admission.status === 'duplicate') {
+          remember({ ...base, status: 'skipped', admission: admission.status, ...(admission.reason === undefined ? {} : { reason: admission.reason }) })
+        } else {
+          remember({ ...base, status: 'rejected', admission: admission.status, reason: admission.reason ?? 'baker rejected the request' })
         }
+      } catch (error: unknown) {
+        const reason = 'pre-bake sink failed: ' + errorMessage(error)
+        remember({ ...base, status: 'rejected', reason })
+        this.logger.warn('dsh-ctx-lod: ' + reason)
       }
     }
   }
