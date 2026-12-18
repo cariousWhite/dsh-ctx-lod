@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import { commitHigherLodFold, commitLod1Fold } from '../src/host/commit.js'
 import { renderLod2Artifact } from '../src/core/lod2.js'
-import { buildMediaRegistry, nextCardId } from '../src/core/card-meta.js'
+import {
+  archiveFilePriority,
+  buildMediaRegistry,
+  isTemporaryArchiveFilePath,
+  nextCardId,
+  normalizeArchiveFilePath,
+  normalizeFileRefs,
+} from '../src/core/card-meta.js'
 import {
   appendAssistantMessage, appendUserMessage, createRealSession, imageBlock, restoreRealSession, textBlock,
 } from './fixtures.js'
@@ -101,5 +108,59 @@ describe('short card id and media id persistence', () => {
     expect(fifth.text).toContain('（附图片 [M-5]）')
     // The original branch stays untouched by fork-only events.
     expect((await restored.session.readEvents()).some((event: any) => event.data?.source?.cardId === 'L1-5')).toBe(false)
+  })
+})
+
+describe('archive file reference canonicalization', () => {
+  it('normalizes separators and cwd-relative paths without stripping sibling prefixes', () => {
+    const scope = { cwd: 'D:\\Development\\AI\\dsh-ctx-lod' }
+    expect(normalizeArchiveFilePath('D:\\Development\\AI\\dsh-ctx-lod\\src\\core\\lod2.ts', scope))
+      .toBe('src/core/lod2.ts')
+    expect(normalizeArchiveFilePath('d:/development/ai/dsh-ctx-lod\\src/./host/..\\host\\baker.ts', scope))
+      .toBe('src/host/baker.ts')
+    expect(normalizeArchiveFilePath('./src\\card-meta.ts', scope)).toBe('src/card-meta.ts')
+    expect(normalizeArchiveFilePath('D:\\Development\\AI\\dsh-ctx-lod-other\\src\\x.ts', scope))
+      .toBe('D:/Development/AI/dsh-ctx-lod-other/src/x.ts')
+    expect(normalizeArchiveFilePath('D:\\Development\\AI\\dsh-ctx-lod', scope)).toBeUndefined()
+    expect(normalizeArchiveFilePath('"D:\\Development\\AI\\dsh-ctx-lod\\README.md"', scope)).toBe('README.md')
+  })
+
+  it('filters temporary names, backups and OS temp directories before dedupe and source-first sorting', () => {
+    const scope = { cwd: 'D:\\Development\\AI\\dsh-ctx-lod' }
+    expect(isTemporaryArchiveFilePath('src/tmp-debug.ts')).toBe(true)
+    expect(isTemporaryArchiveFilePath('temp-script.ts')).toBe(true)
+    expect(isTemporaryArchiveFilePath('src/cache.tmp')).toBe(true)
+    expect(isTemporaryArchiveFilePath('src/cache.bak')).toBe(true)
+    expect(isTemporaryArchiveFilePath('C:/Users/someone/AppData/Local/Temp/x.ts')).toBe(true)
+    expect(isTemporaryArchiveFilePath('/tmp/x.ts')).toBe(true)
+    expect(isTemporaryArchiveFilePath('src/core/lod2.ts')).toBe(false)
+    expect(archiveFilePriority('src/core/lod2.ts')).toBeLessThan(archiveFilePriority('README.md'))
+    expect(archiveFilePriority('README.md')).toBeLessThan(archiveFilePriority('test/lod2.test.ts'))
+    expect(archiveFilePriority('test/lod2.test.ts')).toBeLessThan(archiveFilePriority('experiments/a.ts'))
+    const files = normalizeFileRefs([
+      { seq: 20, path: 'src\\b.ts' },
+      { seq: 10, path: 'src/a.ts' },
+      { seq: 11, path: 'src/a.ts' },
+      { seq: 4, path: 'src/a.ts' },
+      { seq: 5, path: 'README.md' },
+      { seq: 30, path: 'test/a.test.ts' },
+      { seq: 1, path: 'src/tmp-debug.ts' },
+      { seq: 2, path: 'src/card.tmp' },
+      { seq: 3, path: 'src/card.bak' },
+      { seq: 6, path: 'C:\\Users\\someone\\AppData\\Local\\Temp\\x.ts' },
+      { seq: 7, path: '/tmp/x.ts' },
+      { seq: 8, path: '%TEMP%/x.ts' },
+      { seq: 9, path: 'scratch/tmp-helper.ts' },
+      { seq: 12, path: 'experiments/a.ts' },
+    ], scope)
+    expect(files).toEqual([
+      { seq: 4, path: 'src/a.ts' },
+      { seq: 20, path: 'src/b.ts' },
+      { seq: 5, path: 'README.md' },
+      { seq: 30, path: 'test/a.test.ts' },
+      { seq: 12, path: 'experiments/a.ts' },
+    ])
+    expect(normalizeFileRefs([{ seq: 1, path: 'D:\\Development\\AI\\dsh-ctx-lod\\src\\core\\lod2.ts' }], scope))
+      .toEqual([{ seq: 1, path: 'src/core/lod2.ts' }])
   })
 })

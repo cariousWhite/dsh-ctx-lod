@@ -19,7 +19,16 @@ import { normalizeSourceSpans, ownFoldSourceOf, type Span } from './spans.js'
 import { estimateTokens } from './tokens.js'
 import { isReadOnlyToolName } from './tools-anchor.js'
 import { readTemplate, renderTemplate } from './text-templates.js'
-import { formatCardId, normalizeCardId, normalizeMediaRefs } from './card-meta.js'
+import {
+  formatCardId,
+  isTemporaryArchiveFilePath,
+  normalizeArchiveFilePath,
+  normalizeCardId,
+  normalizeFileRefs,
+  normalizeMediaRefs,
+  sortArchiveFileRefs,
+  type ArchiveFileScope,
+} from './card-meta.js'
 import {
   attachTurnSummaryToLod1Text,
   restoredTurnSummaryEntries,
@@ -164,6 +173,12 @@ export interface RenderLod2Input {
   readonly cardId?: string
   /** Optional explicit content-addressed artifact id (defaults to content hash id). */
   readonly id?: string
+  /** Session cwd used to canonicalize archive file refs; defaults to process cwd. */
+  readonly cwd?: string
+  /** Explicit workspace root; takes precedence over `cwd` when present. */
+  readonly workspaceRoot?: string
+  /** Additional temp roots excluded from archive file metadata. */
+  readonly tempRoots?: readonly string[]
 }
 
 export interface Lod2ParsedOutput {
@@ -239,18 +254,8 @@ function normalizeSkills(raw: unknown): LodSkillRef[] {
   return result.sort((a, b) => a.seq - b.seq || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 }
 
-function normalizeFiles(raw: unknown): LodFileRef[] {
-  if (!Array.isArray(raw)) return []
-  const result: LodFileRef[] = []
-  const seen = new Set<string>()
-  for (const item of raw) {
-    if (!isRecord(item) || !seqNumber(item.seq) || typeof item.path !== 'string' || item.path.trim().length === 0) continue
-    const path = item.path.trim()
-    if (seen.has(path)) continue
-    seen.add(path)
-    result.push({ seq: item.seq, path })
-  }
-  return result.sort((a, b) => a.seq - b.seq || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+function normalizeFiles(raw: unknown, scope?: ArchiveFileScope): LodFileRef[] {
+  return normalizeFileRefs(raw, scope)
 }
 
 function normalizeDescendantRanges(raw: unknown): LodDescendantRange[] {
@@ -280,7 +285,11 @@ function normalizeDirectives(raw: unknown): LodDirective[] {
   return result
 }
 
-function validateParents(level: number, parents: readonly Lod2Parent[]): Lod2Parent[] {
+function validateParents(
+  level: number,
+  parents: readonly Lod2Parent[],
+  scope?: ArchiveFileScope,
+): Lod2Parent[] {
   if (!Number.isSafeInteger(level) || level < 2) {
     throw new Lod2InputError('target LOD level must be an integer >= 2')
   }
@@ -327,7 +336,7 @@ function validateParents(level: number, parents: readonly Lod2Parent[]): Lod2Par
       ...(parent.descendantRanges === undefined ? {} : { descendantRanges: normalizeDescendantRanges(parent.descendantRanges) }),
       ...(parent.mediaRefs === undefined ? {} : { mediaRefs: normalizeMediaRefs(parent.mediaRefs) }),
       ...(parent.skills === undefined ? {} : { skills: normalizeSkills(parent.skills) }),
-      ...(parent.files === undefined ? {} : { files: normalizeFiles(parent.files) }),
+      ...(parent.files === undefined ? {} : { files: normalizeFiles(parent.files, scope) }),
     })
   }
   return normalized
@@ -385,6 +394,7 @@ export interface Lod1AnchorCoverage {
 export function collectLod1Anchors(
   events: readonly SessionEvent[],
   spans: readonly Span[],
+  scope?: ArchiveFileScope,
 ): Lod1AnchorCoverage {
   const images = new Map<string, { seq: number; attachmentId: string; mime?: string }>()
   const skills = new Map<string, Lod2CoverageSkill>()
@@ -404,8 +414,8 @@ export function collectLod1Anchors(
     if (existing === undefined || seq < existing.seq) skills.set(clean, { seq, name: clean })
   }
   const addFile = (seq: number, path: string): void => {
-    const clean = path.trim()
-    if (!seqNumber(seq) || clean.length === 0) return
+    const clean = normalizeArchiveFilePath(path, scope)
+    if (!seqNumber(seq) || clean === undefined || isTemporaryArchiveFilePath(clean, scope)) return
     const existing = files.get(clean)
     if (existing === undefined || seq < existing.seq) files.set(clean, { seq, path: clean })
   }
@@ -448,7 +458,7 @@ export function collectLod1Anchors(
   return {
     images: [...images.values()].sort((a, b) => a.seq - b.seq || (a.attachmentId < b.attachmentId ? -1 : 1)),
     skills: [...skills.values()].sort((a, b) => a.seq - b.seq || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)),
-    files: [...files.values()].sort((a, b) => a.seq - b.seq || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)),
+    files: sortArchiveFileRefs([...files.values()]),
   }
 }
 
@@ -459,6 +469,7 @@ export function collectLod1Anchors(
 export function collectLod2Parents(
   events: readonly SessionEvent[],
   request: Lod2RequestInfo,
+  scope?: ArchiveFileScope,
 ): Lod2Parent[] {
   if (!Number.isSafeInteger(request.targetLevel) || request.targetLevel < 2) {
     throw new Lod2InputError('pre-bake target level must be an integer >= 2')
@@ -535,7 +546,7 @@ export function collectLod2Parents(
       descendantRanges: normalizeDescendantRanges(source.descendantRanges),
       mediaRefs: normalizeMediaRefs(source.mediaRefs),
       skills: normalizeSkills(source.skills),
-      files: normalizeFiles(source.files),
+      files: normalizeFiles(source.files, scope),
     })
   }
   const expected = normalizeSourceSpans(request.sourceSpans)
@@ -620,6 +631,15 @@ const LOD2_CORE_SECTIONS = [
   LOD2_STAGES_SECTION,
 ] as const
 const LOD2_SECTION_RANK = new Map<string, number>(LOD2_REQUIRED_SECTIONS.map((title, index) => [title, index]))
+type Lod2SectionKey = 'directives' | 'overview' | 'stages' | 'open'
+const LOD2_SECTION_ALIASES = new Map<string, { readonly key: Lod2SectionKey; readonly title: string }>([
+  [LOD2_DIRECTIVE_SECTION, { key: 'directives', title: LOD2_DIRECTIVE_SECTION }],
+  ['阶段约定与约束', { key: 'directives', title: LOD2_DIRECTIVE_SECTION }],
+  [LOD2_OVERVIEW_SECTION, { key: 'overview', title: LOD2_OVERVIEW_SECTION }],
+  [LOD2_STAGES_SECTION, { key: 'stages', title: LOD2_STAGES_SECTION }],
+  [LOD2_OPEN_SECTION, { key: 'open', title: LOD2_OPEN_SECTION }],
+  ['阶段未决事项', { key: 'open', title: LOD2_OPEN_SECTION }],
+])
 
 interface ParsedMarkdownSection {
   readonly title: string
@@ -651,6 +671,18 @@ function normalizeLod2Heading(rawTitle: string): string {
   return title
 }
 
+/** Drop a model-echoed time anchor suffix such as `（截至 L2-1；...）`. */
+function withoutLod2AnchorSuffix(normalizedTitle: string): string {
+  let title = normalizedTitle
+  while (/\([^()]*\)$/.test(title)) title = title.replace(/\([^()]*\)$/, '')
+  return title
+}
+
+function lod2SectionOf(normalizedTitle: string): { readonly key: Lod2SectionKey; readonly title: string } | undefined {
+  return LOD2_SECTION_ALIASES.get(normalizedTitle)
+    ?? LOD2_SECTION_ALIASES.get(withoutLod2AnchorSuffix(normalizedTitle))
+}
+
 function parseLod2Sections(text: string): ParsedMarkdownSection[] {
   const lines = text.replace(/\r\n/g, '\n').split('\n')
   const sections: Array<{ title: string; lines: string[] }> = []
@@ -669,18 +701,19 @@ function parseLod2Sections(text: string): ParsedMarkdownSection[] {
       if (/^归档索引(?:\s*[（(][^()]*[）)])?$/.test(normalizedTitle)) {
         throw new Lod2OutputError('LOD2_OUTPUT_ARCHIVE_INDEX_FORBIDDEN', 'model output must not author the generated archive index')
       }
-      const rank = LOD2_SECTION_RANK.get(normalizedTitle)
-      if (rank !== undefined) {
-        if (seen.has(normalizedTitle)) {
+      const descriptor = lod2SectionOf(normalizedTitle)
+      if (descriptor !== undefined) {
+        const rank = LOD2_SECTION_RANK.get(descriptor.title) as number
+        if (seen.has(descriptor.key)) {
           throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'duplicate LOD2+ section "' + normalizedTitle + '"')
         }
         if (rank < lastRank) {
           throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'LOD2+ sections must stay in canonical order')
         }
-        seen.add(normalizedTitle)
+        seen.add(descriptor.key)
         lastRank = rank
         if (current !== undefined) sections.push(current)
-        current = { title: normalizedTitle, lines: [] }
+        current = { title: descriptor.title, lines: [] }
         continue
       }
       if (level === 2) {
@@ -817,6 +850,11 @@ export function parseLod2Output(raw: string): Lod2ParsedOutput {
   return { directives, summary }
 }
 
+/** Backward-compatible descriptive alias for callers using the Markdown parser name. */
+export function parseLod2Markdown(raw: string): Lod2ParsedOutput {
+  return parseLod2Output(raw)
+}
+
 function validateParsedOutput(value: unknown): Lod2ParsedOutput {
   if (!isRecord(value) || !Array.isArray(value.directives) || typeof value.summary !== 'string'
     || value.summary.trim().length === 0) {
@@ -842,11 +880,15 @@ export const MAX_LOD2_COVERAGE_FILES = 12
 export const MAX_LOD2_COVERAGE_SKILLS = 12
 
 /** Build coverage purely from frozen parent structured metadata. */
-export function buildLod2Coverage(parents: readonly Lod2Parent[]): Lod2Coverage {
+export function buildLod2Coverage(
+  parents: readonly Lod2Parent[],
+  scope?: ArchiveFileScope,
+): Lod2Coverage {
   const spans = normalizeSourceSpans(parents.flatMap(parent => parent.sourceSpans))
   const images = new Map<string, Lod2CoverageImage>()
   const skills = new Map<string, Lod2CoverageSkill>()
   const files = new Map<string, Lod2CoverageFile>()
+  const covered = (seq: number): boolean => spans.some(([start, end]) => seq >= start && seq <= end)
   const addImage = (image: LodMediaRef): void => {
     const existing = images.get(image.attachmentId)
     if (existing === undefined || image.seq < existing.seq) {
@@ -865,15 +907,16 @@ export function buildLod2Coverage(parents: readonly Lod2Parent[]): Lod2Coverage 
     if (existing === undefined || skill.seq < existing.seq) skills.set(skill.name, { seq: skill.seq, name: skill.name })
   }
   const addFile = (file: LodFileRef): void => {
-    const existing = files.get(file.path)
-    if (existing === undefined || file.seq < existing.seq) files.set(file.path, { seq: file.seq, path: file.path })
+    const path = normalizeArchiveFilePath(file.path, scope)
+    if (path === undefined || isTemporaryArchiveFilePath(path, scope) || !covered(file.seq)) return
+    const existing = files.get(path)
+    if (existing === undefined || file.seq < existing.seq) files.set(path, { seq: file.seq, path })
   }
   for (const parent of parents) {
     for (const image of parent.mediaRefs ?? []) addImage(image)
     for (const skill of parent.skills ?? []) addSkill(skill)
     for (const file of parent.files ?? []) addFile(file)
   }
-  const covered = (seq: number): boolean => spans.some(([start, end]) => seq >= start && seq <= end)
   return {
     spans: spans.map(span => [span[0], span[1]] as const),
     parentCards: parents.map(parent => ({
@@ -889,10 +932,7 @@ export function buildLod2Coverage(parents: readonly Lod2Parent[]): Lod2Coverage 
       .filter(skill => covered(skill.seq))
       .sort((a, b) => a.seq - b.seq || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
       .slice(0, MAX_LOD2_COVERAGE_SKILLS),
-    files: [...files.values()]
-      .filter(file => covered(file.seq))
-      .sort((a, b) => a.seq - b.seq || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
-      .slice(-MAX_LOD2_COVERAGE_FILES),
+    files: sortArchiveFileRefs([...files.values()]).slice(0, MAX_LOD2_COVERAGE_FILES),
   }
 }
 
@@ -911,13 +951,57 @@ function renderArchiveIndex(coverage: Lod2Coverage): string[] {
 }
 
 /**
+ * The card format template owns the literal time-anchored directives heading
+ * and archive-index heading. Remove optional blocks absent from this card so
+ * an absent section never leaves blank lines or unresolved placeholders.
+ */
+function expandLod2FormatBlocks(
+  template: string,
+  included: { readonly directives: boolean; readonly archiveIndex: boolean },
+): string {
+  return template.replace(
+    /\{\{#if (directives|archiveIndex)\}\}([\s\S]*?)\{\{\/if\}\}/g,
+    (_match, name: string, body: string) => {
+      if (name === 'directives') return included.directives ? body : ''
+      if (name === 'archiveIndex') return included.archiveIndex ? body : ''
+      return ''
+    },
+  )
+}
+
+function lod2DirectiveHeading(lastParentId: string): string {
+  return '阶段约定与约束（截至 ' + lastParentId + '；如后续归档有更新，以后续为准）'
+}
+
+function lod2OpenItemsHeading(lastParentId: string): string {
+  return '阶段未决事项（截至 ' + lastParentId + '）'
+}
+
+/**
+ * Rewrite only the time-sensitive H3 section headings in the model summary.
+ * New anchored headings from another pass are normalized to this card's
+ * actual last direct parent id; ordinary H4 stage milestones remain intact.
+ */
+function renderLod2Summary(summary: string, lastParentId: string): string {
+  return summary.replace(/\r\n/g, '\n').split('\n').map(line => {
+    const heading = /^(\s{0,3})(#{2,3})\s+(.+?)\s*$/.exec(line)
+    if (heading === null) return line
+    const normalized = normalizeLod2Heading(heading[3] as string)
+    const section = lod2SectionOf(normalized)
+    if (section?.key === 'directives') return '### ' + lod2DirectiveHeading(lastParentId)
+    if (section?.key === 'open') return '### ' + lod2OpenItemsHeading(lastParentId)
+    return line
+  }).join('\n')
+}
+
+/**
  * Render one immutable LOD2+ pure-Markdown card. Model output supplies only
  * directives + narrative; coverage/index are rebuilt from structured parents.
  */
 export function renderLod2Artifact(input: RenderLod2Input): RenderedLod2Artifact {
-  const parents = validateParents(input.level, input.parents)
+  const parents = validateParents(input.level, input.parents, input)
   const parsed = validateParsedOutput(input.parsed)
-  const coverage = buildLod2Coverage(parents)
+  const coverage = buildLod2Coverage(parents, input)
   const sourceSpans = coverage.spans
   const covered = (seq: number): boolean => sourceSpans.some(([start, end]) => seq >= start && seq <= end)
   for (const directive of parsed.directives) {
@@ -942,23 +1026,26 @@ export function renderLod2Artifact(input: RenderLod2Input): RenderedLod2Artifact
     '下级LOD' + String(range.level) + '范围：' + (range.firstId === range.lastId
       ? range.firstId
       : range.firstId + ' - ' + range.lastId)).join('，')
-  const sections: string[] = []
-  if (parsed.directives.length > 0) {
-    const lines = parsed.directives.map(directive =>
-      '- ' + (directive.seq === undefined ? '' : '[seq=' + String(directive.seq) + '] ')
-        + escapeLod2Text(directive.rule))
-    sections.push('### ' + LOD2_DIRECTIVE_SECTION + '\n' + lines.join('\n'))
-  }
-  sections.push(escapeLod2Text(parsed.summary))
+  const lastParentId = parents[parents.length - 1]?.cardId as string
+  const directivesBody = parsed.directives.map(directive =>
+    '- ' + (directive.seq === undefined ? '' : '[seq=' + String(directive.seq) + '] ')
+      + escapeLod2Text(directive.rule)).join('\n')
+  const summaryBody = renderLod2Summary(escapeLod2Text(parsed.summary), lastParentId)
   const indexLines = renderArchiveIndex(coverage)
-  if (indexLines.length > 0) sections.push('### 归档索引\n' + indexLines.join('\n'))
-  const body = sections.join('\n\n')
-  const text = renderTemplate(LOD2_CARD_TEMPLATE, {
+  const archiveIndexBody = indexLines.join('\n')
+  const template = expandLod2FormatBlocks(LOD2_CARD_TEMPLATE, {
+    directives: parsed.directives.length > 0,
+    archiveIndex: indexLines.length > 0,
+  })
+  const text = renderTemplate(template, {
     levelNumber: input.level,
     cardId,
     descendantLine,
     seqRange,
-    body,
+    lastParentId,
+    directivesBody,
+    summaryBody,
+    archiveIndexBody,
   }, 'formats/lod2-card.txt')
 
   const inputTokens = parents.reduce((sum, parent) => sum + estimateTokens(parent.text), 0)

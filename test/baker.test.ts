@@ -291,7 +291,7 @@ describe('Lod2Baker official silent call path', () => {
       const options = fake.calls[0]?.options
       expect(options?.system).toBeUndefined()
       const input = options?.messages[0]?.content?.[0] as { text?: string } | undefined
-      expect(input?.text).toContain('必须保留父卡片 `### 刚性约定与约束` 小节中的全部历史约定')
+      expect(input?.text).toContain('必须保留父卡片 `### 阶段约定与约束（截至 ...；如后续归档有更新，以后续为准）` 小节')
       expect(input?.text).toContain('Keep deepseek-v4.1-flash and threshold 0.85 exactly.')
       expect(input?.text).toContain('Stage detail with verified conclusion.')
       expect(input?.text).not.toContain('"frozenCard"')

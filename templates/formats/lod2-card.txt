@@ -1,6 +1,12 @@
 LOD{{levelNumber}}级归档，id：{{cardId}}
 {{descendantLine}}，原始步骤seq范围：{{seqRange}}
 
-{{body}}
+{{#if directives}}### 阶段约定与约束（截至 {{lastParentId}}；如后续归档有更新，以后续为准）
+{{directivesBody}}
 
----
+{{/if}}{{summaryBody}}
+
+{{#if archiveIndex}}### 归档索引
+{{archiveIndexBody}}
+
+{{/if}}---

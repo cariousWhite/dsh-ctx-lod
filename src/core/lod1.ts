@@ -51,6 +51,12 @@ export interface Lod1RenderInput {
   /** Turn that produced an intra-turn segment (stored for commit-time validation). */
   readonly turnStartSeq?: number
   readonly turnEndSeq?: number
+  /** Session cwd used to canonicalize archive file refs; defaults to process cwd. */
+  readonly cwd?: string
+  /** Explicit workspace root; takes precedence over `cwd` when present. */
+  readonly workspaceRoot?: string
+  /** Additional temp roots excluded from archive file metadata. */
+  readonly tempRoots?: readonly string[]
 }
 
 export interface Lod1RenderResult {
@@ -299,7 +305,7 @@ export function renderLod1Card(input: Lod1RenderInput): Lod1RenderResult {
     hasTurnSummary = true
   }
   const rawTokens = rawTokensForEvents(selected)
-  const anchors = collectLod1Anchors(input.events, input.plan.sourceSpans)
+  const anchors = collectLod1Anchors(input.events, input.plan.sourceSpans, input)
   const mediaRefs: LodMediaRef[] = []
   for (const image of anchors.images) {
     const ref = registry.byAttachment.get(image.attachmentId)

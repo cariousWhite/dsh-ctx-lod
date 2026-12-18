@@ -853,6 +853,7 @@ export class Lod2Baker {
   private async bakeOnce(job: BakerJob, signal: AbortSignal): Promise<LodArtifact> {
     signal.throwIfAborted()
     const sessionId = String(job.session.id)
+    const cwd = job.session.header?.cwd
     if (!surfaceContainsParents(job.session, job.request)) {
       throw new Lod2InputError('pre-bake parents are no longer present on the current surface (stale request)')
     }
@@ -861,7 +862,7 @@ export class Lod2Baker {
     if (!surfaceContainsParents(job.session, job.request)) {
       throw new Lod2InputError('pre-bake parents were consumed while reading the event snapshot')
     }
-    let parents = collectLod2Parents(events, job.request)
+    let parents = collectLod2Parents(events, job.request, cwd)
     job.parentCardIds = parents.map(parent => parent.cardId ?? ('seq:' + String(parent.seq)))
     let prompt = buildLod2Prompt({ targetLevel: job.request.targetLevel, parents })
 
@@ -896,7 +897,7 @@ export class Lod2Baker {
         if (!surfaceContainsParents(job.session, job.request)) {
           throw new Lod2InputError('pre-bake parents were consumed while waiting for the cache boundary')
         }
-        parents = collectLod2Parents(events, job.request)
+        parents = collectLod2Parents(events, job.request, cwd)
         job.parentCardIds = parents.map(parent => parent.cardId ?? ('seq:' + String(parent.seq)))
         prompt = buildLod2Prompt({ targetLevel: job.request.targetLevel, parents })
         hotBoundarySeq = lastParentSeq
@@ -1029,6 +1030,7 @@ export class Lod2Baker {
         parents,
         parsed,
         cardId,
+        ...(cwd === undefined ? {} : { cwd }),
       })
       // Memory availability comes first: a sidecar failure must not discard a
       // fully validated artifact from the current process.

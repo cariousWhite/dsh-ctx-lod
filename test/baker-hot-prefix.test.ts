@@ -101,7 +101,7 @@ describe('Lod2Baker hot-prefix truncation with cache gate', () => {
       expect(appendedPrompt).toContain('共 2 段已归档的 LOD1 记录')
       expect(appendedPrompt).not.toContain(fixture.folds[1].text)
       expect(artifact?.text).toContain('LOD2级归档，id：L2-1')
-      expect(artifact?.text).toContain('### 刚性约定与约束')
+      expect(artifact?.text).toContain('### 阶段约定与约束（截至 L1-2；如后续归档有更新，以后续为准）')
       expect(artifact?.text).toContain('Keep main-model route and threshold 0.85.')
       expect(artifact?.text).toContain('### 阶段总览与用户诉求')
       expect(artifact?.text).not.toContain('<coverage>')

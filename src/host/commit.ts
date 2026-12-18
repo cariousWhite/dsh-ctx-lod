@@ -315,6 +315,7 @@ function assertSameClosedTurnAbsorption(baseline: FoldBaseline, plan: FoldSpanPl
  */
 export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<CommitLod1FoldResult> {
   const { session, startIndex, endIndex, configHash } = options
+  const cwd = session.header?.cwd
 
   return withActiveFoldLock(session, async () => {
     const baseline = await captureFoldBaseline(session, startIndex, endIndex)
@@ -348,7 +349,13 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
       // from the first byte; the final text below is then frozen unchanged.
       const directTurn = turnContainingSeq(events, plan.coveredMinSeq)
       const directCardId = directTurn === undefined ? undefined : lod1CardIdForTurn(events, directTurn.startSeq)
-      const card = renderLod1Card({ events, plan, configHash, cardId: directCardId ?? null })
+      const card = renderLod1Card({
+        events,
+        plan,
+        configHash,
+        cardId: directCardId ?? null,
+        ...(cwd === undefined ? {} : { cwd }),
+      })
       if (card.source.kind === 'ctxlod-segment') throw new FoldConflictError('direct LOD1 fold rendered an interim segment')
       prebuilt = {
         text: card.text,
@@ -377,7 +384,7 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
       throw new FoldConflictError('LOD1 commit cardId must match L1-{n}')
     }
     const requestedCardId = normalizeCardId(explicitCardId) ?? normalizeCardId(prebuilt.cardId)
-    const anchors = collectLod1Anchors(events, plan.sourceSpans)
+    const anchors = collectLod1Anchors(events, plan.sourceSpans, cwd)
     const registry = buildMediaRegistry(events)
     const fallbackMedia: LodMediaRef[] = []
     for (const image of anchors.images) {
@@ -390,7 +397,7 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
       : normalizeSkillRefs(prebuilt.skills)
     const files = prebuilt.files === undefined
       ? anchors.files.map(file => ({ seq: file.seq, path: file.path }))
-      : normalizeFileRefs(prebuilt.files)
+      : normalizeFileRefs(prebuilt.files, cwd)
     if (prebuilt.segmentId !== undefined) {
       const segmentId = prebuilt.segmentId.trim()
       if (segmentId.length === 0) throw new FoldConflictError('prebuilt segmentId must be a non-empty string')
@@ -563,7 +570,7 @@ export async function commitHigherLodFold(options: CommitHigherLodFoldOptions): 
     const descendantRanges: LodDescendantRange[] = (artifact.descendantRanges ?? []).map(item => ({ ...item }))
     const mediaRefs: LodMediaRef[] = normalizeMediaRefs(artifact.mediaRefs)
     const skills: LodSkillRef[] = normalizeSkillRefs(artifact.skills)
-    const files: LodFileRef[] = normalizeFileRefs(artifact.files)
+    const files: LodFileRef[] = normalizeFileRefs(artifact.files, session.header?.cwd)
     const directives: LodDirective[] = (artifact.directives ?? []).map(item => ({ ...item }))
     const summary = artifact.summary ?? ''
     const source: LodFoldSource = {

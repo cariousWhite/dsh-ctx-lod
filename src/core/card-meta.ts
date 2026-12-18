@@ -4,6 +4,8 @@
  * they never parse card Markdown text.
  */
 
+import { tmpdir } from 'node:os'
+import { posix } from 'node:path'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { pluginRecordOf } from '@deepseek-ai/dsh-session-store'
 import {
@@ -363,17 +365,151 @@ export function normalizeSkillRefs(raw: unknown): LodSkillRef[] {
   return result.sort((a, b) => a.seq - b.seq || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
 }
 
-export function normalizeFileRefs(raw: unknown): LodFileRef[] {
+/** Session/workspace context used to canonicalize archive file references. */
+export interface ArchiveFileOptions {
+  /** Canonical session working directory (normally the repository root). */
+  readonly cwd?: string
+  /** Alternate explicit repository root; takes precedence over `cwd`. */
+  readonly workspaceRoot?: string
+  /** Additional temporary directory roots (defaults cover OS temp locations). */
+  readonly tempRoots?: readonly string[]
+}
+
+export type ArchiveFileScope = string | ArchiveFileOptions
+
+function archiveScopeOf(scope?: ArchiveFileScope): ArchiveFileOptions {
+  return typeof scope === 'string' ? { cwd: scope } : scope ?? {}
+}
+
+function normalizeSlashPath(raw: string): string {
+  let value = raw.trim()
+  if (value.length >= 2
+    && ((value.startsWith('"') && value.endsWith('"'))
+      || (value.startsWith("'") && value.endsWith("'")))) {
+    value = value.slice(1, -1).trim()
+  }
+  if (value.length === 0) return ''
+  value = value.replace(/\\/g, '/')
+  let normalized = posix.normalize(value)
+  if (normalized === '.') return ''
+  if (normalized.length > 1 && normalized.endsWith('/') && !/^[A-Za-z]:\/$/.test(normalized)) {
+    normalized = normalized.slice(0, -1)
+  }
+  return normalized
+}
+
+function isCaseInsensitiveArchivePath(...paths: readonly string[]): boolean {
+  return paths.some(path => /^[A-Za-z]:\//.test(path) || path.startsWith('//'))
+}
+
+function pathStartsWithRoot(path: string, root: string): boolean {
+  if (isCaseInsensitiveArchivePath(path, root)) {
+    const lowerPath = path.toLowerCase()
+    const lowerRoot = root.toLowerCase()
+    return lowerPath === lowerRoot || lowerPath.startsWith(lowerRoot + '/')
+  }
+  return path === root || path.startsWith(root + '/')
+}
+
+/**
+ * Canonical archive path: trim quotes, use `/`, collapse `.`/`..`, strip the
+ * session cwd (or explicit workspace root), and return `undefined` for an
+ * empty/root-only path. Absolute paths outside the workspace are preserved.
+ */
+export function normalizeArchiveFilePath(raw: string, scope?: ArchiveFileScope): string | undefined {
+  if (typeof raw !== 'string' || raw.trim().length === 0) return undefined
+  let path = normalizeSlashPath(raw)
+  if (path.length === 0) return undefined
+  const options = archiveScopeOf(scope)
+  const rootRaw = options.workspaceRoot ?? options.cwd ?? process.cwd()
+  const root = typeof rootRaw === 'string' ? normalizeSlashPath(rootRaw) : ''
+  if (root.length > 0 && pathStartsWithRoot(path, root)) {
+    if (path === root) return undefined
+    path = path.slice(root.length + 1)
+  }
+  return path.length === 0 || path === '.' ? undefined : path
+}
+
+function isWithinArchiveRoot(path: string, rootRaw: string): boolean {
+  const root = normalizeSlashPath(rootRaw)
+  return root.length > 0 && pathStartsWithRoot(path, root)
+}
+
+/**
+ * True for ephemeral artifacts that must never enter the durable archive
+ * index: `tmp-`/`temp-` basenames, `.tmp`/`.bak` extensions, OS temp roots
+ * (`%TEMP%`, `AppData/Local/Temp`, `/tmp`, ...), and explicit `tempRoots`.
+ */
+export function isTemporaryArchiveFilePath(path: string, scope?: ArchiveFileScope): boolean {
+  const normalized = normalizeSlashPath(path)
+  if (normalized.length === 0) return true
+  const base = normalized.slice(normalized.lastIndexOf('/') + 1).toLowerCase()
+  if (base.startsWith('tmp-') || base.startsWith('temp-')) return true
+  if (base.endsWith('.tmp') || base.endsWith('.bak')) return true
+  const lower = normalized.toLowerCase()
+  if (lower.startsWith('/tmp/') || lower.startsWith('/var/tmp/')
+    || lower.startsWith('/private/tmp/') || lower.startsWith('/private/var/tmp/')) return true
+  if (lower.startsWith('tmp/') || lower.startsWith('temp/')) return true
+  if (lower.startsWith('%temp%/') || lower.startsWith('%tmp%/')) return true
+  if (/^[a-z]:\/users\/[^/]+\/appdata\/local\/temp(?:\/|$)/.test(lower)) return true
+  if (/^[a-z]:\/temp(?:\/|$)/.test(lower)) return true
+  if (/(?:^|\/)appdata\/local\/temp(?:\/|$)/.test(lower)) return true
+  const options = archiveScopeOf(scope)
+  const roots = [
+    tmpdir(),
+    process.env.TEMP,
+    process.env.TMP,
+    ...(options.tempRoots ?? []),
+  ]
+  for (const root of roots) {
+    if (typeof root === 'string' && root.trim().length > 0 && isWithinArchiveRoot(normalized, root)) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Archive index priority tiers: production source, core docs/templates/config,
+ * tests, then everything else. Lower is retained first at the cap.
+ */
+export function archiveFilePriority(path: string): number {
+  const normalized = normalizeSlashPath(path).toLowerCase()
+  if (normalized === 'src' || normalized.startsWith('src/')) return 0
+  if (normalized === 'templates' || normalized.startsWith('templates/')) return 1
+  if (normalized === 'docs' || normalized.startsWith('docs/')) return 1
+  if (normalized === 'readme.md' || normalized === 'spec.md') return 1
+  if (!normalized.includes('/') && /\.(?:md|json|ya?ml|toml)$/.test(normalized)) return 1
+  if (normalized === 'test' || normalized.startsWith('test/')) return 2
+  if (/(?:^|\/)[^/]+\.(?:test|spec)\.[^/]+$/.test(normalized)) return 2
+  return 3
+}
+
+/** Deterministic ordering: priority tier, lower-case path, exact path, seq. */
+export function sortArchiveFileRefs<T extends { readonly seq: number; readonly path: string }>(
+  files: readonly T[],
+): T[] {
+  return [...files].sort((a, b) => {
+    const tier = archiveFilePriority(a.path) - archiveFilePriority(b.path)
+    if (tier !== 0) return tier
+    const lowerA = a.path.toLowerCase()
+    const lowerB = b.path.toLowerCase()
+    if (lowerA !== lowerB) return lowerA < lowerB ? -1 : 1
+    if (a.path !== b.path) return a.path < b.path ? -1 : 1
+    return a.seq - b.seq
+  })
+}
+
+export function normalizeFileRefs(raw: unknown, scope?: ArchiveFileScope): LodFileRef[] {
   if (!Array.isArray(raw)) return []
-  const result: LodFileRef[] = []
-  const seen = new Set<string>()
+  const byPath = new Map<string, LodFileRef>()
   for (const item of raw) {
     if (!isRecord(item) || typeof item.seq !== 'number' || !Number.isSafeInteger(item.seq) || item.seq < 0) continue
     if (typeof item.path !== 'string' || item.path.trim().length === 0) continue
-    const path = item.path.trim()
-    if (seen.has(path)) continue
-    seen.add(path)
-    result.push({ seq: item.seq, path })
+    const path = normalizeArchiveFilePath(item.path, scope)
+    if (path === undefined || isTemporaryArchiveFilePath(path, scope)) continue
+    const existing = byPath.get(path)
+    if (existing === undefined || item.seq < existing.seq) byPath.set(path, { seq: item.seq, path })
   }
-  return result.sort((a, b) => a.seq - b.seq || (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+  return sortArchiveFileRefs([...byPath.values()])
 }

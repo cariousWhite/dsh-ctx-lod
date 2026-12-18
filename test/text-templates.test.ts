@@ -1,4 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { readdirSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { TextDecoder } from 'node:util'
 import {
   SEGMENT_SUMMARY_PROMPT,
   TURN_SUMMARY_PROMPT,
@@ -19,6 +22,37 @@ const ANCHOR = {
 }
 
 describe('persistent unified self-summary template', () => {
+  it('ships every template as UTF-8 without BOM and keeps the thematic/directive prompt discipline', () => {
+    const root = new URL('../templates/', import.meta.url)
+    const files: string[] = []
+    const walk = (directory: URL): void => {
+      for (const entry of readdirSync(directory, { withFileTypes: true })) {
+        const child = new URL(entry.name + (entry.isDirectory() ? '/' : ''), directory)
+        if (entry.isDirectory()) walk(child)
+        else files.push(fileURLToPath(child))
+      }
+    }
+    walk(root)
+    expect(files.length).toBeGreaterThan(10)
+    const decoder = new TextDecoder('utf-8', { fatal: true })
+    for (const file of files) {
+      const bytes = readFileSync(file)
+      expect(Array.from(bytes.subarray(0, 3)), file).not.toEqual([0xEF, 0xBB, 0xBF])
+      expect(() => decoder.decode(bytes), file).not.toThrow()
+    }
+    const prompt = readTemplate('prompts/lod2-summary.md')
+    expect(prompt).toContain('#### 阶段 X：<主题名称>')
+    expect(prompt).toContain('跨轮主题聚合')
+    expect(prompt).toContain('不设硬性字数上限')
+    expect(prompt).toContain('严禁把已完成的一次性任务指令')
+    expect(prompt).toContain('glob 扫到 node_modules')
+    expect(prompt).toContain('已完成的一次性整改要求')
+    const recursiveDirective = readTemplate('prompts/lod2-slots/recursive-directive-recursive.txt')
+    expect(recursiveDirective).toContain('### 阶段约定与约束（截至 ...；如后续归档有更新，以后续为准）')
+    expect(recursiveDirective).toContain('### 刚性约定与约束')
+    expect(recursiveDirective).toContain('剔除已完成的一次性任务指令')
+  })
+
   it('builds all four switch combinations from one main template', () => {
     const noneEnded = buildSelfSummaryPrompt({ hasPrev: false, isTurnEnd: true })
     const noneOpen = buildSelfSummaryPrompt({ hasPrev: false, isTurnEnd: false })
@@ -134,7 +168,7 @@ describe('persistent unified self-summary template', () => {
       cardId: 'L2-1',
     })
     expect(lod2.artifact.text.startsWith('LOD2级归档，id：L2-1\n下级LOD1范围：L1-1，原始步骤seq范围：0-0\n')).toBe(true)
-    expect(lod2.artifact.text).toContain('### 刚性约定与约束\n- [seq=0] Keep threshold 0.85.')
+    expect(lod2.artifact.text).toContain('### 阶段约定与约束（截至 L1-1；如后续归档有更新，以后续为准）\n- [seq=0] Keep threshold 0.85.')
     expect(lod2.artifact.text).toContain('### 阶段总览与用户诉求')
     expect(lod2.artifact.text.endsWith('\n---')).toBe(true)
     expect(lod2.artifact.text).not.toMatch(/<\/?lod|coverage/i)

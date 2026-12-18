@@ -1030,7 +1030,13 @@ export class Orchestrator {
       if (plan.startIndex !== startIndex || plan.endIndex !== endIndex) {
         throw new Error('orchestrator: LOD1 measurement range expanded beyond the raw run')
       }
-      const card = renderLod1Card({ events, plan, configHash: this.configHash, cardId: null })
+      const card = renderLod1Card({
+        events,
+        plan,
+        configHash: this.configHash,
+        cardId: null,
+        ...(session.header?.cwd === undefined ? {} : { cwd: session.header.cwd }),
+      })
       return {
         cardTokens: calibrator.priceMeasured(card.source.cardTokens),
         rawTokens: calibrator.priceMeasured(card.source.rawTokens),

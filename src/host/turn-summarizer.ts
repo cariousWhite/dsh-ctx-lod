@@ -674,7 +674,13 @@ export class TurnSummarizer implements Lod1BrickSource {
           this.warn('closed-turn mechanical backfill could not plan turn ' + String(turn.startSeq) + ': ' + errorMessage(error))
           continue
         }
-        const card = renderLod1Card({ events: knownEvents, plan, configHash: this.configHash, cardId })
+        const card = renderLod1Card({
+          events: knownEvents,
+          plan,
+          configHash: this.configHash,
+          cardId,
+          ...(session.header?.cwd === undefined ? {} : { cwd: session.header.cwd }),
+        })
         if (card.source.kind === 'ctxlod-segment') continue
         const measurement = measureTurnNonBodyTokens(knownEvents, turn.startSeq, turn.endSeq)
         const record: Lod1BrickRecord = {
@@ -790,6 +796,7 @@ export class TurnSummarizer implements Lod1BrickSource {
       stage: 'in-turn-segment',
       segmentId,
       turnStartSeq: open.startSeq,
+      ...(session.header?.cwd === undefined ? {} : { cwd: session.header.cwd }),
     })
     const measurement = measureTurnNonBodyTokens(events, plan.coveredMinSeq, plan.coveredMaxSeq)
     const record: TurnSegmentRecord = {
@@ -886,7 +893,13 @@ export class TurnSummarizer implements Lod1BrickSource {
       const plan = planFoldSpan({ events, surfaceNodes }, 0, surfaceNodes.length - 1)
       const cardId = lod1CardIdForTurn(events, range.startSeq)
       if (cardId === undefined) throw new Error('turn closure has no canonical natural ordinal')
-      const card = renderLod1Card({ events, plan, configHash: this.configHash, cardId })
+      const card = renderLod1Card({
+        events,
+        plan,
+        configHash: this.configHash,
+        cardId,
+        ...(session.header?.cwd === undefined ? {} : { cwd: session.header.cwd }),
+      })
       const measurement = measureTurnNonBodyTokens(events, range.startSeq, range.endSeq)
       const needsTurnSummary = measurement.nonBodyTokens > this.thresholdTokens
       const record: Lod1BrickRecord = {
@@ -971,7 +984,13 @@ export class TurnSummarizer implements Lod1BrickSource {
     const plan = planFoldSpan({ events, surfaceNodes }, 0, surfaceNodes.length - 1)
     const cardId = lod1CardIdForTurn(events, range.startSeq)
     if (cardId === undefined) throw new Error('super-turn closure has no canonical natural ordinal')
-    const card = renderLod1Card({ events, plan, configHash: this.configHash, cardId })
+    const card = renderLod1Card({
+      events,
+      plan,
+      configHash: this.configHash,
+      cardId,
+      ...(session.header?.cwd === undefined ? {} : { cwd: session.header.cwd }),
+    })
     if (card.source.kind === 'ctxlod-segment') throw new Error('super-turn closure requires a formal LOD1 render')
     const source = card.source
     const measurement = measureTurnNonBodyTokens(events, range.startSeq, range.endSeq)

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   buildLod2Coverage,
   buildLod2Prompt,
+  collectLod1Anchors,
   collectLod2Parents,
   escapeLod2Text,
   hashLodArtifactText,
@@ -9,6 +10,8 @@ import {
   Lod2InputError,
   Lod2OutputError,
   lodArtifactFromRecord,
+  MAX_LOD2_COVERAGE_FILES,
+  parseLod2Markdown,
   parseLod2Output,
   parseLodArtifactRecord,
   renderLod2Artifact,
@@ -103,7 +106,7 @@ describe('LOD2 structured parent input and prompts', () => {
     expect(prompt.firstTargetCardId).toBe('L2-1')
     expect(prompt.prompt).toContain('共 1 段已归档的 LOD2 记录')
     expect(prompt.prompt).toContain('压缩合并为一份详尽、脉络清晰的 LOD3 阶段摘要')
-    expect(prompt.prompt).toContain('必须保留父卡片 `### 刚性约定与约束` 小节中的全部历史约定')
+    expect(prompt.prompt).toContain('必须保留父卡片 `### 阶段约定与约束（截至 ...；如后续归档有更新，以后续为准）` 小节')
     expect(prompt.prompt).toContain('已被后续彻底覆盖的中间过渡细节可进一步收束')
     expect(prompt.prompt).not.toContain('优先从 `**用户**`')
     expect(prompt.coldPrompt).toContain(parent.text.trim())
@@ -132,6 +135,60 @@ describe('strict Markdown storyline parsing and rendering', () => {
     expect(parseLod2Output(section('无', 'Overview.', 'Stages.', 'None.')).directives).toEqual([])
     const withOpen = parseLod2Output(section('无', 'Overview.', 'Stages.', 'Left open.'))
     expect(withOpen.summary).toContain('### 未决事项与遗留问题\nLeft open.')
+  })
+
+  it('accepts anchored new headings and H4 thematic milestones while retaining the canonical stored summary', () => {
+    const raw = [
+      '## 阶段约定与约束（截至 L1-2；如后续归档有更新，以后续为准）',
+      '- [seq=12] Keep threshold 0.85.',
+      '## 阶段总览与用户诉求',
+      'Cross-turn overview.',
+      '## 分阶段推进脉络',
+      '#### 阶段 1：实现归档链路',
+      '- **阶段目标与做法**：统一渲染。',
+      '#### 阶段 2：回归验证',
+      '- **最终解决与验证结果**：全部通过。',
+      '## 阶段未决事项（截至 L1-2）',
+      '- 待确认一个长期兼容点。',
+    ].join('\n')
+    const parsed = parseLod2Output(raw)
+    expect(parsed.directives).toEqual([{ seq: 12, rule: 'Keep threshold 0.85.' }])
+    expect(parsed.summary).toBe([
+      '### 阶段总览与用户诉求',
+      'Cross-turn overview.',
+      '',
+      '### 分阶段推进脉络',
+      '#### 阶段 1：实现归档链路',
+      '- **阶段目标与做法**：统一渲染。',
+      '#### 阶段 2：回归验证',
+      '- **最终解决与验证结果**：全部通过。',
+      '',
+      '### 未决事项与遗留问题',
+      '- 待确认一个长期兼容点。',
+    ].join('\n'))
+    expect(parseLod2Markdown(raw)).toEqual(parsed)
+    expect(parseLod2Markdown(section('无', 'Old overview.', '- Old stage.', 'Old open.'))).toEqual(
+      parseLod2Output(section('无', 'Old overview.', '- Old stage.', 'Old open.')),
+    )
+  })
+
+  it('accepts anchored aliases without suffix and rejects mixed old/new duplicate sections', () => {
+    const raw = [
+      '## 阶段约定与约束',
+      '无',
+      '## 阶段总览与用户诉求',
+      'Overview.',
+      '## 分阶段推进脉络',
+      '#### 阶段 1：主题',
+      '- Stage.',
+      '## 阶段未决事项',
+      '无',
+    ].join('\n')
+    expect(parseLod2Output(raw).directives).toEqual([])
+    const duplicate = raw.replace('## 阶段未决事项', '## 阶段约定与约束')
+    expect(errorCode(() => parseLod2Output(duplicate))).toBe('LOD2_OUTPUT_INVALID_MARKDOWN')
+    expect(errorCode(() => parseLod2Output(section('无', 'Overview.', 'Stages.', 'Open.').replace('## 阶段总览与用户诉求', '## 阶段总览与用户诉求（截至 L1-2）'))))
+      .toBeUndefined()
   })
 
   it('filters mis-extracted plugin shell text while retaining real directives', () => {
@@ -180,10 +237,10 @@ describe('strict Markdown storyline parsing and rendering', () => {
     const text = rendered.artifact.text
     expect(text.startsWith('LOD2级归档，id：L2-1\n下级LOD1范围：L1-1 - L1-2，原始步骤seq范围：10-18\n')).toBe(true)
     expect(text.endsWith('\n---')).toBe(true)
-    expect(text).toContain('### 刚性约定与约束\n- [seq=12] Keep threshold 0.85.')
+    expect(text).toContain('### 阶段约定与约束（截至 L1-2；如后续归档有更新，以后续为准）\n- [seq=12] Keep threshold 0.85.')
     expect(text).toContain('### 阶段总览与用户诉求\nStage overview.')
     expect(text).toContain('### 分阶段推进脉络\n- Implemented rendering.')
-    expect(text).not.toContain('### 未决事项与遗留问题')
+    expect(text).not.toContain('### 阶段未决事项')
     expect(text).toContain('### 归档索引\n- 媒体：[M-1]（image/png）\n- 媒体：[M-2]（image/webp）\n- 关键文件：src/a.ts\n- 关键文件：src/b.ts\n- 技能：dsh-doc')
     expect(text).not.toMatch(/<\/?lod|coverage|summary>|directives>/i)
     expect(text).not.toContain('parent_cards')
@@ -225,9 +282,49 @@ describe('strict Markdown storyline parsing and rendering', () => {
       { level: 2, firstId: 'L2-1', lastId: 'L2-2' },
       { level: 1, firstId: 'L1-1', lastId: 'L1-3' },
     ])
-    expect(l3.artifact.text).not.toContain('### 刚性约定与约束')
-    expect(l3.artifact.text).toContain('### 未决事项与遗留问题\nOpen issue remains.')
+    expect(l3.artifact.text).not.toContain('### 阶段约定与约束')
+    expect(l3.artifact.text).toContain('### 阶段未决事项（截至 L2-2）\nOpen issue remains.')
     expect(l3.artifact.text.endsWith('\n---')).toBe(true)
+  })
+
+  it('uses the actual last direct parent id for both anchors even when the model echoes a stale anchor', () => {
+    const first = lod1Parent(20, 'L1-1', [[10, 12]])
+    const second = lod1Parent(21, 'L1-2', [[13, 18]], {
+      files: [
+        { seq: 13, path: 'D:\\repo\\src\\core\\lod2.ts' },
+        { seq: 14, path: 'D:\\repo\\src\\tmp-scratch.ts' },
+      ],
+    })
+    const raw = section(
+      '- Keep invariant.',
+      'Overview.',
+      [
+        '#### 阶段 1：完成解析',
+        '- **阶段目标与做法**：实现兼容解析。',
+        '#### 阶段 2：完成渲染',
+        '- **最终解决与验证结果**：通过回归。',
+      ].join('\n'),
+      '- 遗留一项确认。',
+    )
+      .replace('## 刚性约定与约束', '## 阶段约定与约束（截至 L9-9；如后续归档有更新，以后续为准）')
+      .replace('## 未决事项与遗留问题', '## 阶段未决事项（截至 L9-9）')
+    const parsed = parseLod2Output(raw)
+    const rendered = renderLod2Artifact({
+      level: 2,
+      parents: [first, second],
+      parsed,
+      cardId: 'L2-1',
+      workspaceRoot: 'D:\\repo',
+    })
+    expect(rendered.artifact.text).toContain('### 阶段约定与约束（截至 L1-2；如后续归档有更新，以后续为准）')
+    expect(rendered.artifact.text).toContain('### 阶段未决事项（截至 L1-2）\n- 遗留一项确认。')
+    expect(rendered.artifact.text).toContain('#### 阶段 1：完成解析')
+    expect(rendered.artifact.text).toContain('#### 阶段 2：完成渲染')
+    expect(rendered.artifact.text).not.toContain('L9-9')
+    expect(rendered.artifact.summary).toContain('### 未决事项与遗留问题\n- 遗留一项确认。')
+    expect(rendered.artifact.summary).not.toContain('截至 L1-2')
+    expect(rendered.artifact.directives).toEqual([{ rule: 'Keep invariant.' }])
+    expect(rendered.artifact.files).toEqual([{ seq: 13, path: 'src/core/lod2.ts' }])
   })
 
   it('builds coverage solely from structured parent metadata, never model prose or read-only exploration', () => {
@@ -248,13 +345,75 @@ describe('strict Markdown storyline parsing and rendering', () => {
     const parents = [lod1Parent(20, 'L1-1', [[10, 18]])]
     expect(errorCode(() => renderLod2Artifact({ level: 2, parents, parsed: { directives: [{ seq: 9, rule: 'bad' }], summary: 'Overview.' } }))).toBe('LOD2_OUTPUT_SEQ_OUT_OF_RANGE')
     const rendered = renderLod2Artifact({ level: 2, parents, parsed: { directives: [], summary: '### 阶段总览与用户诉求\nOverview only.' }, cardId: 'L2-1' })
-    expect(rendered.artifact.text).not.toContain('### 刚性约定与约束')
+    expect(rendered.artifact.text).not.toContain('### 阶段约定与约束')
     expect(rendered.artifact.text).toContain('### 阶段总览与用户诉求')
   })
 
   it('rejects non-compressing output at the 85% gate', () => {
     const tiny = { seq: 20, level: 1, cardId: 'L1-1', text: 'short', sourceSpans: [[0, 0]] as [number, number][], rawTokens: 1 }
     expect(() => renderLod2Artifact({ level: 2, parents: [tiny], parsed: { directives: [], summary: 'Long summary '.repeat(80) }, cardId: 'L2-1' })).toThrow(Lod2CompressionError)
+  })
+
+  it('prioritizes source, core docs/templates/config and tests before the 12-file cap and filters ephemeral paths', () => {
+    const files = [
+      ...Array.from({ length: 10 }, (_, index) => ({
+        seq: 100 + index,
+        path: 'test/z-' + String(index).padStart(2, '0') + '.test.ts',
+      })),
+      { seq: 1, path: 'D:\\repo\\src\\core\\z.ts' },
+      { seq: 2, path: 'D:\\repo\\src\\core\\a.ts' },
+      { seq: 3, path: 'D:\\repo\\README.md' },
+      { seq: 4, path: 'D:\\repo\\templates\\formats\\lod2-card.txt' },
+      { seq: 5, path: 'D:\\repo\\package.json' },
+      { seq: 6, path: 'D:\\repo\\experiments\\scratch.ts' },
+      { seq: 7, path: 'D:\\repo\\src\\tmp-run.ts' },
+      { seq: 8, path: 'D:\\repo\\temp-script.ts' },
+      { seq: 9, path: 'D:\\repo\\src\\cache.tmp' },
+      { seq: 10, path: 'D:\\repo\\src\\old.bak' },
+      { seq: 11, path: 'C:\\Users\\someone\\AppData\\Local\\Temp\\debug.ts' },
+      { seq: 12, path: '/tmp/repro.ts' },
+      { seq: 13, path: 'src\\core\\a.ts' },
+      { seq: 14, path: 'D:\\repo\\src\\core\\lod2.ts' },
+    ]
+    const coverage = buildLod2Coverage(
+      [lod1Parent(20, 'L1-1', [[0, 200]], { files })],
+      { cwd: 'D:\\repo' },
+    )
+    expect(coverage.files).toHaveLength(MAX_LOD2_COVERAGE_FILES)
+    expect(coverage.files).toEqual([
+      { seq: 2, path: 'src/core/a.ts' },
+      { seq: 14, path: 'src/core/lod2.ts' },
+      { seq: 1, path: 'src/core/z.ts' },
+      { seq: 5, path: 'package.json' },
+      { seq: 3, path: 'README.md' },
+      { seq: 4, path: 'templates/formats/lod2-card.txt' },
+      ...Array.from({ length: 6 }, (_, index) => ({
+        seq: 100 + index,
+        path: 'test/z-' + String(index).padStart(2, '0') + '.test.ts',
+      })),
+    ])
+    expect(coverage.files.some(file => file.path.includes('tmp-run') || file.path.endsWith('.tmp') || file.path.endsWith('.bak'))).toBe(false)
+    expect(coverage.files.some(file => file.path.startsWith('experiments/'))).toBe(false)
+  })
+
+  it('normalizes native tool/call write anchors without PTC dispatches', () => {
+    const events: any[] = []
+    events[10] = {
+      seq: 10, time: 0, type: 'tool/call',
+      data: {
+        turn: 1, step: 1, callId: 'native-1', name: 'apply_patch',
+        arguments: JSON.stringify({
+          description: 'update native parser',
+          input: '*** Begin Patch\n*** Update File: D:\\repo\\src\\core\\lod2.ts\n@@\n*** End Patch',
+        }),
+      },
+    }
+    events[11] = {
+      seq: 11, time: 0, type: 'tool/call',
+      data: { turn: 1, step: 1, callId: 'native-2', name: 'write', arguments: JSON.stringify({ description: 'write scratch', file_path: 'D:\\repo\\src\\tmp-scratch.ts' }) },
+    }
+    const anchors = collectLod1Anchors(events, [[10, 11]], { cwd: 'D:\\repo' })
+    expect(anchors.files).toEqual([{ seq: 10, path: 'src/core/lod2.ts' }])
   })
 
   it('round-trips structured artifact records and rejects hash/token/card-id tampering', () => {

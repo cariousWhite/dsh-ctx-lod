@@ -78,6 +78,31 @@ describe('renderLod1Card', () => {
     expect(card.source.cardId).not.toContain('ctxlod')
   })
 
+  it('collects standard-mode native tool/call writes with cwd-relative source-first archive files', () => {
+    const events: any[] = [
+      userEvent(0, 'implement native compatibility'),
+      toolCallEvent(1, 'apply_patch', {
+        description: 'update native parser',
+        input: '*** Begin Patch\n*** Update File: D:\\repo\\src\\core\\lod2.ts\n@@\n*** End Patch',
+      }, 'native-1'),
+      toolCallEvent(2, 'write', { description: 'write scratch', file_path: 'D:\\repo\\src\\tmp-scratch.ts' }, 'native-2'),
+      toolCallEvent(3, 'write', { description: 'write docs', file_path: 'D:\\repo\\README.md' }, 'native-3'),
+      toolResultEvent(4, 'native-1', 'ok'),
+      toolResultEvent(5, 'native-2', 'ok'),
+      toolResultEvent(6, 'native-3', 'ok'),
+      assistantEvent(7, 'native workflow complete'),
+    ]
+    const plan = planFoldSpan({ events, surfaceNodes: [0, 4, 5, 6, 7] }, 0, 4)
+    const card = renderLod1Card({ events, plan, configHash: 'cfg-native', cwd: 'D:\\repo' })
+    expect(card.source.kind).toBe('ctxlod-lod1')
+    expect(card.source.files).toEqual([
+      { seq: 1, path: 'src/core/lod2.ts' },
+      { seq: 3, path: 'README.md' },
+    ])
+    expect(card.text).toContain('**操作索引**')
+    expect(card.text).toContain('- 动作：write: write docs [README.md] (ok)')
+  })
+
   it('allocates the next same-level archive id monotonically from the frozen log', () => {
     const events = richFixture()
     events.push({ ...userEvent(6, 'placeholder', { source: { kind: 'ctxlod-lod1', form: 'notice', summary: 'x', schemaVersion: 1, configHash: 'c', coveredMinSeq: 0, coveredMaxSeq: 1, sourceSpans: [[0, 1]], cardId: 'L1-7', level: 1, rawTokens: 1, cardTokens: 1, nodeCount: 1 } } as any) })
