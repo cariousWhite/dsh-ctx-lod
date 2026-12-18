@@ -222,7 +222,10 @@ function priorArchiveCorpus(events: readonly SessionEvent[], beforeSeq: number):
   }
   for (const record of restoredLod1Bricks(prefix)) {
     const range = minMaxOfSpans(record.sourceSpans, record.turnStartSeq, record.turnEndSeq)
-    const locator = 'ctx_recall(id="brick:' + String(record.turnStartSeq) + '-' + String(record.turnEndSeq) + '")'
+    const cardId = normalizeCardId(record.cardId)
+    const locator = cardId !== undefined
+      ? 'ctx_recall(id="' + cardId + '")'
+      : 'ctx_recall(id="brick:' + String(record.turnStartSeq) + '-' + String(record.turnEndSeq) + '")'
     add(record.text, range, locator)
     const view = buildLod1BrickView(record, summaries.get(turnKey(record.turnStartSeq, record.turnEndSeq)))
     add(view.effectiveText, range, locator)

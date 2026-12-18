@@ -371,7 +371,7 @@ function parseToolArguments(raw: unknown): Record<string, unknown> {
 
 function toolPaths(name: string, args: Record<string, unknown>): string[] {
   const paths: string[] = []
-  for (const key of ['file_path', 'path', 'target_file', 'file'] as const) {
+  for (const key of ['file_path', 'filePath', 'path', 'target_file', 'file'] as const) {
     const value = args[key]
     if (typeof value === 'string' && value.trim().length > 0) paths.push(value.trim())
   }
@@ -911,11 +911,11 @@ function validateParsedOutput(value: unknown): Lod2ParsedOutput {
     if (!isRecord(raw) || typeof raw.rule !== 'string' || raw.rule.trim().length === 0) {
       throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'each directive must have a non-empty rule')
     }
-    if ('seq' in raw && !seqNumber(raw.seq)) {
+    if (raw.seq !== undefined && !seqNumber(raw.seq)) {
       throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'directive seq must be a non-negative safe integer when present')
     }
     directives.push({
-      ...('seq' in raw ? { seq: raw.seq as number } : {}),
+      ...(raw.seq !== undefined ? { seq: raw.seq as number } : {}),
       rule: raw.rule.trim(),
     })
   }
@@ -1159,7 +1159,7 @@ export function renderLod2Artifact(input: RenderLod2Input): RenderedLod2Artifact
 }
 
 /** Validate one untrusted persisted higher-LOD sidecar record. */
-export function parseLodArtifactRecord(value: unknown): LodArtifactRecord | undefined {
+export function parseLodArtifactRecord(value: unknown, scope?: ArchiveFileScope): LodArtifactRecord | undefined {
   if (!isRecord(value) || value.schemaVersion !== 1) return undefined
   if (typeof value.id !== 'string' || value.id.length === 0) return undefined
   if (!Number.isSafeInteger(value.level) || (value.level as number) < 2) return undefined
@@ -1192,7 +1192,7 @@ export function parseLodArtifactRecord(value: unknown): LodArtifactRecord | unde
   const descendantRanges = normalizeDescendantRanges(value.descendantRanges)
   const mediaRefs = normalizeMediaRefs(value.mediaRefs)
   const skills = normalizeSkills(value.skills)
-  const files = normalizeFiles(value.files)
+  const files = normalizeFiles(value.files, scope)
   if (!Array.isArray(value.directives)) return undefined
   const directives: LodDirective[] = []
   for (const raw of value.directives) {

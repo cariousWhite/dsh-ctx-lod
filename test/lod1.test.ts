@@ -192,7 +192,7 @@ describe('LOD1 embedded archive safety', () => {
     ].join('\n')
   }
 
-  function oldBrickEvent(seq: number, text: string, start = 0, end = 1): any {
+  function oldBrickEvent(seq: number, text: string, start = 0, end = 1, cardId?: string): any {
     return event(seq, LOD1_BRICK_RECORD_TYPE, {
       schemaVersion: 1,
       turnStartSeq: start,
@@ -207,6 +207,7 @@ describe('LOD1 embedded archive safety', () => {
       text,
       sourceSpans: [[start, end - 1]],
       configHash: 'cfg',
+      ...(cardId === undefined ? {} : { cardId }),
     }, { ignorable: true })
   }
 
@@ -221,6 +222,15 @@ describe('LOD1 embedded archive safety', () => {
     expect(deduped).not.toContain('X'.repeat(200))
     expect(deduped).toContain('已去重省略')
     expect(deduped).toContain('ctx_recall(id="brick:0-1")')
+  })
+
+  it('uses the official L1 card id for dedupe placeholders when the brick carries one', () => {
+    const oldText = oldArchiveText('FORMAL_ID_ROUND')
+    const events = [oldBrickEvent(0, oldText, 0, 1, 'L1-1')]
+    const deduped = dedupeEmbeddedArchiveText('BEFORE\n' + oldText + '\nAFTER', events as any, 1)
+    expect(deduped).toContain('已去重省略')
+    expect(deduped).toContain('ctx_recall(id="L1-1")')
+    expect(deduped).not.toContain('ctx_recall(id="brick:0-1")')
   })
 
   it('does not fuzz ordinary prose, foreign documents, or a short quote of a header', () => {

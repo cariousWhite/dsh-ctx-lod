@@ -1,6 +1,6 @@
 /** Canonical turn identity and natural turn order derived only from turn/start events. */
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
-import { allocLod1CardId } from './card-meta.js'
+import { allocLod1CardId, collectLod1IdOccupants, type Lod1IdOccupant } from './card-meta.js'
 
 export type TurnCloseReason = 'end' | 'implicit' | 'open'
 export interface CanonicalTurn {
@@ -57,12 +57,31 @@ export function turnOpenAt(events: readonly SessionEvent[], startSeq: number): b
   return turn !== undefined && !turn.closed
 }
 
+/** Reusable whole-log indexes for repeated canonical L1 id lookups in one snapshot. */
+export interface Lod1CardIdContext {
+  readonly turns: readonly CanonicalTurn[]
+  readonly occupants: readonly Lod1IdOccupant[]
+}
+
+export function buildLod1CardIdContext(events: readonly SessionEvent[]): Lod1CardIdContext {
+  return {
+    turns: indexTurns(events),
+    occupants: collectLod1IdOccupants(events),
+  }
+}
+
 /**
  * Official L1 id for a turn. Fresh sessions preserve the natural turn ordinal;
  * when a migrated log already let a different turn claim that ordinal, this
  * turn moves to the next unused L1 ordinal while remaining stable across calls.
  */
-export function lod1CardIdForTurn(events: readonly SessionEvent[], turnStartSeq: number): string | undefined {
-  const turn = indexTurns(events).find(item => item.startSeq === turnStartSeq)
-  return turn === undefined ? undefined : allocLod1CardId(events, turn.startSeq, turn.ordinal)
+export function lod1CardIdForTurn(
+  events: readonly SessionEvent[],
+  turnStartSeq: number,
+  context?: Lod1CardIdContext,
+): string | undefined {
+  const turn = (context?.turns ?? indexTurns(events)).find(item => item.startSeq === turnStartSeq)
+  return turn === undefined
+    ? undefined
+    : allocLod1CardId(events, turn.startSeq, turn.ordinal, context?.occupants)
 }

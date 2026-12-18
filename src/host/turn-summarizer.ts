@@ -305,17 +305,6 @@ function lastAssistantSeq(events: readonly SessionEvent[], startSeq: number, end
   return null
 }
 
-function surfaceLod0Tokens(events: readonly SessionEvent[], surfaceNodes: readonly number[]): number {
-  let tokens = 0
-  for (const seq of surfaceNodes) {
-    const event = events[seq]
-    if (event === undefined) continue
-    if (ownFoldSourceOf(event) !== undefined) continue
-    tokens += estimateTokens(rawEventText(event))
-  }
-  return tokens
-}
-
 /**
  * The open turn's own still-unfolded raw volume. Closed turns and applied
  * interim segment cards are both excluded: only raw surface nodes strictly
@@ -496,7 +485,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     if (this.disposed) return
     const peers = await discoverForkPeers(session, before, this.forkLookup)
     if (peers.length === 0) {
-      this.mergePersisted(this.stateOf(id), before)
+      this.mergePersisted(this.stateOf(id), before, false, session.header?.cwd)
       return
     }
     const appended = await inheritForkLodRecords(session, before, peers, this.appendRecord)
@@ -507,7 +496,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     const state = this.stateOf(id)
     // Pending inherited segments must first get a chance to subscribe to the
     // live parent worker. Only an orphan with no live owner is invalidated.
-    this.mergePersisted(state, events, true)
+    this.mergePersisted(state, events, true, session.header?.cwd)
     await this.ensureParentFactoryJobs(peers)
     if (this.disposed) return
     // A fast parent job may finish while we are awaiting the ensure pass. Pick
@@ -527,7 +516,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     }
     const lateAppended = await inheritForkLodRecords(session, beforeFollow, refreshedPeers, this.appendRecord)
     if (this.disposed) return
-    if (lateAppended > 0) this.mergePersisted(state, await session.readEvents())
+    if (lateAppended > 0) this.mergePersisted(state, await session.readEvents(), false, session.header?.cwd)
     for (const brick of state.bricks.values()) {
       if (brick.status !== 'pending' || brick.record.turnSummaryStatus !== 'pending') continue
       this.followParentBrickJob(state, session, brick)
@@ -551,7 +540,7 @@ export class TurnSummarizer implements Lod1BrickSource {
       try { events = await parent.readEvents() } catch { continue }
       if (this.disposed) return
       const state = this.stateOf(parentId)
-      this.mergePersisted(state, events)
+      this.mergePersisted(state, events, false, parent.header?.cwd)
       for (const brick of state.bricks.values()) {
         if (brick.status === 'pending' && brick.record.needsTurnSummary
           && turnEndCompletedAt(events, brick.record.turnEndSeq)) {
@@ -647,9 +636,14 @@ export class TurnSummarizer implements Lod1BrickSource {
     try { return this.getProjections?.() ?? [] } catch { return [] }
   }
 
-  private mergePersisted(state: FactoryState, events: readonly SessionEvent[], preservePending = false): void {
+  private mergePersisted(
+    state: FactoryState,
+    events: readonly SessionEvent[],
+    preservePending = false,
+    scope?: string,
+  ): void {
     const summaries = restoredTurnSummaries(events)
-    for (const record of restoredLod1Bricks(events)) {
+    for (const record of restoredLod1Bricks(events, scope)) {
       const key = turnKey(record.turnStartSeq, record.turnEndSeq)
       let brick = state.bricks.get(key)
       if (brick === undefined) {
@@ -660,7 +654,7 @@ export class TurnSummarizer implements Lod1BrickSource {
         // durable mechanical brick. A persisted failed state gets one fresh
         // process-local retry budget after restart.
         let status: TurnSummaryStatus = record.turnSummaryStatus
-        if (!completed) status = 'failed'
+        if (!completed && (status === 'pending' || record.needsTurnSummary)) status = 'failed'
         else if (status === 'failed' && record.needsTurnSummary) status = 'pending'
         brick = { record, status }
         state.bricks.set(key, brick)
@@ -678,7 +672,7 @@ export class TurnSummarizer implements Lod1BrickSource {
         brick.summaryRecord = summary
       }
     }
-    for (const record of restoredTurnSegments(events)) {
+    for (const record of restoredTurnSegments(events, scope)) {
       const key = segmentKey(record.turnStartSeq, record.segmentStartSeq, record.segmentEndSeq)
       if (!state.segments.has(key)) {
         // There can be no in-memory worker for a record first discovered from
@@ -731,7 +725,7 @@ export class TurnSummarizer implements Lod1BrickSource {
       if (suppliedEvents !== undefined && events.length !== suppliedEvents.length) changed = true
       if (this.disposed) return
       const state = this.stateOf(id)
-      this.mergePersisted(state, events)
+      this.mergePersisted(state, events, false, session.header?.cwd)
       const knownEvents = [...events]
       const surface = foldSurface(knownEvents, this.projections()).nodes.map(Number)
       for (const turn of indexTurns(knownEvents)) {
@@ -825,7 +819,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     const open = openTurnAt(events, endSeq)
     if (open === undefined) return
     const state = this.stateOf(String(session.id))
-    this.mergePersisted(state, events)
+    this.mergePersisted(state, events, false, session.header?.cwd)
     const surface = foldSurface(events.slice(0, endSeq + 1), this.projections())
     const surfaceNodes = turnSurfaceNodes(events, surface.nodes.map(Number), open.startSeq)
     const userSeq = findTurnUserSeq(events, open.startSeq, endSeq)
@@ -950,7 +944,7 @@ export class TurnSummarizer implements Lod1BrickSource {
       if (range === undefined) return
       const key = turnKey(range.startSeq, range.endSeq)
       const state = this.stateOf(sessionId)
-      this.mergePersisted(state, events)
+      this.mergePersisted(state, events, false, session.header?.cwd)
       if (state.bricks.has(key)) {
         this.markEndHandled(sessionId, endSeq)
         return
@@ -1143,12 +1137,14 @@ export class TurnSummarizer implements Lod1BrickSource {
     const tailEnd = finalAssistant !== null && finalAssistant > lastSegment.record.segmentEndSeq
       ? finalAssistant - 1
       : range.endSeq
-    const tailMeasurement = measureTurnNonBodyTokens(events, tailStart, Math.max(tailStart, tailEnd))
+    const tailNonBodyTokens = tailStart <= tailEnd
+      ? measureTurnNonBodyTokens(events, tailStart, tailEnd).nonBodyTokens
+      : 0
     let tailMarkdown: string | undefined
     let tailUsage: TurnSummaryUsageRecord | undefined
     let tailDuration: number | undefined
     let tailRoute: TurnSummaryRecord['route']
-    if (tailMeasurement.nonBodyTokens > this.thresholdTokens) {
+    if (tailNonBodyTokens > this.thresholdTokens) {
       const tailPrompt = buildSelfSummaryPrompt({
         hasPrev: true,
         isTurnEnd: true,
@@ -1226,7 +1222,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     if (this.disposed || !this.guard.isManaged(session)) return []
     const sessionId = String(session.id)
     const state = this.stateOf(sessionId)
-    this.mergePersisted(state, events)
+    this.mergePersisted(state, events, false, session.header?.cwd)
     for (const segment of state.segments.values()) {
       if (segment.record.status === 'pending' && isTurnOpen(events, segment.record.turnStartSeq)) {
         this.ensurePendingSegmentJob(state, session, segment)
@@ -1264,7 +1260,7 @@ export class TurnSummarizer implements Lod1BrickSource {
   listReadySegments(session: Session, events: readonly SessionEvent[]): readonly Lod1SegmentReplacement[] {
     if (this.disposed || !this.guard.isManaged(session)) return []
     const state = this.stateOf(String(session.id))
-    this.mergePersisted(state, events)
+    this.mergePersisted(state, events, false, session.header?.cwd)
     const surface = [...session.surface.nodes].map(Number)
     const result: Lod1SegmentReplacement[] = []
     for (const segment of state.segments.values()) {
@@ -1463,7 +1459,7 @@ export class TurnSummarizer implements Lod1BrickSource {
             try {
               const failed: Lod1BrickRecord = { ...job.brick.record, turnSummaryStatus: 'failed' }
               await safeAppendLodRecord(job.session, LOD1_BRICK_RECORD_TYPE, failed, this.appendRecord)
-              if (job.superTurn !== undefined || job.brick.record.turnSummaryStatus === 'failed') {
+              if (job.brick.status === 'failed') {
                 job.brick.record = failed
               }
             } catch (persistError: unknown) {
@@ -1549,7 +1545,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     const record = job.record
     const events = await job.session.readEvents()
     signal.throwIfAborted()
-    const previous = restoredTurnSegments(events)
+    const previous = restoredTurnSegments(events, job.session.header?.cwd)
       .filter(segment => segment.turnStartSeq === record.turnStartSeq
         && segment.segmentEndSeq < record.segmentStartSeq)
       .sort((a, b) => a.segmentEndSeq - b.segmentEndSeq)
@@ -1600,7 +1596,9 @@ export class TurnSummarizer implements Lod1BrickSource {
         route: { provider: result.route.provider, model: result.route.model },
       }),
     }
-    if (parseTurnSegmentRecord(updated) === undefined) throw new Error('updated turn segment record is invalid')
+    if (parseTurnSegmentRecord(updated, job.session.header?.cwd) === undefined) {
+      throw new Error('updated turn segment record is invalid')
+    }
     try {
       await safeAppendLodRecord(job.session, TURN_SEGMENT_RECORD_TYPE, updated, this.appendRecord)
     } catch (error: unknown) {
@@ -1669,21 +1667,30 @@ export class TurnSummarizer implements Lod1BrickSource {
 
   private cancelSession(sessionId: string): void {
     const state = this.states.get(sessionId)
-    if (state === undefined) return
-    state.cancelled = true
-    this.states.delete(sessionId)
-    for (const job of state.queue.splice(0)) {
-      this.failWaitingFollowers(job)
-      job.controller.abort(new Error('dsh-ctx-lod: session disposed'))
-      this.jobs.delete(job.key)
-      if (job.kind === 'segment') job.segment.resolveCompletion?.()
+    if (state !== undefined) {
+      state.cancelled = true
+      this.states.delete(sessionId)
+      for (const job of state.queue.splice(0)) {
+        this.failWaitingFollowers(job)
+        job.controller.abort(new Error('dsh-ctx-lod: session disposed'))
+        this.jobs.delete(job.key)
+        if (job.kind === 'segment') job.segment.resolveCompletion?.()
+      }
+      if (state.active !== undefined) {
+        this.failWaitingFollowers(state.active)
+        state.active.controller.abort(new Error('dsh-ctx-lod: session disposed'))
+        this.jobs.delete(state.active.key)
+        if (state.active.kind === 'segment') state.active.segment.resolveCompletion?.()
+      }
+      for (const segment of state.segments.values()) segment.resolveCompletion?.()
     }
-    if (state.active !== undefined) {
-      this.failWaitingFollowers(state.active)
-      state.active.controller.abort(new Error('dsh-ctx-lod: session disposed'))
-      this.jobs.delete(state.active.key)
-      if (state.active.kind === 'segment') state.active.segment.resolveCompletion?.()
+    this.prepared.delete(sessionId)
+    this.forkPeerIds.delete(sessionId)
+    this.handledEnds.delete(sessionId)
+    this.eventChains.delete(sessionId)
+    const markerPrefix = sessionId + ':'
+    for (const marker of [...this.inProgressEnds]) {
+      if (marker.startsWith(markerPrefix)) this.inProgressEnds.delete(marker)
     }
-    for (const segment of state.segments.values()) segment.resolveCompletion?.()
   }
 }

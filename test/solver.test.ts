@@ -478,7 +478,7 @@ describe('SPEC v3 per-layer independent-quota solver', () => {
       hasTurnSummary: true, turnSummaryStatus: 'ready' as const,
     }
     const decision = run(blocks, {
-      rules: { ...RULES, lod0PrebakeTokens: 1000, lod0ReplaceTokens: 700 },
+      rules: { ...RULES, lod0PrebakeTokens: 700, lod0ReplaceTokens: 700 },
       availableLod1Bricks: [brick],
       measure: () => { throw new Error('a whole-turn brick must be used verbatim') },
     })
@@ -543,5 +543,52 @@ describe('SPEC v3 per-layer independent-quota solver', () => {
     })
     expect(decision.actions.map(action => action.startIndex)).toEqual([1, 2])
     expect(decision.actions.every(action => action.startIndex !== 0)).toBe(true)
+  })
+
+  it('rejects inverted prebake/replace thresholds for every layer', () => {
+    const blocks = makeBlocks([{ kind: 'raw-turn', tokens: 100, turnStartSeq: 1, turnEndSeq: 3 }])
+    for (const rules of [
+      { ...RULES, lod0PrebakeTokens: 2001, lod0ReplaceTokens: 2000 },
+      { ...RULES, lod1PrebakeTokens: 1001, lod1ReplaceTokens: 1000 },
+      { ...RULES, lod2PlusPrebakeTokens: 501, lod2PlusReplaceTokens: 500 },
+    ]) {
+      expect(() => run(blocks, { rules })).toThrow(RangeError)
+    }
+  })
+
+  it('promotes a ready L2 tolerance prefix when interim segment pressure alone passes M1', () => {
+    const blocks = makeBlocks([
+      { kind: 'artifact', level: 1, tokens: 110, foldSeq: 10 },
+      { kind: 'artifact', level: 1, tokens: 110, foldSeq: 11 },
+      { kind: 'artifact', level: 1, tokens: 110, foldSeq: 12 },
+      { kind: 'artifact', level: 1, tokens: 110, foldSeq: 13 },
+      { kind: 'artifact', level: 1, tokens: 600, foldSeq: 99 },
+    ])
+    blocks[4] = { ...blocks[4]!, interim: true }
+    const ready = artifact('l2-ready-tolerance', 2, [10, 11, 12, 13], 50, unionSpans(blocks, 0, 3))
+    const decision = run(blocks, { availableArtifacts: [ready] })
+    expect(decision.actions).toHaveLength(1)
+    expect(decision.actions[0]).toMatchObject({
+      kind: 'promote-artifact', startIndex: 0, endIndex: 3, targetLevel: 2,
+      parentFoldSeqs: [10, 11, 12, 13],
+    })
+    expect(decision.prebakeRequests).toEqual([])
+  })
+
+  it('does not duplicate a prebake when fragmented-island fallback is already covered by an active request', () => {
+    const blocks = makeBlocks([
+      { kind: 'artifact', level: 1, tokens: 250, foldSeq: 10 },
+      { kind: 'artifact', level: 1, tokens: 250, foldSeq: 11 },
+      { kind: 'opaque', tokens: 1 },
+      { kind: 'artifact', level: 1, tokens: 250, foldSeq: 20 },
+      { kind: 'artifact', level: 1, tokens: 250, foldSeq: 21 },
+    ])
+    const baseline = run(blocks)
+    expect(baseline.prebakeRequests).toHaveLength(1)
+    expect(baseline.prebakeRequests[0]).toMatchObject({
+      targetLevel: 2, parentFoldSeqs: [10, 11], reason: 'pressure',
+    })
+    const active = [{ targetLevel: 2, parentFoldSeqs: [10, 11] }]
+    expect(run(blocks, { activePrebakes: active }).prebakeRequests).toEqual([])
   })
 })

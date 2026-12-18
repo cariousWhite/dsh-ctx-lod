@@ -125,6 +125,17 @@ function normalizedConfig(config: Config): NormalizedConfig {
       'emergencyCeilingRatio', config.emergencyCeilingRatio, DEFAULT_SOLVER_RULES.emergencyCeilingRatio,
     ),
   }
+  for (const layer of ['lod0', 'lod1', 'lod2Plus'] as const) {
+    const prebakeKey = (layer + 'PrebakeTokens') as
+      | 'lod0PrebakeTokens' | 'lod1PrebakeTokens' | 'lod2PlusPrebakeTokens'
+    const replaceKey = (layer + 'ReplaceTokens') as
+      | 'lod0ReplaceTokens' | 'lod1ReplaceTokens' | 'lod2PlusReplaceTokens'
+    if (rules[prebakeKey] > rules[replaceKey]) {
+      throw new RangeError(
+        'dsh-ctx-lod: ' + prebakeKey + ' must not exceed ' + replaceKey,
+      )
+    }
+  }
   return {
     mode,
     ...(hasProvider

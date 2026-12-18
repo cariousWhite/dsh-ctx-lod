@@ -206,6 +206,115 @@ describe('per-turn brick factory and hot-prefix turn summaries', () => {
     factory.dispose()
   })
 
+  it('keeps an interrupted not-needed brick restartable without turning it into failed', async () => {
+    const { session, guard } = await managed('turn-brick-not-needed-restart')
+    const span = appendTurn(session, 1)
+    const fake = createFakeLlm({ efforts: [], plan: () => { throw new Error('should not call LLM') } })
+    const first = new TurnSummarizer({ llm: fake as any }, {
+      guard, configHash: 'cfg', logger: { warn() {} }, thresholdTokens: 50_000,
+    })
+    await first.handleTurnEnd(session, span.endEvent)
+    first.dispose()
+
+    const events = await session.readEvents()
+    const record = restoredLod1Bricks(events)[0]!
+    expect(record.turnSummaryStatus).toBe('not-needed')
+    const interrupted = events.map(event => Number(event.seq) === record.turnEndSeq
+      ? { ...event, data: { ...(event.data as any), reason: { kind: 'aborted' } } }
+      : event)
+    const restarted = new TurnSummarizer({ llm: fake as any }, {
+      guard, configHash: 'cfg', logger: { warn() {} }, thresholdTokens: 50_000,
+    })
+    const state = (restarted as any).stateOf(String(session.id))
+    ;(restarted as any).mergePersisted(state, interrupted, false, session.header?.cwd)
+    expect([...state.bricks.values()][0]?.status).toBe('not-needed')
+    restarted.dispose()
+  })
+
+  it('normalizes restored brick file references with the supplied session scope', async () => {
+    const { session, guard } = await managed('turn-brick-scoped-files')
+    const span = appendTurn(session, 1)
+    const fake = createFakeLlm({ efforts: [], plan: () => { throw new Error('should not call LLM') } })
+    const factory = new TurnSummarizer({ llm: fake as any }, {
+      guard, configHash: 'cfg', logger: { warn() {} }, thresholdTokens: 50_000,
+    })
+    await factory.handleTurnEnd(session, span.endEvent)
+    const record = restoredLod1Bricks(await session.readEvents())[0]!
+    const scoped = parseLod1BrickRecord({
+      ...record,
+      files: [{ seq: span.userSeq, path: 'D:\\repo\\src\\core\\turn-summary.ts' }],
+    }, 'D:\\repo')
+    expect(scoped?.files).toEqual([{ seq: span.userSeq, path: 'src/core/turn-summary.ts' }])
+    factory.dispose()
+  })
+
+  it('marks a brick failed in memory even when persisting its failed sidecar throws', async () => {
+    const { session, guard } = await managed('turn-brick-failed-sidecar')
+    let failedWrites = 0
+    const fake = createFakeLlm({
+      efforts: ['minimal'],
+      plan: async function* (): AsyncIterable<StreamChunk> {
+        yield {
+          type: 'finish',
+          reason: { kind: 'error', failure: { message: 'bad credential', code: 'AUTH' } },
+        } as StreamChunk
+      },
+    })
+    const summarizer = new TurnSummarizer({ llm: fake as any }, {
+      guard,
+      configHash: 'cfg',
+      logger: { warn() {} },
+      thresholdTokens: 100,
+      maxRetries: 0,
+      appendRecord: (target: any, type: any, data: any) => {
+        if (type === LOD1_BRICK_RECORD_TYPE && data?.turnSummaryStatus === 'failed') {
+          failedWrites += 1
+          throw new Error('disk full')
+        }
+        return appendPluginRecord(target, type, data)
+      },
+    })
+    try {
+      const span = appendTurn(session, 1, {
+        assistant: [reasoningBlock('R'.repeat(1000)), textBlock('WORK')],
+      })
+      await summarizer.handleTurnEnd(session, span.endEvent)
+      await waitFor(() => failedWrites === 1)
+      const brick = [...(summarizer as any).stateOf(String(session.id)).bricks.values()][0]!
+      expect(brick.status).toBe('failed')
+    } finally {
+      summarizer.dispose()
+    }
+  })
+
+  it('adopts the persisted failed summary record in memory', async () => {
+    const { session, guard } = await managed('turn-brick-failed-adopt')
+    const fake = createFakeLlm({
+      efforts: ['minimal'],
+      plan: async function* (): AsyncIterable<StreamChunk> {
+        yield {
+          type: 'finish',
+          reason: { kind: 'error', failure: { message: 'bad credential', code: 'AUTH' } },
+        } as StreamChunk
+      },
+    })
+    const summarizer = new TurnSummarizer({ llm: fake as any }, {
+      guard, configHash: 'cfg', logger: { warn() {} }, thresholdTokens: 100, maxRetries: 0,
+    })
+    try {
+      const span = appendTurn(session, 1, {
+        assistant: [reasoningBlock('R'.repeat(1000)), textBlock('WORK')],
+      })
+      await summarizer.handleTurnEnd(session, span.endEvent)
+      await waitFor(async () => restoredLod1Bricks(await session.readEvents())[0]?.turnSummaryStatus === 'failed')
+      const brick = [...(summarizer as any).stateOf(String(session.id)).bricks.values()][0]!
+      expect(brick.status).toBe('failed')
+      expect(brick.record.turnSummaryStatus).toBe('failed')
+    } finally {
+      summarizer.dispose()
+    }
+  })
+
   it('runs one silent hot-prefix self-summary for a heavy turn, persists the sidecar, and attaches it only in views', async () => {
     const { session, guard } = await managed('turn-brick-heavy')
     const gate = deferred<void>()
@@ -779,6 +888,30 @@ describe('Orchestrator + factory timing state machine', () => {
     expect(recalled.text).toContain('LATE_EMERGENCY_SUMMARY')
     expect(recalled.text).toContain('[ctxlod-turn-summary sidecar')
     orchestrator.dispose()
+    summarizer.dispose()
+  })
+
+  it('clears per-session intermediate maps even when no active summarizer state exists', async () => {
+    const { guard } = await managed('turn-summary-cancel-cleanup')
+    const fake = createFakeLlm({ efforts: [], plan: successPlan() })
+    const summarizer = new TurnSummarizer({ llm: fake as any }, {
+      guard, configHash: 'cfg', logger: { warn() {} }, thresholdTokens: 50_000,
+    })
+    const id = 'turn-summary-cancel-cleanup'
+    const anySummarizer = summarizer as any
+    anySummarizer.stateOf(id)
+    anySummarizer.prepared.set(id, Promise.resolve())
+    anySummarizer.forkPeerIds.set(id, ['parent'])
+    anySummarizer.handledEnds.set(id, new Set([7]))
+    anySummarizer.eventChains.set(id, Promise.resolve())
+    anySummarizer.inProgressEnds.add(id + ':7')
+    anySummarizer.cancelSession(id)
+    expect(anySummarizer.states.has(id)).toBe(false)
+    expect(anySummarizer.prepared.has(id)).toBe(false)
+    expect(anySummarizer.forkPeerIds.has(id)).toBe(false)
+    expect(anySummarizer.handledEnds.has(id)).toBe(false)
+    expect(anySummarizer.eventChains.has(id)).toBe(false)
+    expect(anySummarizer.inProgressEnds.has(id + ':7')).toBe(false)
     summarizer.dispose()
   })
 })

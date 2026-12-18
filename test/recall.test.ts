@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { ToolArgsError, validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import {
   MAX_PAGE_CHARS,
@@ -905,6 +905,55 @@ describe('ctx_recall background brick inventory and lookup', () => {
     expect(listed.archives).toHaveLength(1)
     expect(listed.archives![0]).toMatchObject({ id: 'L1-1', kind: 'committed', committed: true, onScreen: true, summaryStatus: 'ready' })
     expect(listed.text).not.toContain('id=brick:0-3')
+  })
+
+  it('reads the session log only once for an id-scoped query recall', async () => {
+    const session = new FakeSession('recall-single-read-query', [
+      userEvent(0, 'raw source'),
+      lodCardEvent(1, 1, [[0, 0]], 'LOD1级归档，id：L1-1\n原始步骤seq范围：0-0\nQUERY_NEEDLE_IN_CARD', { cardId: 'L1-1' }),
+    ])
+    session.setSurface([1], 1)
+    const readSpy = vi.spyOn(session as any, 'readEvents')
+    const result = await executeRecall(session as any, { id: 'L1-1', query: 'QUERY_NEEDLE_IN_CARD' })
+    expect(result.text).toContain('QUERY_NEEDLE_IN_CARD')
+    expect(readSpy.mock.calls.filter(args => args.length === 0)).toHaveLength(1)
+  })
+
+  it('returns only the current page of structured archives from list=true', async () => {
+    const session = new FakeSession('recall-list-page-archives', [
+      userEvent(0, 'raw alpha'),
+      userEvent(1, 'raw beta'),
+      userEvent(2, 'raw gamma'),
+      lodCardEvent(3, 1, [[0, 0]], 'LOD1级归档，id：L1-1\nALPHA', { cardId: 'L1-1' }),
+      lodCardEvent(4, 1, [[1, 1]], 'LOD1级归档，id：L1-2\nBETA', { cardId: 'L1-2' }),
+      lodCardEvent(5, 1, [[2, 2]], 'LOD1级归档，id：L1-3\nGAMMA', { cardId: 'L1-3' }),
+    ])
+    session.setSurface([3, 4, 5], 5)
+    const first = await executeRecall(session as any, { list: true, limit: 1 })
+    expect(first.archives).toHaveLength(1)
+    expect(first.archives![0]).toMatchObject({ id: 'L1-1' })
+    expect(first.truncated).toBe(true)
+    expect(first.nextOffset).toBeDefined()
+    const second = await executeRecall(session as any, { list: true, limit: 1, offset: first.nextOffset })
+    expect(second.archives).toHaveLength(1)
+    expect(second.archives![0]).toMatchObject({ id: 'L1-2' })
+  })
+
+  it('sets truncated when only the trailing diagnostics suffix no longer fits', async () => {
+    const session = sessionWith(1)
+    const result = await executeRecall(session as any, { list: true, limit: 20 }, {
+      diagnostics: () => ({
+        calibrated: false,
+        calibrationK: 1,
+        lastCachedNodeSeq: null,
+        restartGateActive: false,
+        layerTokens: Array.from({ length: 4096 }, (_, index) => ({ level: index, tokens: index })),
+      }),
+    })
+    expect(result.nextOffset).toBeUndefined()
+    expect(result.truncated).toBe(true)
+    expect(result.text.length).toBeLessThanOrEqual(MAX_PAGE_CHARS)
+    expect(result.text).toContain('[ctxlod orchestration diagnostics]')
   })
 })
 

@@ -659,6 +659,13 @@ function prepareSolve(input: SolverInput): PreparedSolve {
   ) {
     throw new RangeError('solver: rules must define positive finite per-layer thresholds')
   }
+  if (
+    rules.lod0PrebakeTokens > rules.lod0ReplaceTokens
+    || rules.lod1PrebakeTokens > rules.lod1ReplaceTokens
+    || rules.lod2PlusPrebakeTokens > rules.lod2PlusReplaceTokens
+  ) {
+    throw new RangeError('solver: per-layer prebake thresholds must not exceed replace thresholds')
+  }
 
   const inputBlocks = [...input.blocks].sort((a, b) => a.startIndex - b.startIndex)
   let expectedIndex = 0
@@ -900,7 +907,11 @@ function evaluateFormalLayer(
   const replacePressure = formalTokens + (level === 1 ? lod1SegmentTokens : 0)
   const toleranceFloor = thresholds.prebake * SOLVER_PREFIX_TOLERANCE_RATIO
   const tinyFloor = thresholds.prebake * 0.40
-  if (formalTokens < toleranceFloor) return
+  // At LOD1, interim segments may independently push replace pressure past
+  // M1 while the formal LOD1 bucket is still below P1. Do not discard an
+  // already-paid tolerance prefix before checking ready artifacts.
+  if (formalTokens < toleranceFloor
+    && !(level === 1 && replacePressure >= thresholds.replace)) return
   const islands = collectLayerIslands(blocks, level)
   if (islands.length === 0) return
   const isAvailablePrefix = (block: SolverBlock): boolean => isFormalLayerCard(block, level) && !isPinned(block)
@@ -947,6 +958,7 @@ function evaluateFormalLayer(
   if (replacePressure < thresholds.replace) return
   const fallback = islands.find(island => island.cards.length >= 2)
   if (fallback === undefined) return
+  if (hasActiveLeftmostPrebake(blocks, fallback.startBlock, level + 1, toleranceFloor, input.activePrebakes)) return
   promoteOrRequest({ startBlock: fallback.startBlock, endBlock: fallback.endBlock, tokens: fallback.tokens }, true)
 }
 

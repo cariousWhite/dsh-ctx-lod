@@ -10,7 +10,6 @@ import type { SystemMessage, UserMessage } from '@deepseek-ai/dsh-llm'
 import {
   lodKindForLevel,
   lodLevelOfKind,
-  lodNameForLevel,
   isInterimSegmentSource,
   type LodOwnSource,
   type LodDescendantRange,
@@ -523,6 +522,10 @@ export async function commitHigherLodFold(options: CommitHigherLodFoldOptions): 
       const event = events[nodeSeq]
       const own = ownFoldSourceOf(event)
       if (own !== undefined) {
+        if (own.stage === 'in-turn-segment') {
+          throw new FoldConflictError('higher-LOD artifact cannot consume an interim ctxlod-segment parent at seq '
+            + String(nodeSeq))
+        }
         const level = lodLevelOfKind(own.kind)
         if (level !== requiredParentLevel) {
           throw new FoldConflictError('higher-LOD artifact level ' + String(artifact.level)
@@ -553,8 +556,6 @@ export async function commitHigherLodFold(options: CommitHigherLodFoldOptions): 
       throw new FoldConflictError('higher-LOD artifact sourceSpans do not exactly cover the selected frozen folds')
     }
 
-    const levelName = lodNameForLevel(artifact.level)
-    const range = String(plan.coveredMinSeq) + '-' + String(plan.coveredMaxSeq)
     if (artifact.cardId !== undefined && normalizeCardId(artifact.cardId) === undefined) {
       throw new FoldConflictError('higher-LOD artifact cardId must match L{n}-{n}')
     }

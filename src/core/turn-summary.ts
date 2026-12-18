@@ -23,7 +23,13 @@ import { escapeNestedArchiveBoundaries } from './archive-boundaries.js'
 import { stripSubagentSettlement } from './transcript.js'
 import { parseToolArgs, signatureOf } from './tools-anchor.js'
 import { readTemplate, renderTemplate } from './text-templates.js'
-import { normalizeCardId, normalizeFileRefs, normalizeMediaRefs, normalizeSkillRefs } from './card-meta.js'
+import {
+  normalizeCardId,
+  normalizeFileRefs,
+  normalizeMediaRefs,
+  normalizeSkillRefs,
+  type ArchiveFileScope,
+} from './card-meta.js'
 
 export const DEFAULT_NON_BODY_SUMMARY_THRESHOLD = 80_000
 
@@ -501,7 +507,7 @@ function validUsage(value: unknown): TurnSummaryUsageRecord | undefined {
 }
 
 /** Validate one untrusted persisted per-turn LOD1 brick record. */
-export function parseLod1BrickRecord(value: unknown): Lod1BrickRecord | undefined {
+export function parseLod1BrickRecord(value: unknown, scope?: ArchiveFileScope): Lod1BrickRecord | undefined {
   if (!isRecord(value) || value.schemaVersion !== 1) return undefined
   if (!nonNegativeInteger(value.turnStartSeq) || !nonNegativeInteger(value.turnEndSeq)
     || value.turnStartSeq > value.turnEndSeq) return undefined
@@ -548,7 +554,7 @@ export function parseLod1BrickRecord(value: unknown): Lod1BrickRecord | undefine
     ...(value.summaryEmbedded === true ? { summaryEmbedded: true } : {}),
     mediaRefs: normalizeMediaRefs(value.mediaRefs),
     skills: normalizeSkillRefs(value.skills),
-    files: normalizeFileRefs(value.files),
+    files: normalizeFileRefs(value.files, scope),
   }
 }
 
@@ -593,13 +599,16 @@ export function turnKey(startSeq: number, endSeq: number): string {
 }
 
 /** Latest valid persisted LOD1 brick per turn range, preserving log order on ties. */
-export function restoredLod1Bricks(events: readonly SessionEvent[]): Lod1BrickRecord[] {
+export function restoredLod1Bricks(
+  events: readonly SessionEvent[],
+  scope?: ArchiveFileScope,
+): Lod1BrickRecord[] {
   const byKey = new Map<string, Lod1BrickRecord>()
   for (const event of events) {
     if (event === undefined) continue
     const record = pluginRecordOf(event)
     if (record?.type !== LOD1_BRICK_RECORD_TYPE) continue
-    const parsed = parseLod1BrickRecord(record.data)
+    const parsed = parseLod1BrickRecord(record.data, scope)
     if (parsed === undefined) continue
     byKey.set(turnKey(parsed.turnStartSeq, parsed.turnEndSeq), parsed)
   }
@@ -625,7 +634,7 @@ export function segmentKey(turnStartSeq: number, segmentStartSeq: number, segmen
 }
 
 /** Validate one untrusted persisted intra-turn segment brick sidecar. */
-export function parseTurnSegmentRecord(value: unknown): TurnSegmentRecord | undefined {
+export function parseTurnSegmentRecord(value: unknown, scope?: ArchiveFileScope): TurnSegmentRecord | undefined {
   if (!isRecord(value) || value.schemaVersion !== 1) return undefined
   if (!nonNegativeInteger(value.turnStartSeq) || !nonNegativeInteger(value.boundarySeq)
     || !nonNegativeInteger(value.segmentStartSeq) || !nonNegativeInteger(value.segmentEndSeq)
@@ -708,7 +717,7 @@ export function parseTurnSegmentRecord(value: unknown): TurnSegmentRecord | unde
     ...(cardId === undefined ? {} : { cardId }),
     mediaRefs: normalizeMediaRefs(value.mediaRefs),
     skills: normalizeSkillRefs(value.skills),
-    files: normalizeFileRefs(value.files),
+    files: normalizeFileRefs(value.files, scope),
     ...(usage === undefined ? {} : { usage }),
     ...(value.durationMs === undefined ? {} : { durationMs: value.durationMs }),
     ...(route === undefined ? {} : { route }),
@@ -716,13 +725,16 @@ export function parseTurnSegmentRecord(value: unknown): TurnSegmentRecord | unde
 }
 
 /** Latest valid persisted segment record per (turn, segment range), in log order. */
-export function restoredTurnSegments(events: readonly SessionEvent[]): TurnSegmentRecord[] {
+export function restoredTurnSegments(
+  events: readonly SessionEvent[],
+  scope?: ArchiveFileScope,
+): TurnSegmentRecord[] {
   const byKey = new Map<string, TurnSegmentRecord>()
   for (const event of events) {
     if (event === undefined) continue
     const record = pluginRecordOf(event)
     if (record?.type !== TURN_SEGMENT_RECORD_TYPE) continue
-    const parsed = parseTurnSegmentRecord(record.data)
+    const parsed = parseTurnSegmentRecord(record.data, scope)
     if (parsed === undefined) continue
     byKey.set(segmentKey(parsed.turnStartSeq, parsed.segmentStartSeq, parsed.segmentEndSeq), parsed)
   }

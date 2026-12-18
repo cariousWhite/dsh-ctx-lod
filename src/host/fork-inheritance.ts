@@ -22,6 +22,7 @@ import {
   type TurnSummaryRecord,
 } from '../types.js'
 import { parseLodArtifactRecord } from '../core/lod2.js'
+import type { ArchiveFileScope } from '../core/card-meta.js'
 import {
   parseLod1BrickRecord,
   parseTurnSegmentRecord,
@@ -68,10 +69,14 @@ function sameInheritedPrefix(
   return true
 }
 
-function normalizedInheritedRecord(type: string, raw: unknown): InheritedLodRecord | undefined {
+function normalizedInheritedRecord(
+  type: string,
+  raw: unknown,
+  scope?: ArchiveFileScope,
+): InheritedLodRecord | undefined {
   switch (type) {
     case LOD1_BRICK_RECORD_TYPE: {
-      const data = parseLod1BrickRecord(raw)
+      const data = parseLod1BrickRecord(raw, scope)
       return data === undefined ? undefined : { type, data, raw, coverageEnd: data.turnEndSeq }
     }
     case TURN_SUMMARY_RECORD_TYPE: {
@@ -79,7 +84,7 @@ function normalizedInheritedRecord(type: string, raw: unknown): InheritedLodReco
       return data === undefined ? undefined : { type, data, raw, coverageEnd: data.turnEndSeq }
     }
     case TURN_SEGMENT_RECORD_TYPE: {
-      const data = parseTurnSegmentRecord(raw)
+      const data = parseTurnSegmentRecord(raw, scope)
       return data === undefined
         ? undefined
         : {
@@ -90,7 +95,7 @@ function normalizedInheritedRecord(type: string, raw: unknown): InheritedLodReco
           }
     }
     case ARTIFACT_RECORD_TYPE: {
-      const data = parseLodArtifactRecord(raw)
+      const data = parseLodArtifactRecord(raw, scope)
       if (data === undefined || data.sourceSpans.length === 0) return undefined
       const coverageEnd = Math.max(
         ...data.sourceSpans.map(span => span[1]),
@@ -108,11 +113,15 @@ function recordKey(record: Pick<InheritedLodRecord, 'type' | 'raw'>): string {
 }
 
 /** True only for a fully validated ctxlod sidecar wholly before the future cut. */
-export function inheritedRecordFromEvent(event: SessionEvent, cut: number): InheritedLodRecord | undefined {
+export function inheritedRecordFromEvent(
+  event: SessionEvent,
+  cut: number,
+  scope?: ArchiveFileScope,
+): InheritedLodRecord | undefined {
   if (!Number.isSafeInteger(cut) || cut <= 0) return undefined
   const record = pluginRecordOf(event)
   if (record === undefined) return undefined
-  const parsed = normalizedInheritedRecord(record.type, record.data)
+  const parsed = normalizedInheritedRecord(record.type, record.data, scope)
   // Strict: any coverage reaching the cut is future information and is dropped.
   return parsed === undefined || parsed.coverageEnd >= cut ? undefined : parsed
 }
@@ -166,11 +175,22 @@ export async function discoverForkPeers(
     let handle: Awaited<ReturnType<ForkPersistenceLike['open']>> | undefined
     try {
       handle = await persistence.open(id as Session['id'], 'read')
+      // Cheap anchor probe first: most historical sessions share neither the
+      // first nor the event just before the cut. Only exact matches pay for
+      // the full inherited-prefix read.
+      const firstAnchor = await handle.read(0, 1)
+      const first = firstAnchor.events[0]
+      if (first === undefined || JSON.stringify(first) !== JSON.stringify(childEvents[0])) continue
+      if (cut > 1) {
+        const lastAnchor = await handle.read(cut - 1, 1)
+        const last = lastAnchor.events[0]
+        if (last === undefined || JSON.stringify(last) !== JSON.stringify(childEvents[cut - 1])) continue
+      }
       const prefix = await handle.read(0, cut)
-      if (!sameInheritedPrefix(childEvents, prefix.events, cut)) continue
-      const full = prefix.events.length >= cut ? await handle.read(0) : prefix
-      if (!sameInheritedPrefix(childEvents, full.events, cut)) continue
-      peers.set(id, { id, events: full.events })
+      if (prefix.events.length < cut || !sameInheritedPrefix(childEvents, prefix.events, cut)) continue
+      const tail = await handle.read(cut)
+      const tailEvents = tail.events.filter(event => Number(event.seq) >= cut)
+      peers.set(id, { id, events: [...prefix.events, ...tailEvents] })
     } catch {
       // Absent/migration-blocked/unreadable historical sessions degrade quietly.
     } finally {
@@ -196,7 +216,7 @@ export async function inheritForkLodRecords(
   for (const event of childEvents) {
     const record = pluginRecordOf(event)
     if (record === undefined) continue
-    const parsed = normalizedInheritedRecord(record.type, record.data)
+    const parsed = normalizedInheritedRecord(record.type, record.data, session.header?.cwd)
     if (parsed !== undefined) existing.add(recordKey(parsed))
   }
   const append = safeAppendLodRecord as unknown as (
@@ -205,7 +225,7 @@ export async function inheritForkLodRecords(
   let appended = 0
   for (const peer of peers) {
     for (const event of peer.events) {
-      const record = inheritedRecordFromEvent(event, cut)
+      const record = inheritedRecordFromEvent(event, cut, session.header?.cwd)
       if (record === undefined) continue
       const key = recordKey(record)
       if (existing.has(key)) continue

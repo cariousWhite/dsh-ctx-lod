@@ -28,7 +28,7 @@ import {
   surfaceNodeBelongsToTurn,
 } from '../core/spans.js'
 import { renderLod1Card, rawEventText } from '../core/lod1.js'
-import { lod1CardIdForTurn } from '../core/turn-index.js'
+import { buildLod1CardIdContext, lod1CardIdForTurn } from '../core/turn-index.js'
 import {
   DEFAULT_SOLVER_RULES,
   coalesceLogicalTurnBlocks,
@@ -822,7 +822,6 @@ export class Orchestrator {
     const next = previous.catch(() => undefined).then(async () => {
       const k = state.calibrator.k
       if (state.lastPersistedK !== undefined && Math.abs(k - state.lastPersistedK) < 0.005) return
-      state.lastPersistedK = k
       const record: CtxlodStateRecord = {
         schemaVersion: 1,
         managed: true,
@@ -830,6 +829,7 @@ export class Orchestrator {
         calibrationK: Number(k.toFixed(6)),
       }
       await safeAppendLodRecord(session, record)
+      state.lastPersistedK = k
     }).catch((error: unknown) => {
       this.logger.warn('dsh-ctx-lod: could not persist calibration factor: ' + errorMessage(error))
     })
@@ -1049,7 +1049,7 @@ export class Orchestrator {
     }
     const originalsById = new Map<string, LodArtifact>()
     const solverArtifacts: LodArtifact[] = []
-    const restored = restoredLodArtifacts(events)
+    const restored = restoredLodArtifacts(events, session.header?.cwd)
     const mergedArtifacts = selectAvailableLodArtifacts(
       restored,
       this.artifactSource.list(String(session.id)),
@@ -1061,6 +1061,7 @@ export class Orchestrator {
       originalsById.set(artifact.id, artifact)
       solverArtifacts.push({ ...artifact, cardTokens: calibrator.priceMeasured(artifact.cardTokens) })
     }
+    const lod1IdContext = this.brickSource === undefined ? undefined : buildLod1CardIdContext(events)
     const solverBricks: SolverLod1Brick[] | undefined = this.brickSource === undefined
       ? undefined
       : brickViews.map(view => ({
@@ -1075,7 +1076,7 @@ export class Orchestrator {
           hasTurnSummary: view.hasTurnSummary,
           turnSummaryStatus: view.status,
           // Ids are born with the turn, never allocated from commit order.
-          cardId: lod1CardIdForTurn(events, view.record.turnStartSeq) ?? view.record.cardId,
+          cardId: lod1CardIdForTurn(events, view.record.turnStartSeq, lod1IdContext) ?? view.record.cardId,
           ...(view.record.mediaRefs === undefined ? {} : { mediaRefs: view.record.mediaRefs }),
           ...(view.record.skills === undefined ? {} : { skills: view.record.skills }),
           ...(view.record.files === undefined ? {} : { files: view.record.files }),
@@ -1505,10 +1506,10 @@ export class Orchestrator {
     // Debug-only prefix fingerprint: an in-memory digest of the exact system
     // and leading messages sent upstream, so an unexpected 0% cache read can
     // be checked by comparing two log lines. No request/state side effects.
-    if (typeof this.logger.info === 'function') {
+    if (typeof this.logger.debug === 'function') {
       try {
         const fingerprint = requestPrefixFingerprint(options)
-        this.logger.info('ctxlod:request-prefix ' + JSON.stringify({
+        this.logger.debug('ctxlod:request-prefix ' + JSON.stringify({
           sessionId: String(options.sessionId),
           ...fingerprint,
         }))
@@ -1526,12 +1527,12 @@ export class Orchestrator {
     const pending = state.pendingRequest
     if (pending === undefined) return
     state.pendingRequest = undefined
-    state.calibrator.observe({
+    const adopted = state.calibrator.observe({
       weightedUnits: pending.weightedUnits,
       imageCount: pending.imageCount,
       usage,
     })
-    state.calibrated = true
+    if (adopted) state.calibrated = true
     state.historicalUsage = true
     this.scheduleCalibrationPersist(session, state)
     state.baseTokens = state.calibrator.priceUnits(pending.staticWeightedUnits)

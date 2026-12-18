@@ -222,8 +222,8 @@ export function allocLod1CardId(
   events: readonly SessionEvent[],
   turnStartSeq: number,
   naturalOrdinal: number,
+  occupants: readonly Lod1IdOccupant[] = collectLod1IdOccupants(events),
 ): string {
-  const occupants = collectLod1IdOccupants(events)
   const otherOrdinals = new Set<number>()
   const ownIds = new Set<string>()
   for (const occupant of occupants) {
@@ -390,8 +390,12 @@ function normalizeSlashPath(raw: string): string {
   }
   if (value.length === 0) return ''
   value = value.replace(/\\/g, '/')
-  let normalized = posix.normalize(value)
+  // posix.normalize collapses a leading double slash, but that prefix is the
+  // UNC server marker on Windows. Normalize the remainder and restore it.
+  const unc = value.startsWith('//')
+  let normalized = posix.normalize(unc ? value.slice(2) : value)
   if (normalized === '.') return ''
+  if (unc) normalized = '//' + normalized.replace(/^\/+/, '')
   if (normalized.length > 1 && normalized.endsWith('/') && !/^[A-Za-z]:\/$/.test(normalized)) {
     normalized = normalized.slice(0, -1)
   }
@@ -406,9 +410,11 @@ function pathStartsWithRoot(path: string, root: string): boolean {
   if (isCaseInsensitiveArchivePath(path, root)) {
     const lowerPath = path.toLowerCase()
     const lowerRoot = root.toLowerCase()
-    return lowerPath === lowerRoot || lowerPath.startsWith(lowerRoot + '/')
+    return lowerPath === lowerRoot
+      || (lowerRoot.endsWith('/') ? lowerPath.startsWith(lowerRoot) : lowerPath.startsWith(lowerRoot + '/'))
   }
-  return path === root || path.startsWith(root + '/')
+  return path === root
+    || (root.endsWith('/') ? path.startsWith(root) : path.startsWith(root + '/'))
 }
 
 /**
@@ -425,7 +431,7 @@ export function normalizeArchiveFilePath(raw: string, scope?: ArchiveFileScope):
   const root = typeof rootRaw === 'string' ? normalizeSlashPath(rootRaw) : ''
   if (root.length > 0 && pathStartsWithRoot(path, root)) {
     if (path === root) return undefined
-    path = path.slice(root.length + 1)
+    path = path.slice(root.endsWith('/') ? root.length : root.length + 1)
   }
   return path.length === 0 || path === '.' ? undefined : path
 }
@@ -502,14 +508,19 @@ export function sortArchiveFileRefs<T extends { readonly seq: number; readonly p
 
 export function normalizeFileRefs(raw: unknown, scope?: ArchiveFileScope): LodFileRef[] {
   if (!Array.isArray(raw)) return []
+  const options = archiveScopeOf(scope)
+  const rootRaw = options.workspaceRoot ?? options.cwd ?? process.cwd()
+  const caseInsensitiveScope = typeof rootRaw === 'string'
+    && isCaseInsensitiveArchivePath(normalizeSlashPath(rootRaw))
   const byPath = new Map<string, LodFileRef>()
   for (const item of raw) {
     if (!isRecord(item) || typeof item.seq !== 'number' || !Number.isSafeInteger(item.seq) || item.seq < 0) continue
     if (typeof item.path !== 'string' || item.path.trim().length === 0) continue
     const path = normalizeArchiveFilePath(item.path, scope)
     if (path === undefined || isTemporaryArchiveFilePath(path, scope)) continue
-    const existing = byPath.get(path)
-    if (existing === undefined || item.seq < existing.seq) byPath.set(path, { seq: item.seq, path })
+    const key = caseInsensitiveScope || isCaseInsensitiveArchivePath(path) ? path.toLowerCase() : path
+    const existing = byPath.get(key)
+    if (existing === undefined || item.seq < existing.seq) byPath.set(key, { seq: item.seq, path })
   }
   return sortArchiveFileRefs([...byPath.values()])
 }

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { commitHigherLodFold, commitLod1Fold, FoldConflictError } from '../src/host/commit.js'
 import { executeRecall } from '../src/host/recall.js'
-import { normalizeSourceSpans, type Span } from '../src/core/spans.js'
+import { normalizeSourceSpans, planFoldSpan, type Span } from '../src/core/spans.js'
 import type { LodArtifact } from '../src/types.js'
 import {
   appendAssistantMessage,
@@ -249,5 +249,40 @@ describe('commitHigherLodFold (generic recursive artifacts)', () => {
     expect((session.deriveMessages()[0] as any).content).toEqual([{ type: 'text', text: lod4.text }])
     const again = await executeRecall(session, { seq: String(folds[0]!.source.coveredMinSeq) })
     expect(again.folded).toEqual({ seq: Number(fourth.seq), level: 'lod4', cardId: 'L4-1' })
+  })
+
+  it('rejects an interim ctxlod-segment parent even when it carries the legacy lod1 stage marker', async () => {
+    const { session } = createRealSession('higher-lod-reject-interim-parent')
+    appendTurn(session, 1, 'interim source')
+    const events = await session.readEvents()
+    const plan = planFoldSpan({
+      events,
+      surfaceNodes: [...session.surface.nodes].map(Number),
+    }, 0, session.surface.nodes.length - 1)
+    const seg = await commitLod1Fold({
+      session, startIndex: 0, endIndex: session.surface.nodes.length - 1, configHash: 'cfg',
+      prebuilt: {
+        text: 'LOD1级临时段归档，id：S1-1\nINTERIM_BODY',
+        rawTokens: 100,
+        sourceSpans: plan.sourceSpans,
+        segmentId: 'S1-1',
+      },
+    })
+    expect(seg.source.kind).toBe('ctxlod-segment')
+    expect(seg.source.stage).toBe('in-turn-segment')
+    const artifact = {
+      id: 'l2-over-interim',
+      level: 2,
+      cardId: 'L2-1',
+      text: 'LOD2级归档，id：L2-1\nINTERIM_SUMMARY',
+      cardTokens: 30,
+      sourceSpans: seg.source.sourceSpans,
+      parentFoldSeqs: [Number(seg.seq)],
+      mediaRefs: [], skills: [], files: [], directives: [], summary: 'INTERIM_SUMMARY',
+    }
+    await expect(commitHigherLodFold({
+      session, startIndex: 0, endIndex: 0, configHash: 'cfg', artifact,
+    })).rejects.toThrow(FoldConflictError)
+    expect(session.surface.nodes.map(Number)).toEqual([Number(seg.seq)])
   })
 })

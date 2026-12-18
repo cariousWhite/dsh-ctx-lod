@@ -417,7 +417,11 @@ export interface RecallEventMeta {
 
 /** One discoverable archive: committed on the model-visible surface, or a background brick. */
 export interface RecallArchiveItem {
-  /** `L1-1`, `L2-1`, ... for committed cards; `brick:<turnStartSeq>-<turnEndSeq>` for background bricks. */
+  /**
+   * Unified formal `L{level}-{n}` id for both committed and background
+   * archives. Legacy bricks without a derivable turn ordinal may still fall
+   * back to `brick:<turnStartSeq>-<turnEndSeq>`.
+   */
   readonly id: string
   readonly kind: 'committed' | 'background'
   readonly level: number

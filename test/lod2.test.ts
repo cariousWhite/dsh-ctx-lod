@@ -464,8 +464,15 @@ describe('strict Markdown storyline parsing and rendering', () => {
       seq: 11, time: 0, type: 'tool/call',
       data: { turn: 1, step: 1, callId: 'native-2', name: 'write', arguments: JSON.stringify({ description: 'write scratch', file_path: 'D:\\repo\\src\\tmp-scratch.ts' }) },
     }
-    const anchors = collectLod1Anchors(events, [[10, 11]], { cwd: 'D:\\repo' })
-    expect(anchors.files).toEqual([{ seq: 10, path: 'src/core/lod2.ts' }])
+    events[12] = {
+      seq: 12, time: 0, type: 'tool/call',
+      data: { turn: 1, step: 1, callId: 'native-3', name: 'write', arguments: JSON.stringify({ filePath: 'D:\\repo\\src\\camel.ts' }) },
+    }
+    const anchors = collectLod1Anchors(events, [[10, 12]], { cwd: 'D:\\repo' })
+    expect(anchors.files).toEqual([
+      { seq: 12, path: 'src/camel.ts' },
+      { seq: 10, path: 'src/core/lod2.ts' },
+    ])
   })
 
   it('round-trips structured artifact records and rejects hash/token/card-id tampering', () => {
@@ -473,6 +480,11 @@ describe('strict Markdown storyline parsing and rendering', () => {
     const rendered = renderLod2Artifact({ level: 2, parents, parsed: { directives: [{ rule: 'Keep 0.85.' }], summary: '### 阶段总览与用户诉求\nOverview.' }, cardId: 'L2-1' })
     const parsed = parseLodArtifactRecord(rendered.record)
     expect(parsed).toEqual(rendered.record)
+    const scoped = parseLodArtifactRecord({
+      ...rendered.record,
+      files: [{ seq: 10, path: 'D:\\repo\\src\\core\\lod2.ts' }],
+    }, 'D:\\repo')
+    expect(scoped?.files).toEqual([{ seq: 10, path: 'src/core/lod2.ts' }])
     expect(lodArtifactFromRecord(parsed!).cardId).toBe('L2-1')
     expect(lodArtifactFromRecord(parsed!).descendantRanges).toEqual(rendered.record.descendantRanges)
     expect(parseLodArtifactRecord({ ...rendered.record, text: rendered.record.text + ' ' })).toBeUndefined()
@@ -488,5 +500,24 @@ describe('strict Markdown storyline parsing and rendering', () => {
     expect(rendered.artifact.text).toContain('Summary with &lt;/lod2&gt; text')
     expect(rendered.artifact.text).not.toMatch(/<\/?lod\d*/i)
     expect(escapeLod2Text('</lod3> and <directives>')).toBe('&lt;/lod3&gt; and &lt;directives&gt;')
+  })
+
+  it('treats an explicit undefined directive seq as absent on render and record restore', () => {
+    const parents = [lod1Parent(20, 'L1-1', [[10, 18]])]
+    const rendered = renderLod2Artifact({
+      level: 2,
+      parents,
+      parsed: {
+        directives: [{ rule: 'Keep 0.85.', seq: undefined } as any],
+        summary: '### 阶段总览与用户诉求\nOverview.',
+      },
+      cardId: 'L2-1',
+    })
+    expect(rendered.record.directives).toEqual([{ rule: 'Keep 0.85.' }])
+    const restored = parseLodArtifactRecord({
+      ...rendered.record,
+      directives: [{ rule: 'Keep 0.85.', seq: undefined }],
+    })
+    expect(restored?.directives).toEqual([{ rule: 'Keep 0.85.' }])
   })
 })

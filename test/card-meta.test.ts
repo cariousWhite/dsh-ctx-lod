@@ -125,6 +125,26 @@ describe('archive file reference canonicalization', () => {
     expect(normalizeArchiveFilePath('"D:\\Development\\AI\\dsh-ctx-lod\\README.md"', scope)).toBe('README.md')
   })
 
+  it('preserves UNC roots and strips drive-root scopes without losing a character', () => {
+    expect(normalizeArchiveFilePath('\\\\server\\share\\dir\\file.ts', { cwd: 'C:\\repo' }))
+      .toBe('//server/share/dir/file.ts')
+    expect(normalizeArchiveFilePath('\\\\Server\\Share\\Repo\\src\\a.ts', { cwd: '\\\\server\\share\\repo' }))
+      .toBe('src/a.ts')
+    expect(normalizeArchiveFilePath('C:\\src\\a.ts', { cwd: 'C:\\' })).toBe('src/a.ts')
+    expect(normalizeArchiveFilePath('C:\\src\\a.ts', { cwd: 'C:/' })).toBe('src/a.ts')
+  })
+
+  it('deduplicates Windows drive and UNC paths case-insensitively by source order', () => {
+    expect(normalizeFileRefs([
+      { seq: 1, path: 'C:\\Repo\\Src\\Alpha.ts' },
+      { seq: 2, path: 'c:\\repo\\src\\alpha.ts' },
+    ], { cwd: 'C:\\Repo' })).toEqual([{ seq: 1, path: 'Src/Alpha.ts' }])
+    expect(normalizeFileRefs([
+      { seq: 3, path: '\\\\Server\\Share\\Src\\Alpha.ts' },
+      { seq: 4, path: '//server/share/src/alpha.ts' },
+    ])).toEqual([{ seq: 3, path: '//Server/Share/Src/Alpha.ts' }])
+  })
+
   it('filters temporary names, backups and OS temp directories before dedupe and source-first sorting', () => {
     const scope = { cwd: 'D:\\Development\\AI\\dsh-ctx-lod' }
     expect(isTemporaryArchiveFilePath('src/tmp-debug.ts')).toBe(true)

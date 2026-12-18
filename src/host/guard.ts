@@ -30,6 +30,7 @@ export const RECALL_TOOL_NAME = 'ctx_recall'
 export interface GuardLogger {
   warn(message: string): void
   info?(message: string): void
+  debug?(message: string): void
 }
 
 export type AppendLodRecordType =

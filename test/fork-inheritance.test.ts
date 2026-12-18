@@ -10,7 +10,7 @@ import { Orchestrator } from '../src/host/orchestrator.js'
 import { executeRecall } from '../src/host/recall.js'
 import { ownFoldSourceOf } from '../src/core/spans.js'
 import { Lod2Baker, restoredLodArtifacts } from '../src/host/baker.js'
-import { inheritedRecordFromEvent } from '../src/host/fork-inheritance.js'
+import { discoverForkPeers, inheritedRecordFromEvent } from '../src/host/fork-inheritance.js'
 import { TURN_SUMMARY_RECORD_TYPE } from '../src/types.js'
 import {
   appendAssistantMessage, appendUserMessage, createRealSession, reasoningBlock, restoreRealSession, textBlock,
@@ -569,5 +569,52 @@ describe('zero-rebake Fork sidecar inheritance', () => {
       childSummarizer.dispose()
       parentSummarizer.dispose()
     }
+  })
+})
+
+describe('persisted Fork parent discovery', () => {
+  it('probes prefix anchors and a single tail read instead of rereading every candidate twice', async () => {
+    const { session } = createRealSession('fork-anchor-child')
+    session.append('turn/start', { turn: 1 } as any)
+    appendUserMessage(session, 'anchor question')
+    appendAssistantMessage(session, 'anchor answer')
+    const childEvents = await session.readEvents()
+    const cut = childEvents.length
+    expect(cut).toBeGreaterThan(1)
+    const child = seededForkView(session, cut)
+    const changed = (index: number, time: number) => childEvents.map((event, position) =>
+      position === index ? { ...event, time } : event)
+    const candidates: Record<string, { events: any[]; calls: [number, number | undefined][] }> = {
+      'fork-anchor-first-miss': { events: changed(0, 9_999_999), calls: [] },
+      'fork-anchor-last-miss': { events: changed(cut - 1, 9_999_999), calls: [] },
+      'fork-anchor-match': {
+        events: [...childEvents, { ...childEvents[cut - 1], seq: cut, time: 123 }],
+        calls: [],
+      },
+    }
+    const createdAt = Number(session.header?.createdAt ?? 0)
+    const peerIds = Object.keys(candidates)
+    const lookup: any = {
+      getPersistence: () => ({
+        list: async () => peerIds.map(id => ({ header: { id, createdAt } })),
+        open: async (id: string) => {
+          const candidate = candidates[id]!
+          return {
+            read: async (offset = 0, length?: number) => {
+              candidate.calls.push([offset, length])
+              const end = length === undefined ? candidate.events.length : offset + length
+              return { events: candidate.events.slice(offset, end) }
+            },
+            close: async () => undefined,
+          }
+        },
+      }),
+    }
+    const peers = await discoverForkPeers(child, childEvents, lookup)
+    expect(peers.map(peer => peer.id)).toEqual(['fork-anchor-match'])
+    expect(peers[0]!.events).toHaveLength(cut + 1)
+    expect(candidates['fork-anchor-first-miss']!.calls).toEqual([[0, 1]])
+    expect(candidates['fork-anchor-last-miss']!.calls).toEqual([[0, 1], [cut - 1, 1]])
+    expect(candidates['fork-anchor-match']!.calls).toEqual([[0, 1], [cut - 1, 1], [0, cut], [cut, undefined]])
   })
 })

@@ -65,13 +65,16 @@ describe('TokenCalibrator', () => {
 
   it('ignores short, zero-residual, or invalid-weight samples without throwing', () => {
     const calibrator = new TokenCalibrator({ windowSize: 7 })
-    calibrator.observe({ weightedUnits: 3, imageCount: 0, usage: usage(100) })
+    expect(calibrator.observe({ weightedUnits: 3, imageCount: 0, usage: usage(100) })).toBe(false)
     expect(calibrator.telemetry().validSamples).toBe(0)
     expect(calibrator.k).toBe(1)
-    calibrator.observe({ weightedUnits: 100, imageCount: 2, usage: usage(100), })
+    expect(calibrator.observe({ weightedUnits: 100, imageCount: 2, usage: usage(100) })).toBe(false)
     expect(calibrator.telemetry().validSamples).toBe(0)
-    calibrator.observe({ weightedUnits: 100, imageCount: 0, usage: usage(0) })
+    expect(calibrator.observe({ weightedUnits: 100, imageCount: 0, usage: usage(0) })).toBe(false)
     expect(calibrator.telemetry().validSamples).toBe(0)
+    expect(calibrator.observe({ weightedUnits: 100, imageCount: 0, usage: usage(150) })).toBe(true)
+    expect(calibrator.telemetry().validSamples).toBe(1)
+    expect(calibrator.k).toBeGreaterThan(1)
   })
 
   it('reports disjoint cache telemetry and recall health independently', () => {

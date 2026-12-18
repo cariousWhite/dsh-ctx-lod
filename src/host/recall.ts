@@ -20,7 +20,12 @@ import {
 } from '../types.js'
 import { lodLevelOfKind, lodNameForLevel } from '../types.js'
 import { normalizeSourceSpans, ownFoldSourceOf } from '../core/spans.js'
-import { indexTurns, lod1CardIdForTurn } from '../core/turn-index.js'
+import {
+  buildLod1CardIdContext,
+  indexTurns,
+  lod1CardIdForTurn,
+  type Lod1CardIdContext,
+} from '../core/turn-index.js'
 import { restoredLodArtifacts } from './baker.js'
 import { withLod1CardId } from '../core/lod1.js'
 import {
@@ -29,6 +34,7 @@ import {
   normalizeCardId,
   normalizeMediaId,
   normalizeMediaRefs,
+  type ArchiveFileScope,
 } from '../core/card-meta.js'
 import {
   buildLod1BrickView,
@@ -1116,10 +1122,14 @@ function turnSpansOf(events: readonly SessionEvent[]): TurnSpan[] {
   }))
 }
 
-function backgroundBrickId(events: readonly SessionEvent[], record: Lod1BrickRecord): string {
+function backgroundBrickId(
+  events: readonly SessionEvent[],
+  record: Lod1BrickRecord,
+  context?: Lod1CardIdContext,
+): string {
   // Natural turn identity wins even for legacy sidecars that may carry a
   // stale commit-order cardId. Only turns without a start event fall back.
-  return lod1CardIdForTurn(events, record.turnStartSeq)
+  return lod1CardIdForTurn(events, record.turnStartSeq, context)
     ?? normalizeCardId(record.cardId)
     ?? ('brick:' + String(record.turnStartSeq) + '-' + String(record.turnEndSeq))
 }
@@ -1143,8 +1153,12 @@ function parseBackgroundReference(raw: string): BackgroundReference | undefined 
   return undefined
 }
 
-function findBackgroundBrick(events: readonly SessionEvent[], reference: BackgroundReference): Lod1BrickRecord | undefined {
-  const bricks = restoredLod1Bricks(events)
+function findBackgroundBrick(
+  events: readonly SessionEvent[],
+  reference: BackgroundReference,
+  scope?: ArchiveFileScope,
+): Lod1BrickRecord | undefined {
+  const bricks = restoredLod1Bricks(events, scope)
   if (reference.kind === 'brick') {
     return bricks.find(record => record.turnStartSeq === reference.startSeq && record.turnEndSeq === reference.endSeq)
   }
@@ -1153,13 +1167,21 @@ function findBackgroundBrick(events: readonly SessionEvent[], reference: Backgro
   return bricks.find(record => record.turnStartSeq === span.startSeq)
 }
 
-function findBackgroundBrickByCardId(events: readonly SessionEvent[], cardId: string): Lod1BrickRecord | undefined {
+function findBackgroundBrickByCardId(
+  events: readonly SessionEvent[],
+  cardId: string,
+  scope?: ArchiveFileScope,
+): Lod1BrickRecord | undefined {
   const normalized = normalizeCardId(cardId)
   if (normalized === undefined || !normalized.startsWith('L1-')) return undefined
-  return restoredLod1Bricks(events).find(record => backgroundBrickId(events, record) === normalized)
+  return restoredLod1Bricks(events, scope).find(record => backgroundBrickId(events, record) === normalized)
 }
 
-function backgroundArtifacts(events: readonly SessionEvent[], surfaceNodes: readonly number[]): ReturnType<typeof restoredLodArtifacts> {
+function backgroundArtifacts(
+  events: readonly SessionEvent[],
+  surfaceNodes: readonly number[],
+  scope?: ArchiveFileScope,
+): ReturnType<typeof restoredLodArtifacts> {
   const committed = new Set<string>()
   for (const event of events) {
     const source = ownFoldSourceOf(event)
@@ -1167,7 +1189,7 @@ function backgroundArtifacts(events: readonly SessionEvent[], surfaceNodes: read
     if (id !== undefined) committed.add(id)
   }
   const surface = new Set(surfaceNodes.map(Number))
-  return restoredLodArtifacts(events).filter(artifact => {
+  return restoredLodArtifacts(events, scope).filter(artifact => {
     const id = normalizeCardId(artifact.cardId)
     if (id === undefined || committed.has(id)) return false
     const parents = artifact.parentFoldSeqs ?? []
@@ -1175,8 +1197,11 @@ function backgroundArtifacts(events: readonly SessionEvent[], surfaceNodes: read
   })
 }
 
-function backgroundBrickView(events: readonly SessionEvent[], record: Lod1BrickRecord) {
-  const summaries = restoredTurnSummaries(events)
+function backgroundBrickView(
+  events: readonly SessionEvent[],
+  record: Lod1BrickRecord,
+  summaries: ReturnType<typeof restoredTurnSummaries> = restoredTurnSummaries(events),
+) {
   return buildLod1BrickView(record, summaries.get(turnKey(record.turnStartSeq, record.turnEndSeq)))
 }
 
@@ -1207,10 +1232,6 @@ function committedArchiveSpans(events: readonly SessionEvent[]): readonly (reado
   return spans
 }
 
-function isBackgroundBrickCommitted(record: Lod1BrickRecord, events: readonly SessionEvent[]): boolean {
-  return spansCover(committedArchiveSpans(events), record.sourceSpans)
-}
-
 function errorRecallResult(code: 'not_found' | 'not_committed', message: string): RecallResult {
   return {
     status: 'live',
@@ -1221,25 +1242,6 @@ function errorRecallResult(code: 'not_found' | 'not_committed', message: string)
     images: [],
     text: PAGE_HEADER + '[' + code + '] ' + message + '\n',
   }
-}
-
-function backgroundHintLines(events: readonly SessionEvent[], requestedId?: string): string[] {
-  const bricks = restoredLod1Bricks(events).filter(record => !isBackgroundBrickCommitted(record, events))
-  if (bricks.length === 0) return []
-  const lines: string[] = []
-  if (requestedId !== undefined) {
-    lines.push('archive id ' + requestedId + ' is not committed yet.')
-  } else {
-    lines.push('no committed archive matches; uncommitted background bricks are available.')
-  }
-  for (const record of bricks) {
-    const view = backgroundBrickView(events, record)
-    const id = backgroundBrickId(events, record)
-    lines.push('id="' + id + '" | turnStartSeq=' + String(record.turnStartSeq)
-      + ' | summaryStatus=' + view.status
-      + ' | onScreen=false | use ctx_recall(id="' + id + '") or ctx_recall(list=true)')
-  }
-  return lines
 }
 
 function archiveUnavailableResult(events: readonly SessionEvent[], requestedId: string): RecallResult {
@@ -1363,13 +1365,16 @@ async function executeQueryRecall(
   session: Session,
   rawArgs: RecallArgs,
   target: QueryTarget | undefined,
+  preloadedEvents?: readonly SessionEvent[],
 ): Promise<RecallResult> {
   const query = resolveQueryText(rawArgs.query)
   const offset = resolveOffset(rawArgs.offset)
   const limit = resolveLimit(rawArgs.limit)
   const include = resolveInclude(rawArgs.include, false)
   const includeArg = includeList(include)
-  const allEvents = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
+  const allEvents = preloadedEvents !== undefined
+    ? [...preloadedEvents]
+    : (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
   const spans = target === undefined ? undefined : normalizeSourceSpans(target.sourceSpans)
   const candidates = spans === undefined
     ? allEvents
@@ -1640,12 +1645,26 @@ async function runSelectedRecall(
   return assembleResult(body, eventsMeta, images, cursor, truncated, candidateSeqs[0] as number, includeList(include))
 }
 
-function archiveItems(events: readonly SessionEvent[], surfaceNodes: readonly number[]): RecallArchiveItem[] {
+function archiveItems(
+  events: readonly SessionEvent[],
+  surfaceNodes: readonly number[],
+  scope?: ArchiveFileScope,
+): RecallArchiveItem[] {
   const items: RecallArchiveItem[] = []
   const surfaceSet = new Set(surfaceNodes.map(Number))
-  const turns = turnSpansOf(events)
+  const idContext = buildLod1CardIdContext(events)
+  const turns = idContext.turns.map(turn => ({
+    turn: turn.ordinal,
+    startSeq: turn.startSeq,
+    endSeq: turn.endSeq,
+  }))
   const summaries = restoredTurnSummaryEntries(events)
-  const bricks = restoredLod1Bricks(events)
+  const brickSummaries = new Map(summaries.map(entry => [
+    turnKey(entry.record.turnStartSeq, entry.record.turnEndSeq),
+    entry.record,
+  ] as const))
+  const bricks = restoredLod1Bricks(events, scope)
+  const committedSpans = committedArchiveSpans(events)
   const committedIds = new Set<string>()
   for (const event of events) {
     const source = ownFoldSourceOf(event)
@@ -1661,11 +1680,15 @@ function archiveItems(events: readonly SessionEvent[], surfaceNodes: readonly nu
       else if (selectTurnSummaryForRange(summaries, source.coveredMinSeq, source.coveredMaxSeq, spans) !== undefined) summaryStatus = 'ready'
       else {
         const matchingBrick = bricks.find(brick => spansCover(spans, brick.sourceSpans) || spansCover(brick.sourceSpans, spans))
-        if (matchingBrick !== undefined) summaryStatus = backgroundBrickView(events, matchingBrick).status
+        if (matchingBrick !== undefined) {
+          summaryStatus = backgroundBrickView(events, matchingBrick, brickSummaries).status
+        }
       }
     }
     const id = normalizeCardId(source.cardId)
-      ?? (level === 1 && turnSpan !== undefined ? lod1CardIdForTurn(events, turnSpan.startSeq) : undefined)
+      ?? (level === 1 && turnSpan !== undefined
+        ? lod1CardIdForTurn(events, turnSpan.startSeq, idContext)
+        : undefined)
       ?? ('archive@' + String(event.seq))
     if (normalizeCardId(id) !== undefined) committedIds.add(normalizeCardId(id) as string)
     items.push({
@@ -1675,9 +1698,9 @@ function archiveItems(events: readonly SessionEvent[], surfaceNodes: readonly nu
     })
   }
   for (const record of bricks) {
-    if (isBackgroundBrickCommitted(record, events)) continue
-    const view = backgroundBrickView(events, record)
-    const id = backgroundBrickId(events, record)
+    if (spansCover(committedSpans, record.sourceSpans)) continue
+    const view = backgroundBrickView(events, record, brickSummaries)
+    const id = backgroundBrickId(events, record, idContext)
     if (committedIds.has(id)) continue
     const spans = normalizeSourceSpans(record.sourceSpans).map(([start, end]) => [start, end] as [number, number])
     const [seqStart, seqEnd] = minMaxOfSourceSpans(spans, record.turnStartSeq, record.turnEndSeq)
@@ -1690,7 +1713,7 @@ function archiveItems(events: readonly SessionEvent[], surfaceNodes: readonly nu
       seqStart, seqEnd, sourceSpans: spans, summaryStatus: view.status,
     })
   }
-  for (const artifact of backgroundArtifacts(events, surfaceNodes)) {
+  for (const artifact of backgroundArtifacts(events, surfaceNodes, scope)) {
     const id = normalizeCardId(artifact.cardId)
     if (id === undefined || committedIds.has(id)) continue
     const spans = normalizeSourceSpans(artifact.sourceSpans).map(([start, end]) => [start, end] as [number, number])
@@ -1796,7 +1819,7 @@ async function executeListRecall(
   options: RecallExecutionOptions = {},
 ): Promise<RecallResult> {
   const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
-  const items = archiveItems(events, [...session.surface.nodes].map(Number))
+  const items = archiveItems(events, [...session.surface.nodes].map(Number), session.header?.cwd)
   const offset = resolveOffset(rawArgs.offset)
   const limit = rawArgs.limit === undefined ? MAX_SEQ_EVENTS : resolveLimit(rawArgs.limit)
   const page = items.slice(offset, offset + limit)
@@ -1822,28 +1845,37 @@ async function executeListRecall(
   const baseText = PAGE_HEADER + body + footer
   let text = baseText
   const suffix = diagnosticsText + tasksText
+  let suffixTruncated = false
   if (baseText.length + suffix.length <= MAX_PAGE_CHARS) {
     text = baseText + suffix
   } else {
+    suffixTruncated = true
     const remaining = MAX_PAGE_CHARS - baseText.length
     if (remaining > 64) text = baseText + suffix.slice(0, remaining - 1) + '\n'
   }
   if (text.length > MAX_PAGE_CHARS) throw new Error('ctx_recall internal error: list page exceeds ' + String(MAX_PAGE_CHARS))
   return {
     status: 'live',
-    truncated: nextOffset !== undefined,
+    truncated: nextOffset !== undefined || suffixTruncated,
     ...(nextOffset === undefined ? {} : { nextOffset }),
     events: [],
     images: [],
     text,
-    archives: items,
+    archives: page,
     bakeTasks,
     ...(diagnostics === undefined ? {} : { diagnostics }),
   }
 }
 
-async function executeBackgroundRecall(session: Session, rawArgs: RecallArgs, record: Lod1BrickRecord): Promise<RecallResult> {
-  const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
+async function executeBackgroundRecall(
+  session: Session,
+  rawArgs: RecallArgs,
+  record: Lod1BrickRecord,
+  preloadedEvents?: readonly SessionEvent[],
+): Promise<RecallResult> {
+  const events = preloadedEvents !== undefined
+    ? [...preloadedEvents]
+    : (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
   const view = backgroundBrickView(events, record)
   const id = backgroundBrickId(events, record)
   const [seqStart, seqEnd] = minMaxOfSourceSpans(record.sourceSpans, record.turnStartSeq, record.turnEndSeq)
@@ -1916,8 +1948,15 @@ async function executeBackgroundArtifactRecall(
   return { status: 'live', truncated: nextOffset !== undefined, ...(nextOffset === undefined ? {} : { nextOffset }), events: [], images: [], text }
 }
 
-async function executeArchiveRecall(session: Session, rawArgs: RecallArgs, cardId: string): Promise<RecallResult> {
-  const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
+async function executeArchiveRecall(
+  session: Session,
+  rawArgs: RecallArgs,
+  cardId: string,
+  preloadedEvents?: readonly SessionEvent[],
+): Promise<RecallResult> {
+  const events = preloadedEvents !== undefined
+    ? [...preloadedEvents]
+    : (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
   const surfaceSet = new Set([...session.surface.nodes].map(Number))
   const target = findArchiveById(events, cardId, surfaceSet)
   if (target === undefined) throw new ToolArgsError(['archive id ' + cardId + ' was not found in this session'])
@@ -2012,14 +2051,23 @@ export async function executeRecall(
   }
   if (hasTurn) {
     const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
-    const record = findBackgroundBrick(events, { kind: 'turn', turn: rawArgs.turn as number })
+    const record = findBackgroundBrick(
+      events,
+      { kind: 'turn', turn: rawArgs.turn as number },
+      session.header?.cwd,
+    )
     if (record === undefined) {
       return errorRecallResult('not_found', 'turn ' + String(rawArgs.turn) + ' has no background LOD1 brick in this session')
     }
     if (hasQuery) {
-      return executeQueryRecall(session, rawArgs, { id: backgroundBrickId(events, record), sourceSpans: record.sourceSpans })
+      return executeQueryRecall(
+        session,
+        rawArgs,
+        { id: backgroundBrickId(events, record), sourceSpans: record.sourceSpans },
+        events,
+      )
     }
-    return executeBackgroundRecall(session, rawArgs, record)
+    return executeBackgroundRecall(session, rawArgs, record, events)
   }
   if (hasId) {
     if (typeof rawArgs.id !== 'string' || rawArgs.id.trim().length === 0) {
@@ -2035,14 +2083,19 @@ export async function executeRecall(
     if (backgroundReference !== undefined) {
       if (rawArgs.grep !== undefined) throw new ToolArgsError(['grep only applies to seq mode'])
       const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
-      const record = findBackgroundBrick(events, backgroundReference)
+      const record = findBackgroundBrick(events, backgroundReference, session.header?.cwd)
       if (record === undefined) {
         return errorRecallResult('not_found', 'background brick id ' + rawArgs.id + ' was not found in this session')
       }
       if (hasQuery) {
-        return executeQueryRecall(session, rawArgs, { id: backgroundBrickId(events, record), sourceSpans: record.sourceSpans })
+        return executeQueryRecall(
+          session,
+          rawArgs,
+          { id: backgroundBrickId(events, record), sourceSpans: record.sourceSpans },
+          events,
+        )
       }
-      return executeBackgroundRecall(session, rawArgs, record)
+      return executeBackgroundRecall(session, rawArgs, record, events)
     }
     const cardId = normalizeCardId(rawArgs.id)
     if (cardId === undefined) throw new ToolArgsError(['id must be an archive id L{level}-{n} or media id M-{n}'])
@@ -2050,28 +2103,30 @@ export async function executeRecall(
     const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
     const target = findArchiveById(events, cardId, new Set([...session.surface.nodes].map(Number)))
     if (target === undefined) {
-      const background = findBackgroundBrickByCardId(events, cardId)
+      const background = findBackgroundBrickByCardId(events, cardId, session.header?.cwd)
       if (background !== undefined) {
         if (hasQuery) {
-          return executeQueryRecall(session, rawArgs, { id: cardId, sourceSpans: background.sourceSpans })
+          return executeQueryRecall(session, rawArgs, { id: cardId, sourceSpans: background.sourceSpans }, events)
         }
-        return executeBackgroundRecall(session, rawArgs, background)
+        return executeBackgroundRecall(session, rawArgs, background, events)
       }
       const requestedLevel = Number(cardId.slice(1, cardId.indexOf('-')))
       if (requestedLevel >= 2) {
-        const artifact = backgroundArtifacts(events, [...session.surface.nodes].map(Number))
+        const artifact = backgroundArtifacts(events, [...session.surface.nodes].map(Number), session.header?.cwd)
           .find(item => normalizeCardId(item.cardId) === cardId)
         if (artifact !== undefined) {
-          if (hasQuery) return executeQueryRecall(session, rawArgs, { id: cardId, sourceSpans: artifact.sourceSpans })
+          if (hasQuery) {
+            return executeQueryRecall(session, rawArgs, { id: cardId, sourceSpans: artifact.sourceSpans }, events)
+          }
           return executeBackgroundArtifactRecall(session, rawArgs, artifact)
         }
       }
       return archiveUnavailableResult(events, cardId)
     }
     if (hasQuery) {
-      return executeQueryRecall(session, rawArgs, { id: cardId, sourceSpans: target.source.sourceSpans })
+      return executeQueryRecall(session, rawArgs, { id: cardId, sourceSpans: target.source.sourceSpans }, events)
     }
-    return executeArchiveRecall(session, rawArgs, cardId)
+    return executeArchiveRecall(session, rawArgs, cardId, events)
   }
   return executeQueryRecall(session, rawArgs, undefined)
 }

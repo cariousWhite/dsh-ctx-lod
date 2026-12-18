@@ -11,6 +11,7 @@ import type { PrebakeRequest, SolverRules } from '../src/core/solver.js'
 import type { LodArtifact } from '../src/types.js'
 import { estimateTokens } from '../src/core/tokens.js'
 import { buildDescendantRanges } from '../src/core/lod2.js'
+import * as turnIndex from '../src/core/turn-index.js'
 import {
   appendAssistantMessage,
   appendToolCall,
@@ -291,7 +292,16 @@ describe('Orchestrator', () => {
     session.append('turn/start', { turn: 4 })
     const harness = createHarness()
     const orchestrator = makeOrchestrator(harness.ctx, guard, {
-      solverRules: { ...RULES, lod0PrebakeTokens: 1_000_000 },
+      solverRules: {
+        ...RULES,
+        lod0PrebakeTokens: 1_000_000,
+        lod0ReplaceTokens: 1_000_001,
+        lod1PrebakeTokens: 1_000_000,
+        lod1ReplaceTokens: 1_000_001,
+        lod2PlusPrebakeTokens: 1_000_000,
+        lod2PlusReplaceTokens: 1_000_001,
+        emergencyCeilingRatio: 1e-9,
+      },
     })
     orchestrator.attach(harness.ctx)
     try {
@@ -721,5 +731,104 @@ describe('Orchestrator', () => {
     expect(calls[0]?.requested).toEqual([0, 1, 2, 3])
     expect(calls[0]?.returned).toEqual(result.events.map((event: any) => event.seq))
     expect(calls[0]?.returned.length).toBeLessThanOrEqual(2)
+  })
+
+  it('emits the request-prefix fingerprint only through the debug logger', async () => {
+    const { session, guard } = await managedSession('orchestrator-debug-prefix')
+    const debug: string[] = []
+    const info: string[] = []
+    const harness = createHarness()
+    const orchestrator = makeOrchestrator(harness.ctx, guard, {
+      logger: {
+        warn() {},
+        info(message: string) { info.push(message) },
+        debug(message: string) { debug.push(message) },
+      },
+    })
+    try {
+      ;(orchestrator as any).ensureState(session)
+      ;(orchestrator as any).noteMainRequest({
+        sessionId: session.id,
+        system: 'SYSTEM_PREFIX',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+      } as GenerateOptions)
+      expect(debug.some(message => message.startsWith('ctxlod:request-prefix '))).toBe(true)
+      expect(info.some(message => message.includes('ctxlod:request-prefix '))).toBe(false)
+    } finally {
+      orchestrator.dispose()
+    }
+  })
+
+  it('keeps calibrated false when a committed response sample is too short to adopt', async () => {
+    const { session, guard } = await managedSession('orchestrator-short-calibration')
+    appendUserMessage(session, 'short')
+    const harness = createHarness()
+    const orchestrator = makeOrchestrator(harness.ctx, guard)
+    orchestrator.attach(harness.ctx)
+    try {
+      await harness.preStep(session)
+      harness.observeMainRequest(markAgentLoopRequest({
+        provider: 'test-provider',
+        model: 'test-model',
+        sessionId: session.id,
+        messages: session.deriveMessages(),
+      } as GenerateOptions))
+      const assistant = appendAssistantWithUsage(session, { inputTokens: 10, outputTokens: 5 })
+      await harness.emit('session/event', session, assistant)
+      const state = (orchestrator as any).states.get(String(session.id))
+      expect(state.calibrator.telemetry().validSamples).toBe(0)
+      expect(state.calibrated).toBe(false)
+    } finally {
+      orchestrator.dispose()
+    }
+  })
+
+  it('only advances lastPersistedK after the calibration state record persists', async () => {
+    const { session, guard } = await managedSession('orchestrator-calibration-persist-retry')
+    const harness = createHarness()
+    const orchestrator = makeOrchestrator(harness.ctx, guard)
+    try {
+      const state = (orchestrator as any).ensureState(session)
+      ;(orchestrator as any).scheduleCalibrationPersist({} as any, state)
+      await state.calibrationPersist
+      expect(state.lastPersistedK).toBeUndefined()
+      ;(orchestrator as any).scheduleCalibrationPersist(session, state)
+      await state.calibrationPersist
+      expect(state.lastPersistedK).toBeCloseTo(state.calibrator.k, 10)
+    } finally {
+      orchestrator.dispose()
+    }
+  })
+
+  it('builds one LOD1 id/index context per snapshot and reuses it for every brick view', async () => {
+    const { session, guard } = await managedSession('orchestrator-lod1-id-context')
+    appendUserMessage(session, 'id context fixture')
+    const views = [1, 2].map(turn => ({
+      record: {
+        turnStartSeq: turn, turnEndSeq: turn + 1,
+        sourceSpans: [[turn, turn + 1]], cardId: 'L1-' + String(turn),
+      },
+      effectiveCardTokens: 10,
+      effectiveText: 'fake effective ' + String(turn),
+      hasTurnSummary: false,
+      status: 'ready',
+    }))
+    const harness = createHarness()
+    const contextBuild = vi.spyOn(turnIndex, 'buildLod1CardIdContext')
+    const idLookup = vi.spyOn(turnIndex, 'lod1CardIdForTurn')
+    const orchestrator = makeOrchestrator(harness.ctx, guard, {
+      brickSource: { list: () => views } as any,
+    })
+    orchestrator.attach(harness.ctx)
+    try {
+      await harness.preStep(session)
+      expect(contextBuild).toHaveBeenCalledTimes(1)
+      expect(idLookup).toHaveBeenCalledTimes(2)
+      for (const call of idLookup.mock.calls) expect(call[2]).toBe(contextBuild.mock.results[0]?.value)
+    } finally {
+      contextBuild.mockRestore()
+      idLookup.mockRestore()
+      orchestrator.dispose()
+    }
   })
 })

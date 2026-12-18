@@ -164,7 +164,7 @@ export class TokenCalibrator {
    * Record one completed main-loop request. Usage always refreshes cache
    * telemetry; only sufficiently large text residuals enter the k window.
    */
-  observe(observation: CalibrationObservation): void {
+  observe(observation: CalibrationObservation): boolean {
     const usage = validateUsage(observation.usage)
     this.observedRequests += 1
     if (this.pendingRecall) {
@@ -179,18 +179,19 @@ export class TokenCalibrator {
 
     const weighted = observation.weightedUnits
     const imageCount = observation.imageCount
-    if (!Number.isFinite(weighted) || weighted < this.minWeightedUnits) return
+    if (!Number.isFinite(weighted) || weighted < this.minWeightedUnits) return false
     if (!Number.isInteger(imageCount) || imageCount < 0) {
       throw new RangeError('token-calibrator: imageCount must be a non-negative integer')
     }
     const residual = billed - imageCount * this.imageTokens
-    if (residual <= 0) return
+    if (residual <= 0) return false
     const sample = residual / weighted
-    if (!Number.isFinite(sample) || sample <= 0) return
+    if (!Number.isFinite(sample) || sample <= 0) return false
     this.ratios.push(sample)
     while (this.ratios.length > this.windowSize) this.ratios.shift()
     const clamped = Math.min(this.kMax, Math.max(this.kMin, median(this.ratios)))
     this.factor = clamped
+    return true
   }
 
   /** Mark one successfully executed ctx_recall call. */

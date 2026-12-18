@@ -608,6 +608,22 @@ describe('bounded retries, backoff, and graceful degradation', () => {
     }
   })
 
+  it('clears per-session preparation and mirror bookkeeping when a session is disposed', () => {
+    const baker = new Lod2Baker({ llm: createFakeLlm({ plan: successPlan() }) }, { logger: quietLogger() })
+    const id = 'baker-cancel-cleanup'
+    const anyBaker = baker as any
+    anyBaker.prepared.set(id, Promise.resolve())
+    anyBaker.forkPeerIds.set(id, ['parent'])
+    anyBaker.mirrorMeta.set('child-job', { sessionId: id })
+    anyBaker.mirrorJobs.set('child-job', Promise.resolve(undefined))
+    baker.cancelSession(id)
+    expect(anyBaker.prepared.has(id)).toBe(false)
+    expect(anyBaker.forkPeerIds.has(id)).toBe(false)
+    expect(anyBaker.mirrorMeta.has('child-job')).toBe(false)
+    expect(anyBaker.mirrorJobs.has('child-job')).toBe(false)
+    baker.dispose()
+  })
+
   it('keeps a validated artifact in memory when sidecar persistence fails and reuses it without another call', async () => {
     const fixture = await managedLod1Session('baker-sidecar-fail', 2)
     const fake = createFakeLlm({ plan: successPlan(markdownAnswer('In-memory fallback is valid.')) })

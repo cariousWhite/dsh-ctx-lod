@@ -34,7 +34,7 @@ import {
   renderLod2Artifact,
   lodArtifactFromRecord,
 } from '../core/lod2.js'
-import { formatCardId, nextCardId, parseCardId } from '../core/card-meta.js'
+import { formatCardId, nextCardId, parseCardId, type ArchiveFileScope } from '../core/card-meta.js'
 import type { BackgroundBakeStatus, BackgroundBakeTask, BakeAdmission, LodArtifact, LodArtifactRecord } from '../types.js'
 import { replayBoundary, runHotPrefixSummary } from './hot-prefix.js'
 import { withActiveFoldLock } from './commit.js'
@@ -322,12 +322,15 @@ export function failureToError(failure: LlmFailure): ErrorWithFacts {
  * Restore validated immutable artifacts from this plugin's sidecar records.
  * Unknown/tampered records are ignored and never block projection.
  */
-export function restoredLodArtifacts(events: readonly SessionEvent[]): LodArtifact[] {
+export function restoredLodArtifacts(
+  events: readonly SessionEvent[],
+  scope?: ArchiveFileScope,
+): LodArtifact[] {
   const byId = new Map<string, LodArtifact>()
   for (const event of events) {
     const record = pluginRecordOf(event)
     if (record?.type !== ARTIFACT_RECORD_TYPE) continue
-    const parsed = parseLodArtifactRecord(record.data)
+    const parsed = parseLodArtifactRecord(record.data, scope)
     if (parsed === undefined || byId.has(parsed.id)) continue
     byId.set(parsed.id, lodArtifactFromRecord(parsed))
   }
@@ -450,7 +453,7 @@ export class Lod2Baker {
     const events = appended > 0 ? await session.readEvents() : before
     this.forkPeerIds.set(id, peers.map(peer => peer.id).filter(peerId => peerId !== id))
     const store = this.storeOf(id)
-    for (const artifact of restoredLodArtifacts(events)) {
+    for (const artifact of restoredLodArtifacts(events, session.header?.cwd)) {
       const key = bakerJobKey(id, artifact.level, artifact.parentFoldSeqs ?? [])
       if (store.byKey.has(key)) continue
       store.byKey.set(key, artifact)
@@ -778,6 +781,13 @@ export class Lod2Baker {
     this.cachedBoundaries.delete(sessionId)
     for (const wake of [...(this.cacheWaiters.get(sessionId) ?? [])]) wake()
     this.cacheWaiters.delete(sessionId)
+    this.prepared.delete(sessionId)
+    this.forkPeerIds.delete(sessionId)
+    for (const [key, meta] of [...this.mirrorMeta]) {
+      if (meta.sessionId !== sessionId) continue
+      this.mirrorMeta.delete(key)
+      this.mirrorJobs.delete(key)
+    }
   }
 
   /** Plugin unload: abort every lane and prevent any further model call. */
@@ -1049,7 +1059,10 @@ export class Lod2Baker {
       // maxCardOrdinal counts only surface-committed folds. Higher-LOD
       // artifact sidecars still carry an id reserved at acceptance time, so
       // include both memory and restored immutable artifacts here.
-      for (const prior of [...storeForIds.artifacts, ...restoredLodArtifacts(acceptanceEvents)]) {
+      for (const prior of [
+        ...storeForIds.artifacts,
+        ...restoredLodArtifacts(acceptanceEvents, job.session.header?.cwd),
+      ]) {
         const parsed = parseCardId(prior.cardId)
         if (parsed !== undefined && parsed.level === job.request.targetLevel && parsed.ordinal > maxPriorOrdinal) {
           maxPriorOrdinal = parsed.ordinal

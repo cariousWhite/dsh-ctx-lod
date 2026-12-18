@@ -438,6 +438,32 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
     }
   })
 
+  it('treats an empty tail before the final assistant as zero non-body tokens', async () => {
+    const { session, guard } = await managed('super-tail-empty-before-final')
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* () {
+        for (const chunk of successChunks(SEGMENT_MD)) yield chunk
+      },
+    })
+    const { summarizer } = await prepareSegment(session, guard, fake)
+    expect(fake.calls).toHaveLength(1)
+    // The last segment ends immediately before this reasoning-heavy final
+    // assistant message: tailStart > tailEnd and the tail has no non-body work.
+    const finalAssistant = appendAssistantMessage(session, [
+      reasoningBlock('R'.repeat(2000)), textBlock('FINAL_WITH_REASONING'),
+    ])
+    const turnEnd = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } } as any)
+    await summarizer.handleTurnEnd(session, turnEnd)
+    await waitFor(async () => restoredTurnSummaries(await session.readEvents()).size === 1)
+    expect(fake.calls).toHaveLength(1)
+    const bricks = restoredLod1Bricks(await session.readEvents())
+    expect(bricks).toHaveLength(1)
+    expect(bricks[0]!.lastAssistantSeq).toBe(Number(finalAssistant.seq))
+    expect(bricks[0]!.summaryEmbedded).toBe(true)
+    summarizer.dispose()
+  })
+
   it('closes a heavy tail (>50k) with one unified hasPrev+isTurnEnd call and combines all summaries in order', async () => {
     const { session, guard } = await managed('super-branch-b-heavy')
     const fake = createFakeLlm({
