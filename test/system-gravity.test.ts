@@ -163,9 +163,23 @@ describe('Tetris system-message gravity compaction', () => {
     expect(decision.actions[0]?.interveningSystemSeqs).toEqual([Number(incoming.seq)])
     const beforeChars = events.reduce((sum: number, event: AnyRecord) =>
       sum + (event.type === 'system/message' ? event.data.message.content.reduce((n: number, block: AnyRecord) => n + block.text.length, 0) : 0), 0)
+    const appendInputs: unknown[] = []
+    const originalAppend = session.append.bind(session)
+    ;(session as any).append = (...args: any[]) => {
+      appendInputs.push(args[0])
+      return (originalAppend as any)(...args)
+    }
     const committed = await commitHigherLodFold({
       session, startIndex: decision.actions[0]!.startIndex, endIndex: decision.actions[0]!.endIndex, configHash: 'cfg', artifact: artifact as any,
     })
+    // H2/M1: gravity is one host-native atomic batch and its coverage excludes
+    // transparent system/retry records between parent cards.
+    expect(appendInputs).toHaveLength(1)
+    expect(Array.isArray(appendInputs[0])).toBe(true)
+    expect(appendInputs[0] as unknown[]).toHaveLength(2)
+    expect(committed.source.coveredMinSeq).toBe(101)
+    expect(committed.source.coveredMaxSeq).toBe(110)
+    expect(committed.source.sourceSpans).toEqual([[101, 110]])
     const afterEvents = await session.readEvents() as AnyRecord[]
     const nodes = session.surface.nodes.map(Number)
     expect(nodes).toHaveLength(2)
@@ -302,6 +316,59 @@ describe('Tetris system-message gravity compaction', () => {
     const safe = mergeSystemMessages([legacyA, legacyB])
     expect(safe.content.map(block => block.type === 'text' ? block.text : '')).toEqual(['LEGACY_A', 'LEGACY_B'])
     expect((safe.source as any).sections).toEqual([])
+  })
+
+  it('retains out-of-group retirement notices and refuses to roll back sections updated by later system messages', async () => {
+    const { session } = createRealSession('gravity-retire-and-supersede')
+    const initial = systemMessage('head', [
+      { name: 'identity', order: -1000, text: 'IDENTITY_KEEP' },
+      { name: 'alpha', order: 200, text: 'ALPHA_OLD' },
+      { name: 'beta', order: 300, text: 'BETA_KEEP' },
+    ])
+    appendSystem(session, initial)
+    const retirement = {
+      id: 'retire-alpha',
+      role: 'system',
+      content: [{ type: 'text', text: 'ALPHA_RETIRED_NOTICE' }],
+      source: {
+        kind: 'system-prompt',
+        sections: [{ name: 'alpha', state: 'retired', noticeIndex: [0] }],
+      },
+    } as unknown as SystemMessage
+    const mergedRetirement = mergeSystemMessages([retirement])
+    expect(mergedRetirement.content.map(block => block.type === 'text' ? block.text : '')).toEqual(['ALPHA_RETIRED_NOTICE'])
+    expect((mergedRetirement.source as any).sections).toEqual([
+      { name: 'alpha', state: 'retired', noticeIndex: [0] },
+    ])
+    appendSystem(session, mergedRetirement)
+    let state = admissionState(await session.readEvents() as AnyRecord[])
+    expect((state.sections as AnyRecord[]).map(section => section.name)).toEqual(['identity', 'beta'])
+
+    const later = systemMessage('later', [
+      { name: 'alpha', order: 200, text: 'ALPHA_RELATER' },
+      { name: 'gamma', order: 400, text: 'GAMMA_NEW' },
+    ])
+    appendSystem(session, later)
+    // Merge as if computed from the older group, then append into the newer log.
+    const stale = mergeSystemMessages([initial], { laterMessages: [later] })
+    expect(stale.content.map(block => block.type === 'text' ? block.text : '')).toEqual(['IDENTITY_KEEP', 'BETA_KEEP'])
+    appendSystem(session, stale)
+    state = admissionState(await session.readEvents() as AnyRecord[])
+    const projected = new Map((state.sections as AnyRecord[]).map(section => [section.name, section.text]))
+    expect(projected.get('alpha')).toBe('ALPHA_RELATER')
+    expect(projected.get('gamma')).toBe('GAMMA_NEW')
+    expect(projected.get('beta')).toBe('BETA_KEEP')
+    expect(projected.get('identity')).toBe('IDENTITY_KEEP')
+    expect(projected.has('ALPHA_OLD')).toBe(false)
+
+    const resetLater = {
+      ...later,
+      id: 'later-reset',
+      source: { kind: 'system-prompt', reset: true, sections: [] },
+    } as unknown as SystemMessage
+    const empty = mergeSystemMessages([initial], { laterMessages: [resetLater] })
+    expect(empty.content).toEqual([])
+    expect((empty.source as any).sections).toEqual([])
   })
 
   it('scenario 5: skips tiny non-system islands for a later big one and falls back only past the replace line', () => {

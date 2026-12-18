@@ -340,6 +340,18 @@ function surfaceContainsParents(session: Session, request: PrebakeRequest): bool
     && request.parentFoldSeqs.every(seq => nodes.has(seq))
 }
 
+/** Rightmost target parent in model-visible surface order, or undefined when any parent is absent. */
+function rightmostParentSurfaceSeq(session: Session, parentFoldSeqs: readonly number[]): number | undefined {
+  const nodes = [...session.surface.nodes].map(Number)
+  let rightmostIndex = -1
+  for (const seq of parentFoldSeqs) {
+    const index = nodes.indexOf(seq)
+    if (index < 0) return undefined
+    if (index > rightmostIndex) rightmostIndex = index
+  }
+  return rightmostIndex < 0 ? undefined : nodes[rightmostIndex]
+}
+
 export class Lod2Baker {
   private readonly llm: LlmRuntime
   private readonly guard: Pick<SessionGuard, 'isManaged'> | undefined
@@ -598,11 +610,25 @@ export class Lod2Baker {
     try { return this.getProjections?.() ?? [] } catch { return [] }
   }
 
-  private async waitForCachedParent(sessionId: string, requiredSeq: number, signal: AbortSignal): Promise<void> {
+  private async waitForCachedParent(
+    session: Session,
+    requiredSeqs: readonly number[],
+    signal: AbortSignal,
+  ): Promise<void> {
+    const sessionId = String(session.id)
     while (true) {
       signal.throwIfAborted()
       const boundary = this.cachedBoundaries.get(sessionId)
-      if (typeof boundary === 'number' && boundary >= requiredSeq) return
+      if (typeof boundary === 'number') {
+        const nodes = [...session.surface.nodes].map(Number)
+        const cachedIndex = nodes.indexOf(boundary)
+        const parentIndexes = requiredSeqs.map(seq => nodes.indexOf(seq))
+        if (
+          cachedIndex >= 0
+          && parentIndexes.every(index => index >= 0)
+          && Math.max(...parentIndexes) <= cachedIndex
+        ) return
+      }
       await new Promise<void>((resolve, reject) => {
         if (signal.aborted) {
           reject(abortReason(signal))
@@ -872,8 +898,9 @@ export class Lod2Baker {
     // routes always use the cold start path below.
     let useHotPrefix = this.route === undefined
     let hotBoundarySeq: number | undefined
+    let hotThroughNodeSeq: number | undefined
     if (useHotPrefix) {
-      const lastParentSeq = job.request.parentFoldSeqs[job.request.parentFoldSeqs.length - 1] as number
+      const lastParentSeq = Math.max(...job.request.parentFoldSeqs)
       let headerAvailable = false
       try {
         headerAvailable = replayBoundary(events, lastParentSeq, this.projections()).header !== undefined
@@ -886,7 +913,7 @@ export class Lod2Baker {
         useHotPrefix = false
       } else {
         job.phase = 'waiting-cache'
-        await this.waitForCachedParent(sessionId, lastParentSeq, signal)
+        await this.waitForCachedParent(job.session, job.request.parentFoldSeqs, signal)
         job.phase = 'baking'
         signal.throwIfAborted()
         if (this.disposed || !surfaceContainsParents(job.session, job.request)) {
@@ -901,6 +928,10 @@ export class Lod2Baker {
         job.parentCardIds = parents.map(parent => parent.cardId ?? ('seq:' + String(parent.seq)))
         prompt = buildLod2Prompt({ targetLevel: job.request.targetLevel, parents })
         hotBoundarySeq = lastParentSeq
+        hotThroughNodeSeq = rightmostParentSurfaceSeq(job.session, job.request.parentFoldSeqs)
+        if (hotThroughNodeSeq === undefined) {
+          throw new Lod2InputError('pre-bake parents are no longer present on the current surface (stale request)')
+        }
       }
     }
 
@@ -910,6 +941,7 @@ export class Lod2Baker {
         llm: this.llm,
         events,
         endSeq: hotBoundarySeq,
+        ...(hotThroughNodeSeq === undefined ? {} : { throughNodeSeq: hotThroughNodeSeq }),
         projections: this.projections(),
         prompt: prompt.prompt,
         purpose: 'ctxlod-lod2',

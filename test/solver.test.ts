@@ -178,6 +178,7 @@ describe('SPEC v3 per-layer independent-quota solver', () => {
     ])
     const pendingBrick = {
       turnStartSeq: 1, turnEndSeq: 5, cardTokens: 40, rawTokens: 1000,
+      sourceSpans: blocks[0]!.sourceSpans,
       sourceCardTokens: 40, sourceRawTokens: 1000, text: 'mechanical A', hasTurnSummary: false,
       turnSummaryStatus: 'pending' as const,
     }
@@ -194,6 +195,23 @@ describe('SPEC v3 per-layer independent-quota solver', () => {
     expect(emergency.actions[0]).toMatchObject({
       kind: 'fold-raw-to-lod1', startIndex: 0, endIndex: 0, targetLevel: 1, lod1Brick: pendingBrick,
     })
+  })
+
+  it('never lends a whole-turn LOD1 brick to a raw fragment split off the same closed turn', () => {
+    const blocks = makeBlocks([
+      { kind: 'raw-turn', tokens: 1000, turnStartSeq: 1, turnEndSeq: 9, spans: [[0, 0]] },
+      { kind: 'opaque', tokens: 1, protected: true, spans: [[1, 1]] },
+      { kind: 'raw-turn', tokens: 1000, turnStartSeq: 1, turnEndSeq: 9, spans: [[2, 2]] },
+    ])
+    const wholeTurnBrick = {
+      turnStartSeq: 1, turnEndSeq: 9, cardTokens: 40, rawTokens: 2000,
+      sourceSpans: normalizeSourceSpans(blocks[0]!.sourceSpans.concat(blocks[2]!.sourceSpans)),
+      sourceCardTokens: 40, sourceRawTokens: 2000, text: 'whole split turn',
+      hasTurnSummary: false, turnSummaryStatus: 'not-needed' as const,
+    }
+    const decision = run(blocks, { availableLod1Bricks: [wholeTurnBrick] })
+    expect(decision.actions.length).toBeGreaterThan(0)
+    expect(decision.actions.every(action => action.lod1Brick === undefined)).toBe(true)
   })
 
   it('pre-bakes the leftmost contiguous LOD1 cards only after LOD1 P1=75k and promotes only at M1', () => {
@@ -455,6 +473,7 @@ describe('SPEC v3 per-layer independent-quota solver', () => {
     blocks[1] = { ...blocks[1]!, interim: true }
     const brick = {
       turnStartSeq: 1, turnEndSeq: 9, cardTokens: 50, rawTokens: 800,
+      sourceSpans: normalizeSourceSpans(blocks.flatMap(block => block.sourceSpans)),
       sourceCardTokens: 50, sourceRawTokens: 800, text: 'whole-turn brick',
       hasTurnSummary: true, turnSummaryStatus: 'ready' as const,
     }
@@ -487,6 +506,7 @@ describe('SPEC v3 per-layer independent-quota solver', () => {
     blocks[1] = { ...blocks[1]!, interim: true }
     const brick = {
       turnStartSeq: 1, turnEndSeq: 9, cardTokens: 350, rawTokens: 300,
+      sourceSpans: normalizeSourceSpans(blocks.flatMap(block => block.sourceSpans)),
       sourceCardTokens: 350, sourceRawTokens: 300, text: 'expand to finish',
       hasTurnSummary: true, turnSummaryStatus: 'ready' as const,
     }
@@ -506,11 +526,13 @@ describe('SPEC v3 per-layer independent-quota solver', () => {
     ])
     const unprofitable = {
       turnStartSeq: 1, turnEndSeq: 3, cardTokens: 400, rawTokens: 300,
+      sourceSpans: blocks[0]!.sourceSpans,
       sourceCardTokens: 400, sourceRawTokens: 300, text: 'grows the turn',
       hasTurnSummary: false, turnSummaryStatus: 'ready' as const,
     }
     const profitable = {
       turnStartSeq: 7, turnEndSeq: 9, cardTokens: 40, rawTokens: 300,
+      sourceSpans: blocks[2]!.sourceSpans,
       sourceCardTokens: 40, sourceRawTokens: 300, text: 'shrinks the turn',
       hasTurnSummary: false, turnSummaryStatus: 'ready' as const,
     }

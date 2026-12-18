@@ -17,8 +17,9 @@
  * emergency ceiling, which permits mechanical LOD1 folding of raw turns.
  */
 
+import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import type { LodArtifact, LodFileRef, LodMediaRef, LodSkillRef, TurnSummaryStatus } from '../types.js'
-import { normalizeSourceSpans, type Span } from './spans.js'
+import { addBridgeRawGap, normalizeSourceSpans, type Span } from './spans.js'
 
 export type SolverMode = 'default'
 
@@ -97,6 +98,8 @@ export const DEFAULT_SOLVER_RULES: SolverRules = {
 export interface SolverLod1Brick {
   readonly turnStartSeq: number
   readonly turnEndSeq: number
+  /** Original raw source intervals covered by this complete turn brick. */
+  readonly sourceSpans: readonly Span[]
   /** Effective card cost for this decision (includes an attached ready summary). */
   readonly cardTokens: number
   readonly rawTokens: number
@@ -116,6 +119,8 @@ export interface SolverInput {
   readonly sessionId: string
   readonly mode?: SolverMode
   readonly blocks: readonly SolverBlock[]
+  /** Full event log, used only to preserve transparent raw gaps while coalescing blocks. */
+  readonly events?: readonly SessionEvent[]
   /** Per current surface node, indexed identically to surface.nodes. */
   readonly nodeTokens: readonly number[]
   readonly baseTokens: number
@@ -541,7 +546,10 @@ function logicalTurnKey(block: SolverBlock): string | undefined {
  * independent LOD1-layer cards and an isolated [User] fragment can never be
  * paired against the full-turn brick.
  */
-export function coalesceLogicalTurnBlocks(blocks: readonly SolverBlock[]): SolverBlock[] {
+export function coalesceLogicalTurnBlocks(
+  blocks: readonly SolverBlock[],
+  events?: readonly SessionEvent[],
+): SolverBlock[] {
   const result: SolverBlock[] = []
   let index = 0
   while (index < blocks.length) {
@@ -571,10 +579,20 @@ export function coalesceLogicalTurnBlocks(blocks: readonly SolverBlock[]): Solve
     let turn: number | undefined
     let turnStartSeq: number | undefined
     let turnEndSeq: number | undefined
+    let previousRawSeq: number | undefined
     for (const block of selected) {
       currentTokens += block.currentTokens
       rawTokens += block.rawTokens
-      sourceSpans.push(...block.sourceSpans)
+      const blockSpans = normalizeSourceSpans(block.sourceSpans)
+      if (events !== undefined && block.kind === 'raw-turn' && block.level === 0) {
+        const first = blockSpans[0]?.[0]
+        if (first !== undefined && previousRawSeq !== undefined && first > previousRawSeq + 1) {
+          addBridgeRawGap(sourceSpans, events, previousRawSeq + 1, first - 1)
+        }
+      }
+      sourceSpans.push(...blockSpans)
+      const last = blockSpans[blockSpans.length - 1]?.[1]
+      if (events !== undefined && last !== undefined) previousRawSeq = last
       if (turn === undefined) turn = block.turn
       if (turnStartSeq === undefined) turnStartSeq = block.turnStartSeq
       if (turnEndSeq === undefined) turnEndSeq = block.turnEndSeq
@@ -665,7 +683,7 @@ function prepareSolve(input: SolverInput): PreparedSolve {
   if (expectedIndex !== input.nodeTokens.length) {
     throw new RangeError('solver: blocks must cover every surface node exactly once')
   }
-  const blocks = coalesceLogicalTurnBlocks(inputBlocks)
+  const blocks = coalesceLogicalTurnBlocks(inputBlocks, input.events)
 
   const lastCachedIdx = input.lastCachedIdx === null || input.lastCachedIdx < 0
     ? null
@@ -748,8 +766,12 @@ function evaluateLevel0(
   const brickFor = (block: SolverBlock): SolverLod1Brick | undefined => {
     if (input.availableLod1Bricks === undefined) return undefined
     if (block.turnStartSeq === undefined || block.turnEndSeq === undefined) return undefined
+    const blockSpans = normalizeSourceSpans(block.sourceSpans)
     return input.availableLod1Bricks.find(brick =>
-      brick.turnStartSeq === block.turnStartSeq && brick.turnEndSeq === block.turnEndSeq)
+      brick.turnStartSeq === block.turnStartSeq
+      && brick.turnEndSeq === block.turnEndSeq
+      && Array.isArray(brick.sourceSpans)
+      && spansEqual(normalizeSourceSpans(brick.sourceSpans), blockSpans))
   }
   const emergencyOnly = emergencyCeilingReached && layer0Tokens < rules.lod0ReplaceTokens
   const neededNetRemoval = totalTokens - emergencyCeilingTokens

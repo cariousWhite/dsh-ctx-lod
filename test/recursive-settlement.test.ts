@@ -78,12 +78,15 @@ function prebuiltL1(fill: string): string {
 async function commitOldL1Folds(session: Session, fills: readonly string[]) {
   const folds = []
   for (let index = 0; index < fills.length; index += 1) {
+    const events = await session.readEvents()
+    const surfaceNodes = [...session.surface.nodes].map(Number)
+    const plan = planFoldSpan({ events, surfaceNodes }, index, index + 1)
     folds.push(await commitLod1Fold({
       session,
       startIndex: index,
       endIndex: index + 1,
       configHash: 'cfg',
-      prebuilt: { text: prebuiltL1(fills[index] as string), rawTokens: 1 },
+      prebuilt: { text: prebuiltL1(fills[index] as string), rawTokens: 1, sourceSpans: plan.sourceSpans },
     }))
   }
   return folds
@@ -438,12 +441,14 @@ describe('bottom-up recursive level settlement', () => {
     } as any)
     appendAssistantMessage(session, 'old formal answer ' + 'a'.repeat(120))
     session.append('turn/end', { turn: 1, reason: { kind: 'completed' } } as any)
+    const oldSurface = [...session.surface.nodes].map(Number)
+    const oldPlan = planFoldSpan({ events: await session.readEvents(), surfaceNodes: oldSurface }, 0, 1)
     const oldFold = await commitLod1Fold({
       session,
       startIndex: 0,
       endIndex: 1,
       configHash: 'cfg',
-      prebuilt: { text: prebuiltL1('old L1 ' + 'O'.repeat(140)), rawTokens: 1 },
+      prebuilt: { text: prebuiltL1('old L1 ' + 'O'.repeat(140)), rawTokens: 1, sourceSpans: oldPlan.sourceSpans },
     })
     session.append('turn/start', { turn: 2 } as any)
     appendUserMessage(session, 'fresh formal raw turn')

@@ -2085,6 +2085,7 @@ export const RECALL_OUTPUT_SCHEMA = {
         seq: { type: 'integer', required: true },
         level: { type: 'string', required: true },
         cardId: { type: 'string' },
+        stage: { type: 'string' },
       },
     },
     truncated: { type: 'boolean', required: true },

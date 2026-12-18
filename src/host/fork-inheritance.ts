@@ -80,12 +80,22 @@ function normalizedInheritedRecord(type: string, raw: unknown): InheritedLodReco
     }
     case TURN_SEGMENT_RECORD_TYPE: {
       const data = parseTurnSegmentRecord(raw)
-      return data === undefined ? undefined : { type, data, raw, coverageEnd: data.coveredMaxSeq }
+      return data === undefined
+        ? undefined
+        : {
+            type,
+            data,
+            raw,
+            coverageEnd: Math.max(data.coveredMaxSeq, data.boundarySeq, data.segmentEndSeq),
+          }
     }
     case ARTIFACT_RECORD_TYPE: {
       const data = parseLodArtifactRecord(raw)
       if (data === undefined || data.sourceSpans.length === 0) return undefined
-      const coverageEnd = Math.max(...data.sourceSpans.map(span => span[1]))
+      const coverageEnd = Math.max(
+        ...data.sourceSpans.map(span => span[1]),
+        ...data.parentFoldSeqs,
+      )
       return { type, data, raw, coverageEnd }
     }
     default:

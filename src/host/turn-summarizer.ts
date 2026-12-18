@@ -80,7 +80,11 @@ export interface Lod1BrickSource {
   /** Memory-only background summary job snapshot for ctx_recall(list=true). */
   listTasks?(sessionId: string): readonly BackgroundBakeTask[]
   /** Mechanically backfill closed turns that have no formal or background brick yet. */
-  replenishClosedTurns?(session: Session, events?: readonly SessionEvent[]): Promise<boolean>
+  replenishClosedTurns?(
+    session: Session,
+    events?: readonly SessionEvent[],
+    signal?: AbortSignal,
+  ): Promise<boolean>
 }
 
 export interface TurnSummarizerOptions {
@@ -150,6 +154,11 @@ interface BrickSummaryJob {
   lastError?: string
   parentCardIds: readonly string[]
   readonly followers?: BrickFollower[]
+  /** Present when this brick job closes a segmented super turn in the background. */
+  readonly superTurn?: {
+    readonly range: { readonly startSeq: number; readonly endSeq: number }
+    readonly segments: readonly MutableSegment[]
+  }
 }
 
 interface SegmentSummaryJob {
@@ -189,6 +198,30 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new Error('dsh-ctx-lod: operation aborted')
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(abortReason(signal))
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = (): void => { signal.removeEventListener('abort', onAbort) }
+    const onAbort = (): void => {
+      cleanup()
+      reject(abortReason(signal))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => { cleanup(); resolve(value) },
+      (error: unknown) => { cleanup(); reject(error) },
+    )
+  })
+}
+
+function withOptionalSignal<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  return signal === undefined ? promise : awaitWithSignal(promise, signal)
 }
 
 /** Only an explicitly completed turn may persist a brick or launch summaries. */
@@ -602,6 +635,12 @@ export class TurnSummarizer implements Lod1BrickSource {
         else if (status === 'failed' && record.needsTurnSummary) status = 'pending'
         brick = { record, status }
         state.bricks.set(key, brick)
+      } else if (record.summaryEmbedded === true && brick.record.summaryEmbedded !== true) {
+        // A background super-turn closure may have committed its final
+        // embedded-summary brick while this factory still held the initial
+        // pending mechanical marker. Adopt the newer durable record.
+        brick.record = record
+        brick.status = 'ready'
       }
       const summary = summaries.get(key)
       if (summary !== undefined && brick.summaryRecord === undefined) {
@@ -638,19 +677,26 @@ export class TurnSummarizer implements Lod1BrickSource {
    * formal fold nor a per-turn brick. This path performs no LLM work and no
    * summary scheduling; it is the crash-safe invariants floor, not a baker.
    */
-  async replenishClosedTurns(session: Session, suppliedEvents?: readonly SessionEvent[]): Promise<boolean> {
+  async replenishClosedTurns(
+    session: Session,
+    suppliedEvents?: readonly SessionEvent[],
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     if (this.disposed || !this.guard.isManaged(session)) return false
+    signal?.throwIfAborted()
     const id = String(session.id)
     const hadPendingHandler = this.eventChains.has(id)
     const previous = this.eventChains.get(id) ?? Promise.resolve()
     let changed = false
     const next = previous.then(async () => {
       if (this.disposed) return
+      signal?.throwIfAborted()
       // Reuse the orchestrator's just-read snapshot when no event handler can
       // have appended behind it. Otherwise serialize, then read fresh.
       const events = suppliedEvents !== undefined && !hadPendingHandler
         ? suppliedEvents
-        : await session.readEvents()
+        : await withOptionalSignal(session.readEvents(), signal)
+      signal?.throwIfAborted()
       // A queued turn/end handler may have appended a brick while we waited.
       // Tell the orchestrator to refresh its pre-backfill snapshot in that case.
       if (suppliedEvents !== undefined && events.length !== suppliedEvents.length) changed = true
@@ -660,6 +706,7 @@ export class TurnSummarizer implements Lod1BrickSource {
       const knownEvents = [...events]
       const surface = foldSurface(knownEvents, this.projections()).nodes.map(Number)
       for (const turn of indexTurns(knownEvents)) {
+        signal?.throwIfAborted()
         if (!turn.closed) continue
         const key = turnKey(turn.startSeq, turn.endSeq)
         if (state.bricks.has(key)) continue
@@ -704,27 +751,34 @@ export class TurnSummarizer implements Lod1BrickSource {
           files: card.source.files ?? [],
         }
         try {
-          const appendedSeq = await safeAppendLodRecord(session, LOD1_BRICK_RECORD_TYPE, record, this.appendRecord)
-          const stored = (await session.readEvents(
+          const appendedSeq = await withOptionalSignal(
+            safeAppendLodRecord(session, LOD1_BRICK_RECORD_TYPE, record, this.appendRecord),
+            signal,
+          )
+          const stored = (await withOptionalSignal(session.readEvents(
             appendedSeq as unknown as Parameters<Session['readEvents']>[0],
             (appendedSeq + 1) as unknown as Parameters<Session['readEvents']>[1],
-          ))[0]
+          ), signal))[0]
           if (stored !== undefined) knownEvents.push(stored)
         } catch (error: unknown) {
+          if (signal?.aborted || this.disposed) throw error
           this.warn('could not persist mechanical closed-turn brick ' + key + ': ' + errorMessage(error))
           continue
         }
         if (this.disposed) return
+        signal?.throwIfAborted()
         state.bricks.set(key, { record, status: 'not-needed' })
         changed = true
       }
     }).catch((error: unknown) => {
-      this.warn('closed-turn mechanical backfill failed: ' + errorMessage(error))
+      if (!signal?.aborted && !this.disposed) {
+        this.warn('closed-turn mechanical backfill failed: ' + errorMessage(error))
+      }
     }).finally(() => {
       if (this.eventChains.get(id) === next) this.eventChains.delete(id)
     })
     this.eventChains.set(id, next)
-    await next
+    await withOptionalSignal(next, signal)
     return changed
   }
 
@@ -1022,123 +1076,118 @@ export class TurnSummarizer implements Lod1BrickSource {
     if (this.disposed) return
     const brick: MutableBrick = { record, status: 'pending' }
     state.bricks.set(turnKey(range.startSeq, range.endSeq), brick)
+    for (const segment of segments) this.ensurePendingSegmentJob(state, session, segment)
+    this.enqueueSuperTurnClosure(state, session, brick, { range, segments })
+  }
 
-    let finalized = false
-    try {
-      for (const segment of segments) this.ensurePendingSegmentJob(state, session, segment)
-      for (const segment of segments) {
-        if (segment.completion !== undefined) await segment.completion
-      }
-      if (this.disposed) return
-      // Preserve every frozen segment summary in timeline order as labelled
-      // recap sections of the single formal LOD1 (stage 1, stage 2, ...).
-      const sections: Lod1RecapSection[] = []
-      for (let index = 0; index < segments.length; index += 1) {
-        const segment = segments[index] as MutableSegment
-        const markdown = segment.record.status === 'ready' ? segment.record.summaryMarkdown : undefined
-        if (markdown === undefined || markdown.trim().length === 0) continue
-        sections.push({
-          heading: '本轮工作复盘 · 阶段 ' + String(index + 1),
-          markdown,
-        })
-      }
-      const finalAssistant = lastAssistantSeq(events, range.startSeq, range.endSeq)
-      const tailStart = lastSegment.record.segmentEndSeq + 1
-      const tailEnd = finalAssistant !== null && finalAssistant > lastSegment.record.segmentEndSeq
-        ? finalAssistant - 1
-        : range.endSeq
-      const tailMeasurement = measureTurnNonBodyTokens(events, tailStart, Math.max(tailStart, tailEnd))
-      let tailMarkdown: string | undefined
-      let tailUsage: TurnSummaryUsageRecord | undefined
-      let tailDuration: number | undefined
-      let tailRoute: TurnSummaryRecord['route']
-      if (tailMeasurement.nonBodyTokens > this.thresholdTokens) {
-        const controller = new AbortController()
-        const tailPrompt = buildSelfSummaryPrompt({
-          hasPrev: true,
-          isTurnEnd: true,
-          previousAnchor: buildPreviousSegmentAnchor(events, lastSegment.record),
-        })
-        const result = await runHotPrefixSummary({
-          llm: this.llm,
-          events,
-          endSeq: range.endSeq,
-          projections: this.projections(),
-          prompt: tailPrompt,
-          purpose: 'ctxlod-turn-summary',
-          signal: controller.signal,
-          now: this.now,
-        })
-        if (!result.complete) throw new Error(result.error ?? 'incremental tail summary returned incomplete output')
-        tailMarkdown = validateTurnSummaryMarkdown(result.summaryMarkdown)
-        if (tailMarkdown === undefined) throw new Error('incremental tail summary returned empty Markdown')
-        tailUsage = usageRecordOf(result.usage)
-        tailDuration = result.durationMs
-        if (result.route !== undefined) tailRoute = { provider: result.route.provider, model: result.route.model }
-      }
-      if (tailMarkdown !== undefined) sections.push({ heading: '尾段收口', markdown: tailMarkdown })
-      if (sections.length === 0) throw new Error('super-turn closure has no summary Markdown')
-      const combined = formatLod1RecapSections(sections)
-      const finalText = attachRecapSectionsToLod1Text(card.text, sections)
-      const finalRecord: Lod1BrickRecord = {
-        ...record,
-        text: finalText,
-        cardTokens: estimateTokens(finalText),
-        contentHash: sha256Text(finalText),
-        turnSummaryStatus: 'ready',
-        summaryEmbedded: true,
-      }
-      try {
-        await safeAppendLodRecord(session, LOD1_BRICK_RECORD_TYPE, finalRecord, this.appendRecord)
-      } catch (error: unknown) {
-        this.warn('could not persist final super-turn LOD1 brick ' + String(range.startSeq) + '..' + String(range.endSeq)
-          + ': ' + errorMessage(error))
-      }
-      finalized = true
-      const usage = tailUsage ?? lastSegment.record.usage
-      const durationMs = tailDuration ?? lastSegment.record.durationMs
-      const route = tailRoute ?? lastSegment.record.route
-      const summaryRecord: TurnSummaryRecord = {
-        schemaVersion: 1,
-        turnStartSeq: range.startSeq,
-        turnEndSeq: range.endSeq,
-        summaryMarkdown: combined,
-        contentHash: sha256Text(combined),
-        selfSummaryTokens: estimateTokens(combined),
-        nonBodyTokens: measurement.nonBodyTokens,
-        ...(usage === undefined ? {} : { usage }),
-        ...(durationMs === undefined ? {} : { durationMs }),
-        ...(route === undefined ? {} : { route }),
-      }
-      try {
-        await safeAppendLodRecord(session, TURN_SUMMARY_RECORD_TYPE, summaryRecord, this.appendRecord)
-      } catch (error: unknown) {
-        this.warn('could not persist super-turn summary for ' + String(range.startSeq) + '..' + String(range.endSeq)
-          + ': ' + errorMessage(error))
-      }
-      if (this.disposed) return
-      brick.record = finalRecord
-      brick.status = 'ready'
-      brick.summaryMarkdown = combined
-      brick.summaryRecord = parseTurnSummaryRecord(summaryRecord) ?? summaryRecord
-    } catch (error: unknown) {
-      if (!this.disposed) {
-        this.warn('super-turn closure failed for ' + String(range.startSeq) + '..' + String(range.endSeq)
-          + ': ' + errorMessage(error))
-        if (!finalized) {
-          // Never leave a permanently pending super-turn brick after a
-          // summary failure: fall back to its mechanical full-turn text.
-          try {
-            const failed: Lod1BrickRecord = { ...record, turnSummaryStatus: 'failed' }
-            await safeAppendLodRecord(session, LOD1_BRICK_RECORD_TYPE, failed, this.appendRecord)
-            brick.record = failed
-            brick.status = 'failed'
-          } catch (persistError: unknown) {
-            this.warn('could not persist failed super-turn state: ' + errorMessage(persistError))
-          }
-        }
-      }
+  /** Background super-turn closure: wait for every segment, then summarize only the tail if needed. */
+  private async finalizeSuperTurn(job: BrickSummaryJob, signal: AbortSignal): Promise<void> {
+    const closure = job.superTurn
+    if (closure === undefined) throw new Error('super-turn closure job is missing its frozen range')
+    const { range, segments } = closure
+    for (const segment of segments) {
+      if (segment.completion !== undefined) await awaitWithSignal(segment.completion, signal)
     }
+    signal.throwIfAborted()
+    if (this.disposed) return
+    const record = job.brick.record
+    const lastSegment = segments[segments.length - 1] as MutableSegment
+    const events = await awaitWithSignal(job.session.readEvents(), signal)
+    signal.throwIfAborted()
+    const measurement = record.nonBodyTokens
+    // Preserve every frozen segment summary in timeline order as labelled
+    // recap sections of the single formal LOD1 (stage 1, stage 2, ...).
+    const sections: Lod1RecapSection[] = []
+    for (let index = 0; index < segments.length; index += 1) {
+      const segment = segments[index] as MutableSegment
+      const markdown = segment.record.status === 'ready' ? segment.record.summaryMarkdown : undefined
+      if (markdown === undefined || markdown.trim().length === 0) continue
+      sections.push({
+        heading: '本轮工作复盘 · 阶段 ' + String(index + 1),
+        markdown,
+      })
+    }
+    const finalAssistant = lastAssistantSeq(events, range.startSeq, range.endSeq)
+    const tailStart = lastSegment.record.segmentEndSeq + 1
+    const tailEnd = finalAssistant !== null && finalAssistant > lastSegment.record.segmentEndSeq
+      ? finalAssistant - 1
+      : range.endSeq
+    const tailMeasurement = measureTurnNonBodyTokens(events, tailStart, Math.max(tailStart, tailEnd))
+    let tailMarkdown: string | undefined
+    let tailUsage: TurnSummaryUsageRecord | undefined
+    let tailDuration: number | undefined
+    let tailRoute: TurnSummaryRecord['route']
+    if (tailMeasurement.nonBodyTokens > this.thresholdTokens) {
+      const tailPrompt = buildSelfSummaryPrompt({
+        hasPrev: true,
+        isTurnEnd: true,
+        previousAnchor: buildPreviousSegmentAnchor(events, lastSegment.record),
+      })
+      const result = await runHotPrefixSummary({
+        llm: this.llm,
+        events,
+        endSeq: range.endSeq,
+        projections: this.projections(),
+        prompt: tailPrompt,
+        purpose: 'ctxlod-turn-summary',
+        signal,
+        now: this.now,
+      })
+      signal.throwIfAborted()
+      if (!result.complete) throw new Error(result.error ?? 'incremental tail summary returned incomplete output')
+      tailMarkdown = validateTurnSummaryMarkdown(result.summaryMarkdown)
+      if (tailMarkdown === undefined) throw new Error('incremental tail summary returned empty Markdown')
+      tailUsage = usageRecordOf(result.usage)
+      tailDuration = result.durationMs
+      if (result.route !== undefined) tailRoute = { provider: result.route.provider, model: result.route.model }
+    }
+    if (tailMarkdown !== undefined) sections.push({ heading: '尾段收口', markdown: tailMarkdown })
+    if (sections.length === 0) throw new Error('super-turn closure has no summary Markdown')
+    const combined = formatLod1RecapSections(sections)
+    const finalText = attachRecapSectionsToLod1Text(record.text, sections)
+    const finalRecord: Lod1BrickRecord = {
+      ...record,
+      text: finalText,
+      cardTokens: estimateTokens(finalText),
+      contentHash: sha256Text(finalText),
+      turnSummaryStatus: 'ready',
+      summaryEmbedded: true,
+    }
+    const usage = tailUsage ?? lastSegment.record.usage
+    const durationMs = tailDuration ?? lastSegment.record.durationMs
+    const route = tailRoute ?? lastSegment.record.route
+    const summaryRecord: TurnSummaryRecord = {
+      schemaVersion: 1,
+      turnStartSeq: range.startSeq,
+      turnEndSeq: range.endSeq,
+      summaryMarkdown: combined,
+      contentHash: sha256Text(combined),
+      selfSummaryTokens: estimateTokens(combined),
+      nonBodyTokens: measurement,
+      ...(usage === undefined ? {} : { usage }),
+      ...(durationMs === undefined ? {} : { durationMs }),
+      ...(route === undefined ? {} : { route }),
+    }
+    try {
+      await safeAppendLodRecord(job.session, LOD1_BRICK_RECORD_TYPE, finalRecord, this.appendRecord)
+    } catch (error: unknown) {
+      if (signal.aborted || this.disposed) throw signal.reason ?? error
+      this.warn('could not persist final super-turn LOD1 brick ' + String(range.startSeq) + '..' + String(range.endSeq)
+        + ': ' + errorMessage(error))
+    }
+    if (this.disposed || signal.aborted) return
+    job.brick.record = finalRecord
+    job.brick.status = 'ready'
+    job.brick.summaryMarkdown = combined
+    job.brick.summaryRecord = parseTurnSummaryRecord(summaryRecord) ?? summaryRecord
+    try {
+      await safeAppendLodRecord(job.session, TURN_SUMMARY_RECORD_TYPE, summaryRecord, this.appendRecord)
+    } catch (error: unknown) {
+      if (signal.aborted || this.disposed) throw signal.reason ?? error
+      this.warn('could not persist super-turn summary for ' + String(range.startSeq) + '..' + String(range.endSeq)
+        + ': ' + errorMessage(error))
+    }
+    if (this.disposed || signal.aborted) return
   }
 
   /** Effective bricks for currently visible raw turns, restoring sidecars on demand. */
@@ -1270,6 +1319,39 @@ export class TurnSummarizer implements Lod1BrickSource {
     this.pump(state)
   }
 
+  private enqueueSuperTurnClosure(
+    state: FactoryState,
+    session: Session,
+    brick: MutableBrick,
+    superTurn: NonNullable<BrickSummaryJob['superTurn']>,
+  ): void {
+    if (this.disposed || state.cancelled) return
+    const sessionId = String(session.id)
+    this.bindStatus(session)
+    const jobKey = 'brick:' + sessionId + ':'
+      + turnKey(brick.record.turnStartSeq, brick.record.turnEndSeq)
+    if (this.jobs.has(jobKey)) return
+    state.failed.delete(jobKey)
+    const job: BrickSummaryJob = {
+      kind: 'brick',
+      key: jobKey,
+      session,
+      brick,
+      controller: new AbortController(),
+      attempts: 0,
+      phase: 'queued',
+      startedAt: this.now(),
+      parentCardIds: brick.record.cardId !== undefined
+        ? [brick.record.cardId]
+        : ['turn:' + String(brick.record.turnStartSeq) + '-' + String(brick.record.turnEndSeq)],
+      followers: [],
+      superTurn,
+    }
+    this.jobs.set(jobKey, job)
+    state.queue.push(job)
+    this.pump(state)
+  }
+
   private enqueueSegmentJob(state: FactoryState, session: Session, segment: MutableSegment): void {
     if (this.disposed || state.cancelled) return
     this.bindStatus(session)
@@ -1323,7 +1405,8 @@ export class TurnSummarizer implements Lod1BrickSource {
       job.phase = 'baking'
       try {
         if (job.kind === 'brick') {
-          await this.summarizeBrickOnce(job, signal)
+          if (job.superTurn === undefined) await this.summarizeBrickOnce(job, signal)
+          else await this.finalizeSuperTurn(job, signal)
           await this.mirrorBrickFollowers(job)
         } else {
           await this.summarizeSegmentOnce(job, signal)
@@ -1348,7 +1431,9 @@ export class TurnSummarizer implements Lod1BrickSource {
             try {
               const failed: Lod1BrickRecord = { ...job.brick.record, turnSummaryStatus: 'failed' }
               await safeAppendLodRecord(job.session, LOD1_BRICK_RECORD_TYPE, failed, this.appendRecord)
-              if (job.brick.record.turnSummaryStatus === 'failed') job.brick.record = failed
+              if (job.superTurn !== undefined || job.brick.record.turnSummaryStatus === 'failed') {
+                job.brick.record = failed
+              }
             } catch (persistError: unknown) {
               this.warn('could not persist failed turn-summary state: ' + errorMessage(persistError))
             }

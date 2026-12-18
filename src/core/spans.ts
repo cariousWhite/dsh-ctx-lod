@@ -162,6 +162,16 @@ function addRawGap(spans: Span[], events: readonly SessionEvent[], start: number
   addSpan(spans, cursor, end)
 }
 
+/** Bridge transparent raw-log records between already covered source spans. */
+export function addBridgeRawGap(
+  spans: Span[],
+  events: readonly SessionEvent[],
+  start: number,
+  end: number,
+): void {
+  addRawGap(spans, events, start, end)
+}
+
 /**
  * Build raw source intervals for a contiguous surface-node index range.
  * Ordinary nodes include the raw log gap since the previous ordinary/own-fold

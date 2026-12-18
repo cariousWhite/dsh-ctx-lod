@@ -5,7 +5,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
-import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionEventInput, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { SystemMessage, UserMessage } from '@deepseek-ai/dsh-llm'
 import {
   lodKindForLevel,
@@ -71,6 +71,8 @@ export interface CommitLod1FoldOptions {
   readonly prebuilt?: {
     readonly text: string
     readonly rawTokens: number
+    /** Exact raw source intervals this prebuilt card covers; must equal the aligned plan. */
+    readonly sourceSpans: readonly (readonly [number, number])[]
     readonly hasTurnSummary?: boolean
     readonly cardId?: string
     readonly mediaRefs?: readonly LodMediaRef[]
@@ -246,25 +248,6 @@ function appendFrozenReplacement(
   return { seq: appended.seq, message }
 }
 
-/** Enclosing closed turn (turn/start..turn/end) of one log seq, if any. */
-function enclosingClosedTurn(
-  events: readonly SessionEvent[],
-  seq: number,
-): { readonly startSeq: number; readonly endSeq: number } | undefined {
-  if (!Number.isSafeInteger(seq) || seq < 0 || seq >= events.length) return undefined
-  let start = -1
-  for (let index = Math.min(seq, events.length - 1); index >= 0; index -= 1) {
-    const type = events[index]?.type as string | undefined
-    if (type === 'turn/end' && index !== seq) return undefined
-    if (type === 'turn/start') { start = index; break }
-  }
-  if (start < 0) return undefined
-  for (let index = Math.max(seq, start); index < events.length; index += 1) {
-    if (events[index]?.type === 'turn/end') return { startSeq: start, endSeq: index }
-  }
-  return undefined
-}
-
 function isInterimNode(events: readonly SessionEvent[], seq: number): boolean {
   const own = ownFoldSourceOf(events[seq])
   return own !== undefined && isInterimSegmentSource(own)
@@ -278,13 +261,15 @@ function isInterimNode(events: readonly SessionEvent[], seq: number): boolean {
 function assertSameClosedTurnAbsorption(baseline: FoldBaseline, plan: FoldSpanPlan): void {
   const firstSeq = baseline.baselineNodes[plan.startIndex]
   if (firstSeq === undefined) throw new FoldConflictError('interim absorption has no start surface node')
-  const turn = enclosingClosedTurn(baseline.events, firstSeq)
+  const indexedTurn = turnContainingSeq(baseline.events, firstSeq)
+  const turn = indexedTurn?.closed === true ? indexedTurn : undefined
   if (turn === undefined) {
     throw new FoldConflictError('interim segments may only be absorbed inside one closed turn')
   }
   for (const nodeSeq of plan.sourceEventSeqs) {
     if (!isInterimNode(baseline.events, nodeSeq)) continue
-    const nodeTurn = enclosingClosedTurn(baseline.events, nodeSeq)
+    const indexedNodeTurn = turnContainingSeq(baseline.events, nodeSeq)
+    const nodeTurn = indexedNodeTurn?.closed === true ? indexedNodeTurn : undefined
     if (nodeTurn === undefined
       || nodeTurn.startSeq !== turn.startSeq
       || nodeTurn.endSeq !== turn.endSeq) {
@@ -320,6 +305,13 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
   return withActiveFoldLock(session, async () => {
     const baseline = await captureFoldBaseline(session, startIndex, endIndex)
     const { events, plan } = baseline
+    if (options.prebuilt !== undefined) {
+      const prebuiltSpans = options.prebuilt.sourceSpans
+      if (!Array.isArray(prebuiltSpans)
+        || !spansEqual(normalizeSourceSpans(prebuiltSpans), normalizeSourceSpans(plan.sourceSpans))) {
+        throw new FoldConflictError('prebuilt LOD1 sourceSpans do not exactly cover the selected range')
+      }
+    }
 
     // Phase 2 folds ordinary material plus (only for its own closed turn) the
     // temporary ctxlod-segment cards; formal LOD cards remain read-only.
@@ -360,6 +352,7 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
       prebuilt = {
         text: card.text,
         rawTokens: card.source.rawTokens,
+        sourceSpans: plan.sourceSpans,
         ...(card.source.hasTurnSummary === true ? { hasTurnSummary: true } : {}),
         ...(card.source.mediaRefs === undefined ? {} : { mediaRefs: card.source.mediaRefs }),
         ...(card.source.skills === undefined ? {} : { skills: card.source.skills }),
@@ -580,8 +573,8 @@ export async function commitHigherLodFold(options: CommitHigherLodFoldOptions): 
       configHash,
       cardId,
       level: artifact.level,
-      coveredMinSeq: plan.coveredMinSeq,
-      coveredMaxSeq: plan.coveredMaxSeq,
+      coveredMinSeq: actualParentSpans[0]![0],
+      coveredMaxSeq: actualParentSpans[actualParentSpans.length - 1]![1],
       sourceSpans: actualParentSpans.map(([start, end]) => [start, end] as [number, number]),
       parentFoldSeqs: actualParents,
       childCardIds,
@@ -615,52 +608,52 @@ export async function commitHigherLodFold(options: CommitHigherLodFoldOptions): 
       const leftEvent = leftSeq === undefined ? undefined : events[leftSeq]
       if (leftEvent?.type === 'system/message') {
         // Gravity lands on the adjacent system head: merge all collided sections
-        // into that existing position first, then collapse the card range.
+        // into that existing position and collapse the card range in one host batch.
+        const groupMaxSeq = Math.max(Number(leftSeq), ...interveningSystemSeqs)
+        const laterMessages = events
+          .filter(event => Number(event.seq) > groupMaxSeq && event.type === 'system/message')
+          .map(systemMessageOf)
         const merged = mergeSystemMessages([
           systemMessageOf(leftEvent),
           ...systemEvents.map(systemMessageOf),
-        ])
-        assertSurfaceAt(session, baseline.baselineNodes, baseline.events.length)
-        const appendedSystem = session.append('system/message', { ...currentEnvelope(events), message: merged }, {
-          surfaceOp: { op: 'replace', startSeq: leftSeq as SessionSeq, endSeq: leftSeq as SessionSeq },
-          sourceEventSeqs: [leftSeq as number, ...interveningSystemSeqs] as SessionSeq[],
-        })
-        mergedSystemSeq = appendedSystem.seq
-        changedStartIndex = leftIndex
-        const afterSystem = [...baseline.baselineNodes]
-        afterSystem[leftIndex] = Number(appendedSystem.seq)
-        assertSurfaceAt(session, afterSystem, baseline.events.length + 1)
+        ], { laterMessages })
         const cardMessage: UserMessage = {
           id: randomUUID() as UserMessage['id'],
           role: 'user',
           content: [{ type: 'text', text: artifact.text }],
           source,
         }
-        const appended = session.append('user/message', cardMessage, {
-          surfaceOp: {
-            op: 'replace',
-            startSeq: baseline.baselineNodes[startIndex] as SessionSeq,
-            endSeq: baseline.baselineNodes[endIndex] as SessionSeq,
-          },
-          sourceEventSeqs: plan.sourceEventSeqs.map(Number) as SessionSeq[],
-        })
-        seq = appended.seq
+        const batch: SessionEventInput[] = [
+          ['system/message', { ...currentEnvelope(events), message: merged }, {
+            surfaceOp: { op: 'replace', startSeq: leftSeq as SessionSeq, endSeq: leftSeq as SessionSeq },
+            sourceEventSeqs: [leftSeq as number, ...interveningSystemSeqs] as SessionSeq[],
+          }],
+          ['user/message', cardMessage, {
+            surfaceOp: {
+              op: 'replace',
+              startSeq: baseline.baselineNodes[startIndex] as SessionSeq,
+              endSeq: baseline.baselineNodes[endIndex] as SessionSeq,
+            },
+            sourceEventSeqs: plan.sourceEventSeqs.map(Number) as SessionSeq[],
+          }],
+        ]
+        assertSurfaceAt(session, baseline.baselineNodes, baseline.events.length)
+        const appended = session.append(batch)
+        if (appended.length !== 2) throw new Error('gravity batch append returned an unexpected event count')
+        mergedSystemSeq = appended[0]!.seq
+        seq = appended[1]!.seq
         message = cardMessage
+        changedStartIndex = leftIndex
       } else {
         // A frozen higher-level card floor is never crossed. Materials coalesce
-        // into one settled system message inserted just left of the new card.
-        const merged = mergeSystemMessages(systemEvents.map(systemMessageOf))
+        // into one settled system message inserted just left of the new card,
+        // then the remaining parent range collapses in the same atomic batch.
+        const groupMaxSeq = Math.max(...interveningSystemSeqs)
+        const laterMessages = events
+          .filter(event => Number(event.seq) > groupMaxSeq && event.type === 'system/message')
+          .map(systemMessageOf)
+        const merged = mergeSystemMessages(systemEvents.map(systemMessageOf), { laterMessages })
         const firstSeq = baseline.baselineNodes[startIndex] as SessionSeq
-        assertSurfaceAt(session, baseline.baselineNodes, baseline.events.length)
-        const appendedSystem = session.append('system/message', { ...currentEnvelope(events), message: merged }, {
-          surfaceOp: { op: 'replace', startSeq: firstSeq, endSeq: firstSeq },
-          sourceEventSeqs: [Number(firstSeq), ...interveningSystemSeqs] as SessionSeq[],
-        })
-        settledSystemSeq = appendedSystem.seq
-        changedStartIndex = startIndex
-        const afterSystem = [...baseline.baselineNodes]
-        afterSystem[startIndex] = Number(appendedSystem.seq)
-        assertSurfaceAt(session, afterSystem, baseline.events.length + 1)
         const remainingStart = baseline.baselineNodes[startIndex + 1]
         if (remainingStart === undefined) {
           throw new FoldConflictError('gravity settlement requires another parent card after its insertion slot')
@@ -671,16 +664,27 @@ export async function commitHigherLodFold(options: CommitHigherLodFoldOptions): 
           content: [{ type: 'text', text: artifact.text }],
           source,
         }
-        const appended = session.append('user/message', cardMessage, {
-          surfaceOp: {
-            op: 'replace',
-            startSeq: remainingStart as SessionSeq,
-            endSeq: baseline.baselineNodes[endIndex] as SessionSeq,
-          },
-          sourceEventSeqs: plan.sourceEventSeqs.map(Number) as SessionSeq[],
-        })
-        seq = appended.seq
+        const batch: SessionEventInput[] = [
+          ['system/message', { ...currentEnvelope(events), message: merged }, {
+            surfaceOp: { op: 'replace', startSeq: firstSeq, endSeq: firstSeq },
+            sourceEventSeqs: [Number(firstSeq), ...interveningSystemSeqs] as SessionSeq[],
+          }],
+          ['user/message', cardMessage, {
+            surfaceOp: {
+              op: 'replace',
+              startSeq: remainingStart as SessionSeq,
+              endSeq: baseline.baselineNodes[endIndex] as SessionSeq,
+            },
+            sourceEventSeqs: plan.sourceEventSeqs.map(Number) as SessionSeq[],
+          }],
+        ]
+        assertSurfaceAt(session, baseline.baselineNodes, baseline.events.length)
+        const appended = session.append(batch)
+        if (appended.length !== 2) throw new Error('gravity batch append returned an unexpected event count')
+        settledSystemSeq = appended[0]!.seq
+        seq = appended[1]!.seq
         message = cardMessage
+        changedStartIndex = startIndex
       }
     }
     return {

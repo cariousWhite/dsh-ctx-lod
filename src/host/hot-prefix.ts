@@ -28,6 +28,43 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+function abortReason(signal: AbortSignal): unknown {
+  return signal.reason ?? new Error('dsh-ctx-lod: operation aborted')
+}
+
+function waitForAbortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(abortReason(signal))
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = (): void => { signal.removeEventListener('abort', onAbort) }
+    const onAbort = (): void => {
+      cleanup()
+      reject(abortReason(signal))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => { cleanup(); resolve(value) },
+      (error: unknown) => { cleanup(); reject(error) },
+    )
+  })
+}
+
+async function nextWithAbort<T>(iterator: AsyncIterator<T>, signal: AbortSignal): Promise<IteratorResult<T>> {
+  if (signal.aborted) throw abortReason(signal)
+  try {
+    return await waitForAbortable(iterator.next(), signal)
+  } catch (error: unknown) {
+    if (signal.aborted) {
+      try {
+        const closing = iterator.return?.()
+        if (closing !== undefined) void Promise.resolve(closing).catch(() => undefined)
+      } catch {
+        // The transport may already have torn down its stream.
+      }
+    }
+    throw error
+  }
+}
+
 function sha256(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex')
 }
@@ -150,10 +187,19 @@ export function replayBoundary(
   events: readonly SessionEvent[],
   endSeq: number,
   projections: readonly SessionMessageProjection[] = [],
+  throughNodeSeq?: number,
 ): BoundaryReplay {
   const prefix = events.slice(0, endSeq + 1)
   const surface = foldSurface(prefix, projections)
-  const nodes = surface.nodes.map(Number)
+  const allNodes = surface.nodes.map(Number)
+  let nodes = allNodes
+  if (throughNodeSeq !== undefined) {
+    const stopIndex = allNodes.indexOf(throughNodeSeq)
+    if (stopIndex < 0) {
+      throw new Error(`boundary prefix has no surface node at seq ${String(throughNodeSeq)}`)
+    }
+    nodes = allNodes.slice(0, stopIndex + 1)
+  }
   const messages: Message[] = []
   for (const seq of nodes) {
     const event = events[seq]
@@ -204,6 +250,8 @@ export interface HotPrefixRunInput {
   readonly llm: Pick<LlmRuntime, 'prepareCall'>
   readonly events: readonly SessionEvent[]
   readonly endSeq: number
+  /** Optional inclusive surface-order stop; the log prefix ends at `endSeq` while only nodes through this target are shown. */
+  readonly throughNodeSeq?: number
   readonly projections?: readonly SessionMessageProjection[]
   readonly prompt: string
   readonly purpose: HotPrefixPurpose
@@ -249,7 +297,7 @@ export async function runHotPrefixSummary(input: HotPrefixRunInput): Promise<Hot
   let boundary: BoundaryReplay
   try {
     signal.throwIfAborted()
-    boundary = replayBoundary(input.events, input.endSeq, input.projections ?? [])
+    boundary = replayBoundary(input.events, input.endSeq, input.projections ?? [], input.throughNodeSeq)
   } catch (error: unknown) {
     if (signal.aborted) throw error
     return {
@@ -275,7 +323,7 @@ export async function runHotPrefixSummary(input: HotPrefixRunInput): Promise<Hot
   let assembler: BlockAssembler | undefined
   try {
     signal.throwIfAborted()
-    prepared = await input.llm.prepareCall(header.config, signal)
+    prepared = await waitForAbortable(input.llm.prepareCall(header.config, signal), signal)
     const fingerprint = prefixFingerprint(header.config, header.tools, boundary.messages)
     const options: GenerateOptions = {
       ...prepared.config,
@@ -286,9 +334,12 @@ export async function runHotPrefixSummary(input: HotPrefixRunInput): Promise<Hot
       signal,
     }
     assembler = new BlockAssembler()
-    for await (const chunk of prepared.stream(options)) {
+    const iterator = prepared.stream(options)[Symbol.asyncIterator]()
+    while (true) {
+      const next = await nextWithAbort(iterator, signal)
+      if (next.done === true) break
       signal.throwIfAborted()
-      assembler.push(chunk)
+      assembler.push(next.value)
     }
     const finish = assembler.finish
     const blocks = finish.kind === 'error' || finish.kind === 'aborted' ? [] : assembler.blocks()

@@ -593,7 +593,10 @@ function buildBlocks(input: BuildBlocksInput): SolverBlock[] {
       const nextSeq = surfaceNodes[endIndex + 1] as number
       const nextEvent = events[nextSeq]
       if (nextEvent === undefined) break
-      if (!RAW_SURFACE_TYPES.has(nextEvent.type) || isReplaceEvent(nextEvent) || ownFoldSourceOf(nextEvent) !== undefined) break
+      if (!RAW_SURFACE_TYPES.has(nextEvent.type)
+        || isReplaceEvent(nextEvent)
+        || ownFoldSourceOf(nextEvent) !== undefined
+        || isEmptyRetryMarker(nextEvent)) break
       if (turnIndex.seqToTurn.get(nextSeq) !== turn) break
       endIndex += 1
     }
@@ -921,9 +924,11 @@ export class Orchestrator {
     // an LLM. Only an actual append forces this one exceptional re-read.
     let repaired = false
     try {
-      repaired = await this.brickSource?.replenishClosedTurns?.(session, initial.events) ?? false
+      repaired = await this.brickSource?.replenishClosedTurns?.(session, initial.events, signal) ?? false
     } catch (error: unknown) {
-      this.logger.warn('dsh-ctx-lod: closed-turn mechanical backfill stopped: ' + errorMessage(error))
+      if (!signal.aborted) {
+        this.logger.warn('dsh-ctx-lod: closed-turn mechanical backfill stopped: ' + errorMessage(error))
+      }
     }
     if (signal.aborted) return
     if (repaired) {
@@ -1061,6 +1066,7 @@ export class Orchestrator {
       : brickViews.map(view => ({
           turnStartSeq: view.record.turnStartSeq,
           turnEndSeq: view.record.turnEndSeq,
+          sourceSpans: normalizeSourceSpans(view.record.sourceSpans),
           cardTokens: calibrator.priceMeasured(view.effectiveCardTokens),
           rawTokens: calibrator.priceMeasured(view.record.rawTokens),
           sourceCardTokens: view.effectiveCardTokens,
@@ -1078,6 +1084,7 @@ export class Orchestrator {
       sessionId: String(session.id),
       mode: 'default',
       blocks: solverBlocks,
+      events,
       nodeTokens,
       baseTokens: state.baseTokens,
       contextWindow,
@@ -1233,6 +1240,7 @@ export class Orchestrator {
         prebuilt: {
           text: segment.text,
           rawTokens: segment.rawTokens,
+          sourceSpans: expectedSpans,
           hasTurnSummary: segment.hasTurnSummary,
           ...(segment.segmentId === undefined ? {} : { segmentId: segment.segmentId }),
           turnStartSeq: segment.turnStartSeq,
@@ -1368,6 +1376,7 @@ export class Orchestrator {
               prebuilt: {
                 text: brick.text,
                 rawTokens: brick.sourceRawTokens,
+                sourceSpans: brick.sourceSpans,
                 hasTurnSummary: brick.hasTurnSummary,
                 ...(brick.cardId === undefined ? {} : { cardId: brick.cardId }),
                 ...(brick.mediaRefs === undefined ? {} : { mediaRefs: brick.mediaRefs }),
@@ -1423,8 +1432,11 @@ export class Orchestrator {
     if (lod0Tokens >= s.rules.lod0ReplaceTokens && decision.actions.length === 0 && !hasPendingBlocking) {
       const findBrick = (block: SolverBlock): SolverLod1Brick | undefined => {
         if (solverBricks === undefined || block.turnStartSeq === undefined || block.turnEndSeq === undefined) return undefined
+        const blockSpans = normalizeSourceSpans(block.sourceSpans)
         return solverBricks.find(brick =>
-          brick.turnStartSeq === block.turnStartSeq && brick.turnEndSeq === block.turnEndSeq)
+          brick.turnStartSeq === block.turnStartSeq
+          && brick.turnEndSeq === block.turnEndSeq
+          && sameSpanLists(normalizeSourceSpans(brick.sourceSpans), blockSpans))
       }
       const detail = {
         sessionId: String(session.id),

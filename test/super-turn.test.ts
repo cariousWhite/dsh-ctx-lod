@@ -322,6 +322,8 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       const finalAssistant = appendAssistantMessage(session, 'FINAL_REPLY_MULTI')
       const turnEnd = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } } as any)
       await summarizer.handleTurnEnd(session, turnEnd)
+      await waitFor(() => fake.calls.length === 3)
+      await waitFor(async () => restoredTurnSummaries(await session.readEvents()).size === 1)
       expect(fake.calls).toHaveLength(3)
       const tailPrompt = (fake.calls[2]?.options?.messages as any[]).at(-1)?.content[0].text as string
       expect(tailPrompt).toContain('前段复盘截止锚点')
@@ -374,6 +376,7 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
     const finalAssistant = appendAssistantMessage(session, 'FINAL_REPLY_LIGHT')
     const turnEnd = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } } as any)
     await summarizer.handleTurnEnd(session, turnEnd)
+    await waitFor(async () => restoredTurnSummaries(await session.readEvents()).size === 1)
     expect(fake.calls).toHaveLength(1)
     const events = await session.readEvents()
     const bricks = restoredLod1Bricks(events)
@@ -450,6 +453,8 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
     const finalAssistant = appendAssistantMessage(session, 'FINAL_REPLY_HEAVY')
     const turnEnd = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } } as any)
     await summarizer.handleTurnEnd(session, turnEnd)
+    await waitFor(() => fake.calls.length === 2)
+    await waitFor(async () => restoredTurnSummaries(await session.readEvents()).size === 1)
     expect(fake.calls).toHaveLength(2)
     const incrementalOptions = fake.calls[1]?.options
     const prompt = (incrementalOptions?.messages as any[])[(incrementalOptions?.messages as any[]).length - 1]
@@ -542,6 +547,63 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
         restoredOrchestrator.dispose()
         restoredSummarizer.dispose()
       }
+    }
+  })
+
+  it('runs super-turn tail closure as a visible cancellable background job without blocking pre-step', async () => {
+    const { session, guard } = await managed('super-closure-nonblocking')
+    const gate = deferred<void>()
+    let tailBegun = false
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* (index) {
+        if (index === 0) {
+          yield* successChunks(SEGMENT_MD)
+          return
+        }
+        tailBegun = true
+        await gate.promise
+        yield* successChunks(TAIL_MD)
+      },
+    })
+    const { summarizer } = await prepareSegment(session, guard, fake)
+    const harness = createHarness(fake, 10_000)
+    summarizer.attach(harness.ctx)
+    try {
+      appendAssistantMessage(session, [reasoningBlock('T'.repeat(1600)), textBlock('TAIL_WORK_AFTER_SEGMENT')])
+      appendAssistantMessage(session, 'FINAL_TAIL_AFTER_SEGMENT')
+      const endEvent = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } } as any)
+      // Model the host bus event that serializes turn/end handlers through eventChains.
+      ;(summarizer as any).scheduleEvent(session, endEvent)
+      await waitFor(() => tailBegun && fake.calls.length === 2)
+      const sessionId = String(session.id)
+      expect(summarizer.listTasks(sessionId)).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          kind: 'turn-summary',
+          key: expect.stringContaining('brick:' + sessionId + ':1:'),
+          status: 'baking',
+        }),
+      ]))
+
+      // A pre-step waiting for the event chain must complete while the tail
+      // generator is deliberately parked on a promise that ignores abort.
+      const preStepCompleted = await Promise.race([
+        summarizer.replenishClosedTurns(session, await session.readEvents()).then(() => true),
+        new Promise<boolean>(resolve => setTimeout(() => resolve(false), 300)),
+      ])
+      expect(preStepCompleted).toBe(true)
+      const state = (summarizer as any).states.get(sessionId)
+      const jobController = state.active.controller as AbortController
+      const tailSignal = (fake.calls[1]?.options as any).signal as AbortSignal
+      expect(jobController.signal.aborted).toBe(false)
+      expect(tailSignal.aborted).toBe(false)
+      ;(summarizer as any).cancelSession(sessionId)
+      expect(jobController.signal.aborted).toBe(true)
+      expect(tailSignal.aborted).toBe(true)
+      expect(summarizer.listTasks(sessionId)).toEqual([])
+    } finally {
+      gate.resolve()
+      summarizer.dispose()
     }
   })
 })

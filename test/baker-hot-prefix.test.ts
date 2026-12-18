@@ -57,6 +57,67 @@ async function hotFixture(id: string): Promise<any> {
 }
 
 describe('Lod2Baker hot-prefix truncation with cache gate', () => {
+  it('keeps every parent in a descending-seq surface batch and cuts only after the rightmost surface parent', async () => {
+    const { session } = createRealSession('baker-hot-prefix-nonmonotonic')
+    const guard = new SessionGuard({ configHash: 'cfg', logger: { warn() {} } })
+    guard.noteSessionCreated(session)
+    expect(await guard.classify(session)).toBe('managed')
+    for (let turn = 1; turn <= 3; turn += 1) {
+      session.append('turn/start', { turn } as any)
+      appendUserMessage(session, 'NONMONOTONIC_TURN_' + String(turn) + '_QUESTION ' + 'q'.repeat(300))
+      if (turn === 1) {
+        session.append('request/header', {
+          header: {
+            config: { provider: 'main-provider', model: 'main-model' },
+            tools: [TOOL],
+          },
+          reason: 'initial',
+        } as any)
+      }
+      appendAssistantMessage(session, [textBlock('NONMONOTONIC_TURN_' + String(turn) + '_ANSWER ' + 'a'.repeat(300))])
+      session.append('turn/end', { turn, reason: { kind: 'completed' } } as any)
+    }
+    // Fold Turn 2 first, then Turn 1. The later Turn-1 replacement is inserted
+    // at the left of the surface, so numeric seq order is [larger, smaller].
+    const turn2Fold = await commitLod1Fold({ session, startIndex: 2, endIndex: 3, configHash: 'cfg' })
+    const turn1Fold = await commitLod1Fold({ session, startIndex: 0, endIndex: 1, configHash: 'cfg' })
+    const p1 = Number(turn1Fold.seq)
+    const p2 = Number(turn2Fold.seq)
+    expect(p1).toBeGreaterThan(p2)
+    const surface = session.surface.nodes.map(Number)
+    expect(surface.slice(0, 2)).toEqual([p1, p2])
+    expect(surface.length).toBe(4)
+
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: successPlan(markdownAnswer('Non-monotonic parents were both present in the cached prefix.')),
+    })
+    const baker = new Lod2Baker({ llm: fake }, {
+      logger: quietLogger(), maxRetries: 0, retryBaseDelayMs: 1, retryMaxDelayMs: 2,
+    })
+    try {
+      const request = makePrebakeRequest(session, [turn1Fold, turn2Fold], { parentFoldSeqs: [p1, p2] })
+      const artifact = await baker.enqueue(request, {
+        session,
+        lastCachedNodeSeq: p2,
+        modelSelection: { provider: 'main-provider', model: 'main-model' },
+      })
+      expect(artifact?.level).toBe(2)
+      expect(fake.calls).toHaveLength(1)
+      const messages = (fake.calls[0]?.options as any).messages as Array<{ content: Array<{ text?: string }> }>
+      const serialized = JSON.stringify(messages)
+      const textBlocks = messages.flatMap(message => message.content.map(block => block.text ?? ''))
+      expect(textBlocks).toContain(turn1Fold.text)
+      expect(textBlocks).toContain(turn2Fold.text)
+      expect(serialized).toContain('NONMONOTONIC_TURN_1')
+      expect(serialized).toContain('NONMONOTONIC_TURN_2')
+      expect(serialized).not.toContain('NONMONOTONIC_TURN_3')
+      expect(messages[messages.length - 2]?.content[0]?.text).toBe(turn2Fold.text)
+    } finally {
+      baker.dispose()
+    }
+  })
+
   it('reuses the original main request/header/tools and truncates at the last cached target card', async () => {
     const fixture = await hotFixture('baker-hot-prefix')
     const fake = createFakeLlm({

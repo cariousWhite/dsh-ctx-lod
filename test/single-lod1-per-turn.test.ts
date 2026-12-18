@@ -4,7 +4,8 @@ import type { Session } from '@deepseek-ai/dsh-session'
 import { SessionGuard } from '../src/host/guard.js'
 import { Orchestrator } from '../src/host/orchestrator.js'
 import { TurnSummarizer } from '../src/host/turn-summarizer.js'
-import { executeRecall, readFoldCoverage } from '../src/host/recall.js'
+import { executeRecall, readFoldCoverage, RECALL_OUTPUT_SCHEMA } from '../src/host/recall.js'
+import { validateJsonSchemaValue } from '@deepseek-ai/dsh-tools'
 import { restoredLod1Bricks, restoredTurnSegments } from '../src/core/turn-summary.js'
 import { normalizeSourceSpans, ownFoldSourceOf } from '../src/core/spans.js'
 import { rawEventText } from '../src/core/lod1.js'
@@ -195,6 +196,8 @@ describe('one formal LOD1 per closed turn (interim ctxlod-segment final merger)'
         level: 'lod1',
         stage: 'in-turn-segment',
       })
+      expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, coveredRecall)).toEqual([])
+      expect((coveredRecall as any).folded.stage).toBe('in-turn-segment')
       const segmentRecall = await executeRecall(session, { seq: String((segment1Event as any).seq) })
       expect(segmentRecall.text).toContain('[ctxlod-card | level=lod1 | cardId=S1-1 | seq=' + String((segment1Event as any).seq))
       expect(segmentRecall.text).toContain('stage=in-turn-segment')
@@ -229,6 +232,9 @@ describe('one formal LOD1 per closed turn (interim ctxlod-segment final merger)'
       const finalAssistant = appendAssistantMessage(session, 'FINAL_REPLY_MARKER ' + han(90_000))
       const turnEnd1 = session.append('turn/end', { turn: 1, reason: { kind: 'completed' } } as any)
       await summarizer.handleTurnEnd(session, turnEnd1)
+      await waitFor(async () =>
+        restoredLod1Bricks(await session.readEvents()).some(item =>
+          item.turnSummaryStatus === 'ready' && item.summaryEmbedded === true))
       expect(fake.calls).toHaveLength(3)
       const afterTurn1 = await session.readEvents()
       const turn1Bricks = restoredLod1Bricks(afterTurn1)
@@ -397,6 +403,68 @@ describe('one formal LOD1 per closed turn (interim ctxlod-segment final merger)'
       expect(payload.blocks[0].range[0]).toBe(0)
     } finally {
       orchestrator.dispose()
+    }
+  })
+
+  it('folds interim segments inside a power-loss turn closed implicitly by the next turn/start', async () => {
+    const { session, guard } = await managed('implicit-super-turn-absorption')
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* () {
+        for (const chunk of successChunks('## 阶段复盘\nIMPLICIT_SUPER_SEGMENT_MARKDOWN')) yield chunk
+      },
+    })
+    const harness = createHarness(fake)
+    const summarizer = new TurnSummarizer({ llm: fake as any }, {
+      guard,
+      configHash: 'cfg',
+      logger: harness.ctx.logger,
+      thresholdTokens: 50_000,
+      lod0PrebakeTokens: 150_000,
+      maxRetries: 0,
+    })
+    const orchestrator = new Orchestrator(harness.ctx, {
+      configHash: 'cfg',
+      guard,
+      logger: harness.ctx.logger,
+      brickSource: summarizer,
+      solverRules: {
+        lod0PrebakeTokens: 150_000,
+        lod0ReplaceTokens: 200_000,
+        lod1PrebakeTokens: 1_000_000,
+        lod1ReplaceTokens: 2_000_000,
+        lod2PlusPrebakeTokens: 1_000_000,
+        lod2PlusReplaceTokens: 2_000_000,
+      },
+    })
+    orchestrator.attach(harness.ctx)
+    try {
+      session.append('turn/start', { turn: 1 } as any)
+      appendUserMessage(session, 'IMPLICIT_TURN_QUESTION')
+      appendHeader(session)
+      const step = appendStep(session, 1, 1, han(180_000), 'IMPLICIT_STEP_WORK')
+      await summarizer.handleStepEnd(session, (await session.readEvents())[Number(step.endSeq)] as any)
+      await waitFor(async () => restoredTurnSegments(await session.readEvents()).some(seg => seg.status === 'ready'))
+
+      // Push the open turn over M0 so the ready interim card is applied at pre-step.
+      appendAssistantMessage(session, [reasoningBlock(han(30_000)), textBlock('OPEN_TAIL_BEFORE_CLOSURE')])
+      await harness.preStep(session)
+      expect(session.deriveMessages().some(message => JSON.stringify(message).includes('ctxlod-segment'))).toBe(true)
+
+      // A large final reply and a later turn/start close Turn 1 WITHOUT a turn/end event.
+      appendAssistantMessage(session, [reasoningBlock(han(200_000)), textBlock('IMPLICIT_FINAL_WORK')])
+      const nextTurn = session.append('turn/start', { turn: 2 } as any)
+      expect(nextTurn.seq).toBeGreaterThan(Number(step.endSeq))
+      await harness.preStep(session)
+
+      const events = await session.readEvents()
+      const formal = events.filter(event => ownFoldSourceOf(event)?.kind === 'ctxlod-lod1')
+      expect(formal).toHaveLength(1)
+      expect(ownFoldSourceOf(formal[0])?.cardId).toBe('L1-1')
+      expect(JSON.stringify(formal[0]?.data)).toContain('IMPLICIT_STEP_WORK')
+    } finally {
+      orchestrator.dispose()
+      summarizer.dispose()
     }
   })
 })

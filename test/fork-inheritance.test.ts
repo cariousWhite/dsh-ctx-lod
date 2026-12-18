@@ -1,13 +1,15 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { estimateTokens } from '../src/core/tokens.js'
-import { restoredLod1Bricks, restoredTurnSummaries } from '../src/core/turn-summary.js'
+import { restoredLod1Bricks, restoredTurnSummaries, sha256Text } from '../src/core/turn-summary.js'
+import { hashLodArtifactText } from '../src/core/lod2.js'
 import { SessionGuard } from '../src/host/guard.js'
 import { TurnSummarizer } from '../src/host/turn-summarizer.js'
 import { Orchestrator } from '../src/host/orchestrator.js'
 import { executeRecall } from '../src/host/recall.js'
 import { ownFoldSourceOf } from '../src/core/spans.js'
 import { Lod2Baker, restoredLodArtifacts } from '../src/host/baker.js'
+import { inheritedRecordFromEvent } from '../src/host/fork-inheritance.js'
 import {
   appendAssistantMessage, appendUserMessage, createRealSession, reasoningBlock, restoreRealSession, textBlock,
 } from './fixtures.js'
@@ -116,6 +118,66 @@ async function managedParent(id: string): Promise<{ session: Session; guard: Ses
 }
 
 describe('zero-rebake Fork sidecar inheritance', () => {
+  it('drops pre-cut sidecars whose future parent, boundary, or segment endpoint reaches the Fork cut', () => {
+    const artifactText = 'LOD2级归档，id：L2-1\nARTIFACT_FUTURE_PARENT'
+    const artifactData = {
+      schemaVersion: 1,
+      id: 'future-parent-artifact',
+      level: 2,
+      text: artifactText,
+      cardTokens: estimateTokens(artifactText),
+      rawTokens: 1,
+      sourceSpans: [[0, 10]],
+      parentFoldSeqs: [105],
+      contentHash: hashLodArtifactText(artifactText),
+      cardId: 'L2-1',
+      childCardIds: [],
+      descendantRanges: [],
+      mediaRefs: [],
+      skills: [],
+      files: [],
+      directives: [],
+      summary: 'future parent',
+    }
+    const artifactEvent = {
+      seq: 11, ignorable: true, type: 'plugin:ctxlod/artifact', data: artifactData,
+    } as any
+    expect(inheritedRecordFromEvent(artifactEvent, 100)).toBeUndefined()
+    expect(inheritedRecordFromEvent({
+      ...artifactEvent,
+      data: { ...artifactData, parentFoldSeqs: [10] },
+    }, 100)).toBeDefined()
+
+    const segmentText = 'LOD1级阶段归档 SEGMENT_FUTURE_BOUNDARY'
+    const segmentData = {
+      schemaVersion: 1,
+      turnStartSeq: 0,
+      segmentId: 'S1-1',
+      boundarySeq: 105,
+      segmentStartSeq: 11,
+      segmentEndSeq: 105,
+      coveredMinSeq: 12,
+      coveredMaxSeq: 80,
+      text: segmentText,
+      contentHash: sha256Text(segmentText),
+      mechanicalCardTokens: 1,
+      cardTokens: estimateTokens(segmentText),
+      rawTokens: 1,
+      nonBodyTokens: 1,
+      status: 'pending',
+      sourceSpans: [[12, 80]],
+      configHash: 'cfg',
+    }
+    const segmentEvent = {
+      seq: 12, ignorable: true, type: 'plugin:ctxlod/turn-segment', data: segmentData,
+    } as any
+    expect(inheritedRecordFromEvent(segmentEvent, 100)).toBeUndefined()
+    expect(inheritedRecordFromEvent({
+      ...segmentEvent,
+      data: { ...segmentData, boundarySeq: 90, segmentEndSeq: 90 },
+    }, 100)).toBeDefined()
+  })
+
   it('inherits completed pre-cut brick + summary, copies nothing covering the cut, and spends zero extra LLM calls', async () => {
     const { session: parent, guard } = await managedParent('fork-source-completed')
     const end1 = appendCompletedTurn(parent, 1, true, 'TURN1')
