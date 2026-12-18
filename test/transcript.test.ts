@@ -6,6 +6,28 @@ import {
 } from './fixtures.js'
 
 describe('transcript: pure Markdown verbatim bodies and natural labels', () => {
+  it('keeps a read-only-style run_code wrapper as an action when PTC nests message/skill tools', () => {
+    const root = toolCallEvent(0, 'run_code', {
+      description: 'Inspect project files',
+      code: 'await tools.send_message(...); await tools.skill(...)',
+    }, 'root')
+    const events = [
+      root,
+      event(1, 'tool/ptc-dispatch-start', {
+        rootCallId: 'root', subCallId: 'root:ptc:1', name: 'send_message',
+        arguments: { agent: 'worker', message: 'report' },
+      }),
+      event(2, 'tool/ptc-dispatch-start', {
+        rootCallId: 'root', subCallId: 'root:ptc:2', name: 'skill',
+        arguments: { name: 'dsh-doc' },
+      }),
+      toolResultEvent(3, 'root', 'done'),
+    ]
+    const joined = buildTranscript(events as any).lines.join('\n')
+    expect(joined).toContain('- 动作：run_code')
+    expect(joined).not.toContain('- 已读：run_code')
+  })
+
   it('preserves human and assistant text in full including very long bodies', () => {
     const huge = 'X'.repeat(5000)
     const built = buildTranscript([userEvent(0, 'FIRST\n' + huge), assistantEvent(1, 'REPLY\n' + huge + '\nEND')] as any)

@@ -239,6 +239,8 @@ export function imagePlaceholder(image: TranscriptImage): string {
 
 export interface TranscriptOptions {
   readonly mediaRegistry?: MediaRegistry
+  /** Optional pre-processing (e.g. archive dedupe) before role-label safety quoting. */
+  readonly transformText?: (text: string) => string
 }
 
 /**
@@ -371,7 +373,14 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
       emitIndexOps()
     }
     if (lines.length > 0) lines.push('')
-    lines.push(text.length > 0 ? label + '\n' + text : label)
+    // User/assistant prose may quote a transcript label verbatim. Quote such
+    // top-level lookalikes so deterministic recap insertion can still rely on
+    // the renderer-owned labels and never cut through message content.
+    const transformed = options.transformText?.(text) ?? text
+    const safeText = transformed.split('\n').map(line =>
+      /^\s{0,3}\*\*(?:用户|助手回复|操作索引)\*\*[：:]/.test(line) ? '> ' + line : line,
+    ).join('\n')
+    lines.push(safeText.length > 0 ? label + '\n' + safeText : label)
   }
 
   const handleToolCall = (
@@ -390,6 +399,15 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
       : JSON.stringify(rawArguments ?? '')
     const args = parseArgs(argumentsText)
     if (MESSAGE_TOOLS.has(name)) {
+      if (nested && rootCallId !== undefined) {
+        anchors.observeCall({
+          seq,
+          ...(callId === undefined ? {} : { callId }),
+          rootCallId,
+          name,
+          arguments: argumentsText,
+        })
+      }
       if (name === 'subagent' || name === 'subagent_fork') {
         const agentName = argText(args, 'name') ?? argText(args, 'description') ?? 'subagent'
         const prompt = argText(args, 'prompt') ?? argumentsText
@@ -414,6 +432,15 @@ export function buildTranscript(events: readonly SessionEvent[], options: Transc
     }
     metrics.toolArgsTokens += estimateTokens(argumentsText)
     if (name === 'skill') {
+      if (nested && rootCallId !== undefined) {
+        anchors.observeCall({
+          seq,
+          ...(callId === undefined ? {} : { callId }),
+          rootCallId,
+          name,
+          arguments: argumentsText,
+        })
+      }
       const skillName = argText(args, 'name') ?? argText(args, 'skill') ?? 'skill'
       const line = '- 技能调用：' + oneLine(skillName, 80)
       if (nested) {

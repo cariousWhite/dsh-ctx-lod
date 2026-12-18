@@ -298,7 +298,7 @@ const NON_RETRYABLE_LLM_CODES: ReadonlySet<string> = new Set([
   'LOD2_STALE_REQUEST',
 ])
 
-function isRetryable(error: unknown, signal: AbortSignal): boolean {
+export function isRetryable(error: unknown, signal: AbortSignal): boolean {
   if (isAbortError(error, signal)) return false
   if (error instanceof Lod2Error) return error.retryable
   const facts = factsOf(error)
@@ -309,7 +309,7 @@ function isRetryable(error: unknown, signal: AbortSignal): boolean {
   return true
 }
 
-function failureToError(failure: LlmFailure): ErrorWithFacts {
+export function failureToError(failure: LlmFailure): ErrorWithFacts {
   const error = new Error(failure.message) as ErrorWithFacts
   error.name = 'Lod2LlmFailure'
   if (typeof failure.code === 'string') error.code = failure.code
@@ -952,6 +952,7 @@ export class Lod2Baker {
         useHotPrefix = false
       } else {
         if (!result.complete) {
+          if (result.failure !== undefined) throw failureToError(result.failure)
           const code = result.finishKind === 'max-tokens'
             ? 'LOD2_OUTPUT_TRUNCATED'
             : result.toolCallsAttempted.length > 0

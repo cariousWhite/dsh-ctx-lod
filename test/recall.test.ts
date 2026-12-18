@@ -588,6 +588,13 @@ describe('historical LOD cards and short-id drill-down', () => {
     // Give each fake fold its rawTokens (the helper only carries fixed defaults).
     const session = new FakeSession('card-drill-chain', events)
     session.setSurface([6], 1)
+    const listed = await executeRecall(session as any, { list: true })
+    expect(listed.archives).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: 'L3-1', kind: 'committed', onScreen: true }),
+      expect.objectContaining({ id: 'L2-1', kind: 'committed', onScreen: false }),
+      expect.objectContaining({ id: 'L1-1', kind: 'committed', onScreen: false }),
+      expect.objectContaining({ id: 'L1-2', kind: 'committed', onScreen: false }),
+    ]))
 
     const atLod3 = await executeRecall(session as any, { seq: '6' })
     expect(atLod3.text).toContain('[ctxlod-card | level=lod3 | cardId=L3-1 | seq=6 | ownership=live]')
@@ -610,7 +617,7 @@ describe('historical LOD cards and short-id drill-down', () => {
     expect(paged.truncated).toBe(true)
     const childrenOf2 = await executeRecall(session as any, { id: 'L2-1' })
     expect(childrenOf2.events.map(item => item.seq)).toEqual([3, 4])
-    expect(childrenOf2.text).toContain('id=L2-1 | level=2 | onScreen=true')
+    expect(childrenOf2.text).toContain('id=L2-1 | level=2 | onScreen=false')
     expect(childrenOf2.text).toContain('LOD1级归档，id：L1-1')
     expect(childrenOf2.text).toContain('LOD1级归档，id：L1-2')
     expect(childrenOf2.text).not.toContain('ORIGINAL_GAMMA')
@@ -618,7 +625,7 @@ describe('historical LOD cards and short-id drill-down', () => {
     // id=L1-2 returns the raw events covered by its sourceSpans, with real pairing info.
     const rawFromL1 = await executeRecall(session as any, { id: 'L1-2' })
     expect(rawFromL1.events.map(item => item.seq)).toEqual([1, 2])
-    expect(rawFromL1.text).toContain('id=L1-2 | level=1 | onScreen=true')
+    expect(rawFromL1.text).toContain('id=L1-2 | level=1 | onScreen=false')
     expect(rawFromL1.text).toContain('[seq=1 | user/message | folded(seq=6, level=lod3) | source=user]')
     expect(rawFromL1.text).toContain('ORIGINAL_BETA')
     expect(rawFromL1.text).toContain('[seq=2 | user/message | folded(seq=6, level=lod3) | source=user]')

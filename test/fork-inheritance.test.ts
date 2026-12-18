@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import type { Session } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import { estimateTokens } from '../src/core/tokens.js'
-import { restoredLod1Bricks, restoredTurnSummaries, sha256Text } from '../src/core/turn-summary.js'
+import { restoredLod1Bricks, restoredTurnSegments, restoredTurnSummaries, sha256Text } from '../src/core/turn-summary.js'
 import { hashLodArtifactText } from '../src/core/lod2.js'
 import { SessionGuard } from '../src/host/guard.js'
 import { TurnSummarizer } from '../src/host/turn-summarizer.js'
@@ -10,6 +11,7 @@ import { executeRecall } from '../src/host/recall.js'
 import { ownFoldSourceOf } from '../src/core/spans.js'
 import { Lod2Baker, restoredLodArtifacts } from '../src/host/baker.js'
 import { inheritedRecordFromEvent } from '../src/host/fork-inheritance.js'
+import { TURN_SUMMARY_RECORD_TYPE } from '../src/types.js'
 import {
   appendAssistantMessage, appendUserMessage, createRealSession, reasoningBlock, restoreRealSession, textBlock,
 } from './fixtures.js'
@@ -308,6 +310,117 @@ describe('zero-rebake Fork sidecar inheritance', () => {
     } finally {
       gate.resolve()
       summarizer.dispose()
+    }
+  })
+
+  it('subscribes an inherited pending segment to its live parent job instead of marking it failed', async () => {
+    const { session: parent, guard } = await managedParent('fork-source-pending-segment')
+    parent.append('turn/start', { turn: 1 } as any)
+    appendUserMessage(parent, 'SEGMENT_PARENT_QUESTION')
+    parent.append('request/header', {
+      header: { config: { provider: 'test-provider', model: 'test-model' } },
+      reason: 'initial',
+    } as any)
+    parent.append('step/start', { turn: 1, step: 1 } as any)
+    appendAssistantMessage(parent, [reasoningBlock('R'.repeat(20_000)), textBlock('SEGMENT_WORK')])
+    const end = parent.append('step/end', { turn: 1, step: 1 } as any)
+    const prefix = await parent.readEvents()
+    const gate = deferred<void>()
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* () {
+        await gate.promise
+        yield* successChunks('## 复盘\nSHARED_PENDING_SEGMENT_SUMMARY')
+      },
+    })
+    const lookup = {
+      resolveSession: (id: string) => id === String(parent.id) ? parent : undefined,
+      listSessions: () => [parent],
+    }
+    const parentSummarizer = new TurnSummarizer({ llm: fake as any }, {
+      guard, configHash: 'cfg', logger: { warn() {} }, maxRetries: 0,
+      lod0PrebakeTokens: 50, minSegmentRawTokens: 0, getProjections: () => [], forkLookup: lookup,
+    })
+    try {
+      await parentSummarizer.handleStepEnd(parent, prefix[Number(end.seq)] as any)
+      await waitFor(() => fake.calls.length === 1)
+      const inheritedPrefix = await parent.readEvents()
+      const cut = inheritedPrefix.length
+      const child = restoreRealSession('fork-child-pending-segment', inheritedPrefix, true, cut).session
+      expect(await guard.classify(child)).toBe('managed')
+      expect(restoredTurnSegments(await parent.readEvents())[0]?.status).toBe('pending')
+      await parentSummarizer.prepare(child)
+      expect(restoredTurnSegments(await child.readEvents())[0]?.status).toBe('pending')
+      gate.resolve()
+      await waitFor(async () =>
+        restoredTurnSegments(await child.readEvents())[0]?.status === 'ready')
+      expect(restoredTurnSegments(await child.readEvents())[0]?.summaryMarkdown)
+        .toContain('SHARED_PENDING_SEGMENT_SUMMARY')
+      expect(fake.calls).toHaveLength(1)
+    } finally {
+      gate.resolve()
+      parentSummarizer.dispose()
+    }
+  })
+
+  it('refreshes live peer events before the second inheritance pass', async () => {
+    const { session: parent, guard } = await managedParent('fork-source-refresh-peers')
+    const end1 = appendCompletedTurn(parent, 1, false, 'REFRESH_ONE')
+    const end2 = appendCompletedTurn(parent, 2, false, 'REFRESH_TWO')
+    const firstMarkdown = '## 一、概览\nFIRST_PASS_PARENT_SUMMARY'
+    const prefix = await parent.readEvents()
+    const cut = prefix.length
+    const firstStart = Number(prefix.find(event => event.type === 'turn/start')?.seq)
+    appendPluginRecord(parent, TURN_SUMMARY_RECORD_TYPE, {
+      schemaVersion: 1,
+      turnStartSeq: firstStart,
+      turnEndSeq: end1,
+      summaryMarkdown: firstMarkdown,
+      contentHash: sha256Text(firstMarkdown),
+      selfSummaryTokens: estimateTokens(firstMarkdown),
+      nonBodyTokens: 1,
+    })
+    const child = restoreRealSession('fork-child-refresh-peers', prefix, true, cut).session
+    expect(await guard.classify(child)).toBe('managed')
+    const lookup = {
+      resolveSession: (id: string) => id === String(parent.id) ? parent : undefined,
+      listSessions: () => [parent],
+    }
+    let triggered = false
+    const appendRecord = (target: Session, type: any, data: any): number => {
+      const seq = Number(appendPluginRecord(target as any, type, data))
+      if (!triggered) {
+        triggered = true
+        const secondMarkdown = '## 一、概览\nSECOND_PASS_PARENT_SUMMARY'
+        const turnStarts = prefix.filter(event => event.type === 'turn/start')
+        appendPluginRecord(parent, TURN_SUMMARY_RECORD_TYPE, {
+          schemaVersion: 1,
+          turnStartSeq: Number(turnStarts[1]?.seq),
+          turnEndSeq: end2,
+          summaryMarkdown: secondMarkdown,
+          contentHash: sha256Text(secondMarkdown),
+          selfSummaryTokens: estimateTokens(secondMarkdown),
+          nonBodyTokens: 1,
+        })
+      }
+      return seq
+    }
+    const childSummarizer = new TurnSummarizer({ llm: createFakeLlm({
+      efforts: [], plan: successPlan('unused'),
+    }) as any }, {
+      guard, configHash: 'cfg', logger: { warn() {} }, maxRetries: 0, forkLookup: lookup,
+      appendRecord,
+    })
+    try {
+      await childSummarizer.prepare(child)
+      expect(triggered).toBe(true)
+      expect((await parent.readEvents()).some(event => event.type === TURN_SUMMARY_RECORD_TYPE)).toBe(true)
+      const summaries = restoredTurnSummaries(await child.readEvents())
+      expect(summaries.size).toBe(2)
+      expect([...summaries.values()].map(summary => summary.summaryMarkdown).join('\n'))
+        .toContain('SECOND_PASS_PARENT_SUMMARY')
+    } finally {
+      childSummarizer.dispose()
     }
   })
 

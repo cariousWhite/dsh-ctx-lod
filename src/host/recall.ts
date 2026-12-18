@@ -1642,6 +1642,7 @@ async function runSelectedRecall(
 
 function archiveItems(events: readonly SessionEvent[], surfaceNodes: readonly number[]): RecallArchiveItem[] {
   const items: RecallArchiveItem[] = []
+  const surfaceSet = new Set(surfaceNodes.map(Number))
   const turns = turnSpansOf(events)
   const summaries = restoredTurnSummaryEntries(events)
   const bricks = restoredLod1Bricks(events)
@@ -1668,7 +1669,7 @@ function archiveItems(events: readonly SessionEvent[], surfaceNodes: readonly nu
       ?? ('archive@' + String(event.seq))
     if (normalizeCardId(id) !== undefined) committedIds.add(normalizeCardId(id) as string)
     items.push({
-      id, kind: 'committed', level, committed: true, onScreen: true,
+      id, kind: 'committed', level, committed: true, onScreen: surfaceSet.has(Number(event.seq)),
       ...(turnSpan === undefined ? {} : { turn: turnSpan.turn }),
       seqStart, seqEnd, sourceSpans: spans, summaryStatus, eventSeq: Number(event.seq),
     })
@@ -1917,10 +1918,12 @@ async function executeBackgroundArtifactRecall(
 
 async function executeArchiveRecall(session: Session, rawArgs: RecallArgs, cardId: string): Promise<RecallResult> {
   const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
-  const target = findArchiveById(events, cardId, new Set([...session.surface.nodes].map(Number)))
+  const surfaceSet = new Set([...session.surface.nodes].map(Number))
+  const target = findArchiveById(events, cardId, surfaceSet)
   if (target === undefined) throw new ToolArgsError(['archive id ' + cardId + ' was not found in this session'])
   const level = lodLevelOfKind(target.source.kind)
   if (level === undefined) throw new ToolArgsError(['archive id ' + cardId + ' has no valid LOD level'])
+  const onScreen = surfaceSet.has(target.seq)
   if (level === 1) {
     const spans = normalizeSourceSpans(target.source.sourceSpans)
     const seqs: number[] = []
@@ -1943,7 +1946,7 @@ async function executeArchiveRecall(session: Session, rawArgs: RecallArgs, cardI
     }
     return runSelectedRecall(session, seqs, rawArgs, {
       allowOffsetFirst: true,
-      leadingNote: '[ctxlod archive | id=' + cardId + ' | level=1 | onScreen=true]\n' + (hint ?? ''),
+      leadingNote: '[ctxlod archive | id=' + cardId + ' | level=1 | onScreen=' + String(onScreen) + ']\n' + (hint ?? ''),
     })
   }
   const childSeqs: number[] = []
@@ -1957,7 +1960,7 @@ async function executeArchiveRecall(session: Session, rawArgs: RecallArgs, cardI
   }
   return runSelectedRecall(session, childSeqs, rawArgs, {
     allowOffsetFirst: true,
-    leadingNote: '[ctxlod archive | id=' + cardId + ' | level=' + String(level) + ' | onScreen=true]\n',
+    leadingNote: '[ctxlod archive | id=' + cardId + ' | level=' + String(level) + ' | onScreen=' + String(onScreen) + ']\n',
   })
 }
 

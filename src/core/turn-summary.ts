@@ -19,6 +19,7 @@ import {
 } from '../types.js'
 import { normalizeSourceSpans } from './spans.js'
 import { estimateTokens } from './tokens.js'
+import { escapeNestedArchiveBoundaries } from './archive-boundaries.js'
 import { stripSubagentSettlement } from './transcript.js'
 import { parseToolArgs, signatureOf } from './tools-anchor.js'
 import { readTemplate, renderTemplate } from './text-templates.js'
@@ -401,9 +402,9 @@ export function validateTurnSummaryMarkdown(raw: unknown): string | undefined {
 }
 
 export function escapeTurnSummaryText(text: string): string {
-  return text
+  return escapeNestedArchiveBoundaries(text
     .replace(/<(\/?)(lod[1-9]\d*)([^>]*)>/gi, '&lt;$1$2$3&gt;')
-    .replace(/<(\/?)(turn-summary)([^>]*)>/gi, '&lt;$1$2$3&gt;')
+    .replace(/<(\/?)(turn-summary)([^>]*)>/gi, '&lt;$1$2$3&gt;'))
 }
 
 /**

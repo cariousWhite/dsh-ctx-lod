@@ -16,6 +16,8 @@ import { normalizeSourceSpans, ownFoldSourceOf, planFoldSpan, surfaceNodeBelongs
 import { indexTurns, lod1CardIdForTurn, turnOpenAt } from '../core/turn-index.js'
 import { rawEventText, renderLod1Card } from '../core/lod1.js'
 import { estimateTokens } from '../core/tokens.js'
+import type { TokenCalibrator } from '../core/token-calibrator.js'
+import { PERIODIC_REMINDER_KINDS } from '../core/transcript.js'
 import {
   DEFAULT_NON_BODY_SUMMARY_THRESHOLD,
   attachTurnSummaryToLod1Text,
@@ -47,7 +49,7 @@ import {
   type TurnSummaryStatus,
   type TurnSummaryUsageRecord,
 } from '../types.js'
-import { backoffDelayMs, waitForRetry } from './baker.js'
+import { backoffDelayMs, failureToError, isRetryable, waitForRetry } from './baker.js'
 import { safeAppendLodRecord, type AppendRecord, type GuardLogger, type SessionGuard } from './guard.js'
 import { runHotPrefixSummary } from './hot-prefix.js'
 import { DEFAULT_SOLVER_RULES } from '../core/solver.js'
@@ -92,6 +94,8 @@ export interface TurnSummarizerOptions {
   readonly configHash: string
   readonly logger?: GuardLogger
   readonly getProjections?: () => readonly SessionMessageProjection[]
+  /** Current route calibration shared with the orchestrator's P0 accounting. */
+  readonly getCalibrator?: (session: Session) => Pick<TokenCalibrator, 'priceText'> | undefined
   readonly thresholdTokens?: number
   /** LOD0 original-text pre-bake line (default 150_000) used by step/end segment detection. */
   readonly lod0PrebakeTokens?: number
@@ -284,6 +288,11 @@ function findTurnUserSeq(events: readonly SessionEvent[], startSeq: number, endS
     const event = events[seq]
     if (event?.type !== 'user/message') continue
     if (ownFoldSourceOf(event) !== undefined) continue
+    const data = event.data as unknown
+    const source = isRecord(data) && isRecord(data.source) ? data.source : undefined
+    const kind = typeof source?.kind === 'string' ? source.kind : undefined
+    // Host reminders and classified notices are not the human's question.
+    if (kind !== undefined && (kind !== 'user' || PERIODIC_REMINDER_KINDS.has(kind))) continue
     return seq
   }
   return undefined
@@ -316,6 +325,7 @@ function countOpenTurnUnfoldedRawTokens(
   events: readonly SessionEvent[],
   surfaceNodes: readonly number[],
   turnStartSeq: number,
+  priceText: (text: string) => number = estimateTokens,
 ): number {
   let tokens = 0
   for (const seq of surfaceNodes) {
@@ -324,7 +334,7 @@ function countOpenTurnUnfoldedRawTokens(
     if (event === undefined) continue
     // Interim segment cards are already folded; only unfolded raw nodes count.
     if (ownFoldSourceOf(event) !== undefined) continue
-    tokens += estimateTokens(rawEventText(event))
+    tokens += priceText(rawEventText(event))
   }
   return tokens
 }
@@ -371,6 +381,7 @@ export class TurnSummarizer implements Lod1BrickSource {
   private readonly configHash: string
   private readonly logger: GuardLogger
   private readonly getProjections: (() => readonly SessionMessageProjection[]) | undefined
+  private readonly getCalibrator: ((session: Session) => Pick<TokenCalibrator, 'priceText'> | undefined) | undefined
   private readonly thresholdTokens: number
   private readonly lod0PrebakeTokens: number
   private readonly minSegmentRawTokens: number
@@ -400,6 +411,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     this.configHash = options.configHash
     this.logger = options.logger ?? console
     this.getProjections = options.getProjections
+    this.getCalibrator = options.getCalibrator
     this.thresholdTokens = options.thresholdTokens ?? DEFAULT_NON_BODY_SUMMARY_THRESHOLD
     this.lod0PrebakeTokens = options.lod0PrebakeTokens ?? DEFAULT_SOLVER_RULES.lod0PrebakeTokens
     this.minSegmentRawTokens = options.minSegmentRawTokens ?? DEFAULT_MIN_SEGMENT_RAW_TOKENS
@@ -493,13 +505,27 @@ export class TurnSummarizer implements Lod1BrickSource {
     const ids = peers.map(peer => peer.id).filter(peerId => peerId !== id)
     this.forkPeerIds.set(id, ids)
     const state = this.stateOf(id)
-    this.mergePersisted(state, events)
+    // Pending inherited segments must first get a chance to subscribe to the
+    // live parent worker. Only an orphan with no live owner is invalidated.
+    this.mergePersisted(state, events, true)
     await this.ensureParentFactoryJobs(peers)
     if (this.disposed) return
     // A fast parent job may finish while we are awaiting the ensure pass. Pick
     // up any newly persisted pre-cut sidecars before attaching followers.
     const beforeFollow = await session.readEvents()
-    const lateAppended = await inheritForkLodRecords(session, beforeFollow, peers, this.appendRecord)
+    const refreshedPeers: ForkPeer[] = []
+    for (const peer of peers) {
+      if (peer.session === undefined) {
+        refreshedPeers.push(peer)
+        continue
+      }
+      try {
+        refreshedPeers.push({ ...peer, events: await peer.session.readEvents() })
+      } catch {
+        refreshedPeers.push(peer)
+      }
+    }
+    const lateAppended = await inheritForkLodRecords(session, beforeFollow, refreshedPeers, this.appendRecord)
     if (this.disposed) return
     if (lateAppended > 0) this.mergePersisted(state, await session.readEvents())
     for (const brick of state.bricks.values()) {
@@ -508,7 +534,10 @@ export class TurnSummarizer implements Lod1BrickSource {
     }
     for (const segment of state.segments.values()) {
       if (segment.record.status !== 'pending') continue
-      this.followParentSegmentJob(state, session, segment)
+      if (!this.followParentSegmentJob(state, session, segment)) {
+        // No live parent worker owns this orphaned pending marker.
+        segment.record = { ...segment.record, status: 'failed' }
+      }
     }
   }
 
@@ -618,7 +647,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     try { return this.getProjections?.() ?? [] } catch { return [] }
   }
 
-  private mergePersisted(state: FactoryState, events: readonly SessionEvent[]): void {
+  private mergePersisted(state: FactoryState, events: readonly SessionEvent[], preservePending = false): void {
     const summaries = restoredTurnSummaries(events)
     for (const record of restoredLod1Bricks(events)) {
       const key = turnKey(record.turnStartSeq, record.turnEndSeq)
@@ -656,7 +685,7 @@ export class TurnSummarizer implements Lod1BrickSource {
         // disk. A pending segment is therefore a dead lock from a prior
         // process: invalidate it. An open super-turn may create a fresh
         // segment on its next step/end; closed turns are covered by backfill.
-        const cleaned = record.status === 'pending'
+        const cleaned = record.status === 'pending' && !preservePending
           ? { ...record, status: 'failed' as const }
           : record
         state.segments.set(key, { record: cleaned })
@@ -801,9 +830,11 @@ export class TurnSummarizer implements Lod1BrickSource {
     const surfaceNodes = turnSurfaceNodes(events, surface.nodes.map(Number), open.startSeq)
     const userSeq = findTurnUserSeq(events, open.startSeq, endSeq)
     if (userSeq === undefined) return
+    const calibrator = this.getCalibrator?.(session)
+    const priceText = calibrator === undefined ? estimateTokens : (text: string): number => calibrator.priceText(text)
     // Rule B: only this open turn's own unfolded raw volume may trigger an
     // interim segment. Older closed turns never lend their tokens here.
-    if (countOpenTurnUnfoldedRawTokens(events, surfaceNodes, open.startSeq) < this.lod0PrebakeTokens) return
+    if (countOpenTurnUnfoldedRawTokens(events, surfaceNodes, open.startSeq, priceText) < this.lod0PrebakeTokens) return
     const segments = this.segmentsForTurn(state, open.startSeq).filter(segment => segment.record.status !== 'failed')
     const latest = segments[segments.length - 1]
     if (latest !== undefined) {
@@ -828,7 +859,7 @@ export class TurnSummarizer implements Lod1BrickSource {
       const nodeSeq = surfaceNodes[index] as number
       const nodeEvent = events[nodeSeq]
       if (nodeEvent === undefined || ownFoldSourceOf(nodeEvent) !== undefined) continue
-      candidateRawTokens += estimateTokens(rawEventText(nodeEvent))
+      candidateRawTokens += priceText(rawEventText(nodeEvent))
     }
     // A tiny leftover after the previous segment is never sliced again.
     if (candidateRawTokens < this.minSegmentRawTokens) return
@@ -1418,7 +1449,8 @@ export class TurnSummarizer implements Lod1BrickSource {
         if (this.disposed || state.cancelled || signal.aborted) return
         const message = errorMessage(error)
         job.lastError = message
-        if (job.attempts >= maxAttempts) {
+        const retryable = isRetryable(error, signal)
+        if (!retryable || job.attempts >= maxAttempts) {
           job.phase = 'failed'
           state.failed.set(job.key, job)
           if (job.kind === 'brick') {
@@ -1445,7 +1477,10 @@ export class TurnSummarizer implements Lod1BrickSource {
           return
         }
         job.phase = 'cooling-down'
-        const delay = backoffDelayMs(job.attempts, this.retryBaseDelayMs, this.retryMaxDelayMs)
+        const providerRetryAfterMs = typeof (error as { providerRetryAfterMs?: unknown } | null)?.providerRetryAfterMs === 'number'
+          ? (error as { providerRetryAfterMs: number }).providerRetryAfterMs
+          : undefined
+        const delay = backoffDelayMs(job.attempts, this.retryBaseDelayMs, this.retryMaxDelayMs, providerRetryAfterMs)
         try {
           await this.wait(delay, signal)
         } catch {
@@ -1476,7 +1511,10 @@ export class TurnSummarizer implements Lod1BrickSource {
       now: this.now,
     })
     if (signal.aborted) throw signal.reason ?? new Error('turn summary aborted')
-    if (!result.complete) throw new Error(result.error ?? 'turn summary returned incomplete output')
+    if (!result.complete) {
+      if (result.failure !== undefined) throw failureToError(result.failure)
+      throw new Error(result.error ?? 'turn summary returned incomplete output')
+    }
     const markdown = validateTurnSummaryMarkdown(result.summaryMarkdown)
     if (markdown === undefined) throw new Error('turn summary returned empty Markdown')
     const usage = usageRecordOf(result.usage)
@@ -1534,7 +1572,10 @@ export class TurnSummarizer implements Lod1BrickSource {
       now: this.now,
     })
     if (signal.aborted) throw signal.reason ?? new Error('turn segment summary aborted')
-    if (!result.complete) throw new Error(result.error ?? 'turn segment summary returned incomplete output')
+    if (!result.complete) {
+      if (result.failure !== undefined) throw failureToError(result.failure)
+      throw new Error(result.error ?? 'turn segment summary returned incomplete output')
+    }
     const markdown = validateTurnSummaryMarkdown(result.summaryMarkdown)
     if (markdown === undefined) throw new Error('turn segment summary returned empty Markdown')
     const usage = usageRecordOf(result.usage)

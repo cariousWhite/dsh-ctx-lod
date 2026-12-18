@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import type { ToolSchema } from '@deepseek-ai/dsh-llm'
+import type { StreamChunk, ToolSchema } from '@deepseek-ai/dsh-llm'
 import { SessionGuard } from '../src/host/guard.js'
 import { Lod2Baker } from '../src/host/baker.js'
 import { commitLod1Fold } from '../src/host/commit.js'
@@ -57,6 +57,75 @@ async function hotFixture(id: string): Promise<any> {
 }
 
 describe('Lod2Baker hot-prefix truncation with cache gate', () => {
+  it.each(['AUTH', 'ACCOUNT_QUOTA'])('does not retry a hot-prefix %s failure', async (code) => {
+    const fixture = await hotFixture('baker-hot-nonretry-' + code)
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* (): AsyncIterable<StreamChunk> {
+        yield {
+          type: 'finish',
+          reason: { kind: 'error', failure: { message: 'terminal failure', code } },
+        } as StreamChunk
+      },
+    })
+    const waits: number[] = []
+    const baker = new Lod2Baker({ llm: fake }, {
+      logger: quietLogger(), maxRetries: 2, retryBaseDelayMs: 10, retryMaxDelayMs: 100,
+      wait: async (delay) => { waits.push(delay) },
+    })
+    try {
+      const artifact = await baker.enqueue(makePrebakeRequest(fixture.session, fixture.folds), {
+        session: fixture.session,
+        modelSelection: { provider: 'main-provider', model: 'main-model' },
+        lastCachedNodeSeq: Number(fixture.folds[1].seq),
+      })
+      expect(artifact).toBeUndefined()
+      expect(fake.calls).toHaveLength(1)
+      expect(waits).toEqual([])
+    } finally {
+      baker.dispose()
+    }
+  })
+
+  it('passes a hot-prefix 429 providerRetryAfterMs into retry backoff', async () => {
+    const fixture = await hotFixture('baker-hot-retry-after')
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* (index: number): AsyncIterable<StreamChunk> {
+        if (index === 0) {
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: {
+                message: 'rate limited', code: 'RATE_LIMIT', status: 429, providerRetryAfterMs: 150,
+              },
+            },
+          } as StreamChunk
+          return
+        }
+        yield* successPlan(markdownAnswer('Recovered after hot-prefix rate limit.'))(index)
+      },
+    })
+    const waits: number[] = []
+    const baker = new Lod2Baker({ llm: fake }, {
+      logger: quietLogger(), maxRetries: 1, retryBaseDelayMs: 10, retryMaxDelayMs: 1_000,
+      wait: async (delay) => { waits.push(delay) },
+    })
+    try {
+      const artifact = await baker.enqueue(makePrebakeRequest(fixture.session, fixture.folds), {
+        session: fixture.session,
+        modelSelection: { provider: 'main-provider', model: 'main-model' },
+        lastCachedNodeSeq: Number(fixture.folds[1].seq),
+      })
+      expect(artifact?.level).toBe(2)
+      expect(fake.calls).toHaveLength(2)
+      expect(waits).toEqual([150])
+    } finally {
+      baker.dispose()
+    }
+  })
+
   it('keeps every parent in a descending-seq surface batch and cuts only after the rightmost surface parent', async () => {
     const { session } = createRealSession('baker-hot-prefix-nonmonotonic')
     const guard = new SessionGuard({ configHash: 'cfg', logger: { warn() {} } })

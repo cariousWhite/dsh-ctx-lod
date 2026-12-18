@@ -9,6 +9,7 @@ import { BlockAssembler, callConfigEquals } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions,
   LlmCallConfig,
+  LlmFailure,
   LlmRuntime,
   Message,
   RequestMessage,
@@ -272,6 +273,8 @@ export interface HotPrefixRunResult {
     readonly maxTokens?: number
   }
   readonly finishKind: string
+  /** Structured provider failure, when the LLM stream finished with an error. */
+  readonly failure?: LlmFailure
   readonly durationMs: number
   readonly prefixFingerprint?: string
   readonly requestHeaderSeq?: number
@@ -368,6 +371,9 @@ export async function runHotPrefixSummary(input: HotPrefixRunInput): Promise<Hot
       error = 'model returned no visible Markdown summary'
     }
     const complete = error === undefined && finish.kind === 'stop'
+    const failure = finish.kind === 'error' || finish.kind === 'aborted'
+      ? finish.failure
+      : undefined
     return {
       ok: complete,
       complete,
@@ -376,6 +382,7 @@ export async function runHotPrefixSummary(input: HotPrefixRunInput): Promise<Hot
       ...(assembler.usage === undefined ? {} : { usage: assembler.usage }),
       route: routeOf(prepared.config),
       finishKind: finish.kind,
+      ...(failure === undefined ? {} : { failure }),
       durationMs: Math.max(0, now() - startedAt),
       prefixFingerprint: fingerprint,
       requestHeaderSeq: header.seq,
@@ -386,6 +393,18 @@ export async function runHotPrefixSummary(input: HotPrefixRunInput): Promise<Hot
     }
   } catch (error: unknown) {
     if (signal.aborted) throw error
+    const nested = isRecord(error) && isRecord(error.failure) ? error.failure : error
+    const failure = isRecord(nested)
+      && typeof nested.message === 'string' && typeof nested.code === 'string'
+      ? {
+          message: nested.message,
+          code: nested.code,
+          ...(typeof nested.status === 'number' ? { status: nested.status } : {}),
+          ...(typeof nested.providerRetryAfterMs === 'number'
+            ? { providerRetryAfterMs: nested.providerRetryAfterMs }
+            : {}),
+        } satisfies LlmFailure
+      : undefined
     return {
       ok: false,
       complete: false,
@@ -393,6 +412,7 @@ export async function runHotPrefixSummary(input: HotPrefixRunInput): Promise<Hot
       ...(assembler?.usage === undefined ? {} : { usage: assembler.usage }),
       ...(prepared === undefined ? {} : { route: routeOf(prepared.config) }),
       finishKind: 'thrown',
+      ...(failure === undefined ? {} : { failure }),
       durationMs: Math.max(0, now() - startedAt),
       toolCallsAttempted: [],
     }

@@ -403,7 +403,8 @@ export class SessionGuard {
     }
 
     // A new session gets its durable marker before any later restart can see it
-    // as an unmarked old session. Failure degrades to in-memory management only.
+    // as an unmarked old session. If the marker cannot be persisted, fail closed:
+    // folding now would create hidden cards that a restart treats as legacy.
     try {
       const record: CtxlodStateRecord = {
         schemaVersion: 1,
@@ -415,6 +416,8 @@ export class SessionGuard {
     } catch (error: unknown) {
       if (inactive()) return 'unknown'
       this.logger.warn(`dsh-ctx-lod: could not persist state marker for session ${id}: ${error instanceof Error ? error.message : String(error)}`)
+      this.classes.set(id, 'legacy')
+      return 'legacy'
     }
     if (inactive()) return 'unknown'
     this.classes.set(id, 'managed')

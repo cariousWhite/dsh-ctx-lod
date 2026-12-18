@@ -35,6 +35,7 @@ import {
   selectTurnSummaryForRange,
   validateTurnSummaryMarkdown,
 } from './turn-summary.js'
+import { escapeNestedArchiveBoundaries } from './archive-boundaries.js'
 
 const LOD2_SUMMARY_TEMPLATE = readTemplate('prompts/lod2-summary.md')
 const LOD2_COLD_DATA_TEMPLATE = readTemplate('prompts/lod2-slots/cold-data.md')
@@ -100,6 +101,8 @@ export interface Lod2Parent {
   readonly seq: number
   readonly level: number
   readonly text: string
+  /** Tokens of the frozen on-surface card, excluding a late non-surface summary. */
+  readonly surfaceCardTokens?: number
   readonly sourceSpans: readonly (readonly [number, number])[]
   readonly rawTokens?: number
   readonly cardId?: string
@@ -321,6 +324,9 @@ function validateParents(
     if (parent.rawTokens !== undefined && !finiteNonNegative(parent.rawTokens)) {
       throw new Lod2InputError('parent fold ' + String(parent.seq) + ' has invalid rawTokens')
     }
+    if (parent.surfaceCardTokens !== undefined && !finiteNonNegative(parent.surfaceCardTokens)) {
+      throw new Lod2InputError('parent fold ' + String(parent.seq) + ' has invalid surfaceCardTokens')
+    }
     const cardId = normalizeCardId(parent.cardId)
     if (cardId === undefined) {
       throw new Lod2InputError('parent fold ' + String(parent.seq) + ' has no valid structured cardId')
@@ -329,6 +335,7 @@ function validateParents(
       seq: parent.seq,
       level: parent.level,
       text: parent.text,
+      ...(parent.surfaceCardTokens === undefined ? {} : { surfaceCardTokens: parent.surfaceCardTokens }),
       sourceSpans: spans,
       cardId,
       ...(parent.rawTokens === undefined ? {} : { rawTokens: parent.rawTokens }),
@@ -513,6 +520,10 @@ export function collectLod2Parents(
       throw new Lod2InputError('parent fold seq ' + String(seq) + ' has no structured cardId')
     }
     let text = eventUserText(event)
+    // This is the actual frozen card cost the solver sees. A late sidecar
+    // summary is not on the surface yet, so it must not raise the 85% gate:
+    // doing so could accept a card the solver then rejects forever.
+    const surfaceCardTokens = estimateTokens(text)
     if (level === 1 && source.hasTurnSummary !== true) {
       const match = selectTurnSummaryForRange(
         turnSummaries,
@@ -539,6 +550,7 @@ export function collectLod2Parents(
       seq,
       level,
       text,
+      surfaceCardTokens,
       sourceSpans: spans,
       rawTokens: source.rawTokens,
       cardId,
@@ -651,8 +663,14 @@ function normalizeLod2Heading(rawTitle: string): string {
   let title = rawTitle.normalize('NFKC').trim()
   title = title.replace(/\s+#+\s*$/, '')
   const trimWrappers = (): void => {
-    const wrappers = new Set('*_`~"\'“”‘’「」『』【】[]()<>《》')
-    while (title.length >= 2 && wrappers.has(title[0] as string) && wrappers.has(title[title.length - 1] as string)) {
+    const pairs: Readonly<Record<string, string>> = {
+      '(': ')', '[': ']', '{': '}', '*': '*', '_': '_', '`': '`', '~': '~',
+      '"': '"', "'": "'", '“': '”', '‘': '’', '「': '」', '『': '』',
+      '【': '】', '<': '>', '《': '》',
+    }
+    while (title.length >= 2) {
+      const expected = pairs[title[0] as string]
+      if (expected === undefined || title[title.length - 1] !== expected) break
       title = title.slice(1, -1).trim()
     }
   }
@@ -679,8 +697,17 @@ function withoutLod2AnchorSuffix(normalizedTitle: string): string {
 }
 
 function lod2SectionOf(normalizedTitle: string): { readonly key: Lod2SectionKey; readonly title: string } | undefined {
-  return LOD2_SECTION_ALIASES.get(normalizedTitle)
-    ?? LOD2_SECTION_ALIASES.get(withoutLod2AnchorSuffix(normalizedTitle))
+  let candidate = normalizedTitle
+  for (let pass = 0; pass < 4; pass += 1) {
+    const direct = LOD2_SECTION_ALIASES.get(candidate)
+    if (direct !== undefined) return direct
+    // Strip an echoed time anchor first, then paired decorations that enclosed
+    // it (e.g. `**约束**（截至 L1-3）`), and finally a newly exposed anchor.
+    const next = normalizeLod2Heading(withoutLod2AnchorSuffix(candidate))
+    if (next === candidate) break
+    candidate = next
+  }
+  return LOD2_SECTION_ALIASES.get(candidate)
 }
 
 function parseLod2Sections(text: string): ParsedMarkdownSection[] {
@@ -689,7 +716,26 @@ function parseLod2Sections(text: string): ParsedMarkdownSection[] {
   const seen = new Set<string>()
   let lastRank = -1
   let current: { title: string; lines: string[] } | undefined
+  let fenceChar: string | undefined
+  let fenceLength = 0
   for (const line of lines) {
+    if (fenceChar !== undefined) {
+      const closing = /^\s{0,3}(`{3,}|~{3,})\s*$/.exec(line)
+      if (closing !== null && closing[1]?.[0] === fenceChar && closing[1].length >= fenceLength) {
+        fenceChar = undefined
+        fenceLength = 0
+      }
+      current?.lines.push(line)
+      continue
+    }
+    const opening = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line)
+    if (opening !== null && current !== undefined
+      && (opening[1]?.[0] !== '`' || !(opening[2] ?? '').includes('`'))) {
+      fenceChar = opening[1]?.[0]
+      fenceLength = opening[1]?.length ?? 0
+      current.lines.push(line)
+      continue
+    }
     if (/^\s{0,3}#(?!#)/.test(line)) {
       throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'unexpected level-1 Markdown heading in LOD2+ output')
     }
@@ -1029,8 +1075,11 @@ export function renderLod2Artifact(input: RenderLod2Input): RenderedLod2Artifact
   const lastParentId = parents[parents.length - 1]?.cardId as string
   const directivesBody = parsed.directives.map(directive =>
     '- ' + (directive.seq === undefined ? '' : '[seq=' + String(directive.seq) + '] ')
-      + escapeLod2Text(directive.rule)).join('\n')
-  const summaryBody = renderLod2Summary(escapeLod2Text(parsed.summary), lastParentId)
+      + escapeNestedArchiveBoundaries(escapeLod2Text(directive.rule))).join('\n')
+  const summaryBody = renderLod2Summary(
+    escapeNestedArchiveBoundaries(escapeLod2Text(parsed.summary)),
+    lastParentId,
+  )
   const indexLines = renderArchiveIndex(coverage)
   const archiveIndexBody = indexLines.join('\n')
   const template = expandLod2FormatBlocks(LOD2_CARD_TEMPLATE, {
@@ -1048,7 +1097,8 @@ export function renderLod2Artifact(input: RenderLod2Input): RenderedLod2Artifact
     archiveIndexBody,
   }, 'formats/lod2-card.txt')
 
-  const inputTokens = parents.reduce((sum, parent) => sum + estimateTokens(parent.text), 0)
+  const inputTokens = parents.reduce((sum, parent) =>
+    sum + (parent.surfaceCardTokens ?? estimateTokens(parent.text)), 0)
   const thresholdTokens = inputTokens * LOD2_COMPRESSION_MAX_RATIO
   const cardTokens = estimateTokens(text)
   if (cardTokens >= thresholdTokens) {

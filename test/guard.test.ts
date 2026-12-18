@@ -186,19 +186,20 @@ describe('new vs legacy session isolation', () => {
     expect(agent.restrictions).toEqual([{ deny: ['ctx_recall'] }])
   })
 
-  it('does not flip an in-memory managed session to legacy after the marker write fails', async () => {
+  it('fails closed to legacy without folding when the durable state marker write fails', async () => {
     const session = new FakeSession('marker-fails', [event(0, 'session/start', {})])
     let attempts = 0
     const failingAppend: any = () => { attempts += 1; throw new Error('marker storage failed') }
     const guard = new SessionGuard({ configHash: 'cfg', appendRecord: failingAppend, logger: quietLogger() })
     guard.noteSessionCreated(session as any)
     const agent = fakeAgent(session)
-    expect(await guard.registerAgent(agent as any, { allowAdoptNew: true })).toBe('managed')
+    expect(await guard.registerAgent(agent as any, { allowAdoptNew: true })).toBe('legacy')
     session.appendFake({ type: 'user/message', data: userEvent(1, 'first real message').data })
-    expect(await guard.classify(session as any)).toBe('managed')
-    expect(guard.isManaged(session as any)).toBe(true)
+    expect(await guard.classify(session as any)).toBe('legacy')
+    expect(guard.isManaged(session as any)).toBe(false)
+    expect(guard.stateRecordOf(session as any)).toBeUndefined()
     expect(attempts).toBe(1)
-    expect(agent.restrictions).toEqual([])
+    expect(agent.restrictions).toEqual([{ deny: ['ctx_recall'] }])
   })
 
   it('keeps a seeded fork of an unmarked session legacy after observing its creation, hiding only ctx_recall', async () => {

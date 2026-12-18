@@ -27,6 +27,16 @@ function richFixture(): any[] {
 }
 
 describe('renderLod1Card', () => {
+  it('does not double-charge log-only PTC dispatch events', () => {
+    const base = [userEvent(0, 'question'), assistantEvent(1, 'answer')]
+    const withPtc = [
+      ...base,
+      event(2, 'tool/ptc-dispatch-start', { name: 'read', arguments: { file_path: 'HUGE_PTC_ARG' }, rootCallId: 'r' }),
+      event(3, 'tool/ptc-dispatch', { rootCallId: 'r', content: [textBlock('HUGE_PTC_RESULT')] }),
+    ]
+    expect(rawTokensForEvents(withPtc as any)).toBe(rawTokensForEvents(base as any))
+  })
+
   it('renders one deterministic pure-Markdown archive card with inline media and operation index', () => {
     const events = richFixture()
     const plan = planFoldSpan({ events: events as any, surfaceNodes: events.map(e => Number(e.seq)) }, 0, 5)

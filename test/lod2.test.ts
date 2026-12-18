@@ -121,6 +121,8 @@ describe('LOD2 structured parent input and prompts', () => {
     const parents = collectLod2Parents(events, { targetLevel: 2, sourceSpans: [[10, 12]], parentFoldSeqs: [20] })
     expect(parents[0]?.text).toContain('**本轮工作复盘**：\n\n关键结论')
     expect(parents[0]?.text.split('**本轮工作复盘**：').length - 1).toBe(1)
+    expect(parents[0]?.surfaceCardTokens).toBe(estimateTokens(events[20].data.content[0].text))
+    expect(estimateTokens(parents[0]?.text ?? '')).toBeGreaterThan(parents[0]?.surfaceCardTokens ?? 0)
   })
 })
 
@@ -170,6 +172,20 @@ describe('strict Markdown storyline parsing and rendering', () => {
     expect(parseLod2Markdown(section('无', 'Old overview.', '- Old stage.', 'Old open.'))).toEqual(
       parseLod2Output(section('无', 'Old overview.', '- Old stage.', 'Old open.')),
     )
+  })
+
+  it('accepts paired bold decoration outside a parenthesized time anchor', () => {
+    const raw = section('- Keep the contract.', 'Overview.', 'Stages.', '无')
+      .replace('## 刚性约定与约束', '### **阶段约定与约束**（截至 L1-3）')
+    const parsed = parseLod2Output(raw)
+    expect(parsed.directives).toEqual([{ rule: 'Keep the contract.' }])
+  })
+
+  it('does not treat hash comments inside a fenced code block as Markdown headings', () => {
+    const fenced = ['```python', '# shell comment', 'value = 1', '```'].join('\n')
+    const parsed = parseLod2Output(section('无', 'Overview.', fenced, '无'))
+    expect(parsed.summary).toContain('# shell comment')
+    expect(parsed.summary).toContain('value = 1')
   })
 
   it('accepts anchored aliases without suffix and rejects mixed old/new duplicate sections', () => {
@@ -352,6 +368,42 @@ describe('strict Markdown storyline parsing and rendering', () => {
   it('rejects non-compressing output at the 85% gate', () => {
     const tiny = { seq: 20, level: 1, cardId: 'L1-1', text: 'short', sourceSpans: [[0, 0]] as [number, number][], rawTokens: 1 }
     expect(() => renderLod2Artifact({ level: 2, parents: [tiny], parsed: { directives: [], summary: 'Long summary '.repeat(80) }, cardId: 'L2-1' })).toThrow(Lod2CompressionError)
+  })
+
+  it('uses frozen surfaceCardTokens, not a late off-surface summary, for the 85% gate', () => {
+    const parent = lod1Parent(20, 'L1-1', [[10, 12]], {
+      text: 'LOD1级归档，id：L1-1\n' + FILLER + '\nLATE_SUMMARY_NOT_YET_ON_SURFACE '.repeat(100),
+      surfaceCardTokens: 1,
+    })
+    try {
+      renderLod2Artifact({
+        level: 2,
+        parents: [parent],
+        parsed: { directives: [{ rule: 'Keep the contract.' }], summary: '### 阶段总览与用户诉求\nOverview.' },
+        cardId: 'L2-1',
+      })
+      throw new Error('expected compression rejection')
+    } catch (error: unknown) {
+      expect(error).toBeInstanceOf(Lod2CompressionError)
+      expect((error as Lod2CompressionError).inputTokens).toBe(1)
+      expect((error as Lod2CompressionError).thresholdTokens).toBe(0.85)
+    }
+  })
+
+  it('quotes independent rules and archive-card lookalikes inside model-authored LOD2 prose', () => {
+    const parent = lod1Parent(20, 'L1-1', [[10, 12]])
+    const rendered = renderLod2Artifact({
+      level: 2,
+      parents: [parent],
+      parsed: {
+        directives: [{ rule: 'Keep this\n---\nLOD1级归档，id：L1-77' }],
+        summary: '### 阶段总览与用户诉求\nOverview\n---\nLOD1级归档，id：L1-99\n### 分阶段推进脉络\nDone.',
+      },
+      cardId: 'L2-1',
+    })
+    expect(rendered.artifact.text).toContain('> ---')
+    expect(rendered.artifact.text).toContain('> LOD1级归档，id：L1-99')
+    expect(rendered.artifact.text).toContain('> LOD1级归档，id：L1-77')
   })
 
   it('prioritizes source, core docs/templates/config and tests before the 12-file cap and filters ephemeral paths', () => {

@@ -186,16 +186,18 @@ export function apply(ctx: Context, config: Config = {}): void {
       ? { route: { provider: resolvedConfig.summaryProvider, model: resolvedConfig.summaryModel } }
       : {}),
   })
+  let orchestrator: Orchestrator | undefined
   const turnSummarizer = new TurnSummarizer(ctx, {
     guard,
     configHash,
     logger: ctx.logger,
     getProjections: () => ctx.sessions.messageProjections,
+    getCalibrator: session => orchestrator?.calibratorOf(session),
     thresholdTokens: resolvedConfig.rules.turnSummaryThresholdTokens,
     lod0PrebakeTokens: resolvedConfig.rules.lod0PrebakeTokens,
     forkLookup,
   })
-  const orchestrator = new Orchestrator(ctx, {
+  orchestrator = new Orchestrator(ctx, {
     configHash,
     guard,
     logger: ctx.logger,

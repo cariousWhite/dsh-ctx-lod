@@ -25,6 +25,7 @@ import {
   validateTurnSummaryMarkdown,
 } from './turn-summary.js'
 import { readTemplate, renderTemplate } from './text-templates.js'
+import { escapeNestedArchiveBoundaries } from './archive-boundaries.js'
 import { buildMediaRegistry, nextCardId, normalizeCardId } from './card-meta.js'
 import { collectLod1Anchors } from './lod2.js'
 
@@ -153,10 +154,6 @@ export function rawTokensForEvents(events: readonly SessionEvent[]): number {
     if (type === 'user/message' || type === 'assistant/message' || type === 'tool/result'
       || type === 'developer/message' || type === 'system/message') {
       tokens += estimateTokens(rawEventText(event))
-    } else if (type === 'tool/ptc-dispatch-start' || type === 'tool/ptc-dispatch') {
-      // PTC inner dispatches are log-only relative to the surface, but their
-      // arguments and produced content are real non-body context cost.
-      tokens += estimateTokens(rawEventText(event))
     } else if (type === 'tool/call') {
       // Normally the same arguments already live in the assistant tool-call
       // block. Count the non-surface tool/call only when that block is absent.
@@ -245,15 +242,7 @@ export function dedupeEmbeddedArchiveText(body: string, events: readonly Session
   return out
 }
 
-/** Quote boundary-looking lines inside message bodies so only the wrapper is a top-level card. */
-export function escapeNestedArchiveBoundaries(body: string): string {
-  return body.split('\n').map(line => {
-    if (/^\s*>/.test(line)) return line
-    if (/^\s*LOD\d+级(?:阶段)?归档，id：/.test(line)) return '> ' + line
-    if (/^\s*---\s*$/.test(line)) return '> ' + line
-    return line
-  }).join('\n')
-}
+export { escapeNestedArchiveBoundaries } from './archive-boundaries.js'
 
 export function renderLod1Card(input: Lod1RenderInput): Lod1RenderResult {
   const selected = eventsForRenderSpans(input.events, input.plan.renderSpans)
@@ -273,12 +262,14 @@ export function renderLod1Card(input: Lod1RenderInput): Lod1RenderResult {
     if (cardId === undefined) throw new RangeError('renderLod1Card: cardId must match L1-{n}')
   }
   const registry = buildMediaRegistry(input.events)
-  const transcript = buildTranscript(selected, { mediaRegistry: registry })
+  const beforeSeq = selected.length > 0 ? Number(selected[0]!.seq) : Number.POSITIVE_INFINITY
+  const transcript = buildTranscript(selected, {
+    mediaRegistry: registry,
+    transformText: text => dedupeEmbeddedArchiveText(text, input.events, beforeSeq),
+  })
   const range = String(input.plan.coveredMinSeq) + '-' + String(input.plan.coveredMaxSeq)
   let body = transcript.lines.length > 0 ? transcript.lines.join('\n') : ''
   if (body.length > 0) {
-    const beforeSeq = selected.length > 0 ? Number(selected[0]!.seq) : Number.POSITIVE_INFINITY
-    body = dedupeEmbeddedArchiveText(body, input.events, beforeSeq)
     body = escapeNestedArchiveBoundaries(body)
     body = escapeLodMarkers(body)
   }
