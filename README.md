@@ -110,12 +110,12 @@ dsh plugin add dsh-ctx-lod
 
 #### 可视化配置页（DSH Desktop）
 
-在插件管理页打开 **`分层上下文（LOD）`** 的配置页，可直接可视化编辑全部 **12 个公开配置项**，界面分为两组：
+在插件管理页打开 **`分层上下文（LOD）`** 的配置页，可直接可视化编辑全部 **13 个公开配置项**，界面分为两组：
 
 - **核心配额与模型组**：运行模式（`mode`）、独立摘要路由（`summaryProvider` / `summaryModel`），以及 LOD0 / LOD1 / LOD2+ 的预烤线与替换线；
-- **高级与实验开关组**：单轮趁热自总结阈值（`turnSummaryThresholdTokens`）、物理紧急红线比例（`emergencyCeilingRatio`）与只读实验工具开关（`enableExpTools`）。
+- **高级与实验开关组**：单轮趁热自总结阈值（`turnSummaryThresholdTokens`）、物理紧急红线比例（`emergencyCeilingRatio`）、只读实验工具开关（`enableExpTools`）与右侧 LOD 计量条高度（`lodMeterHeightPx`）。
 
-表单内置即时校验（例如 `summaryProvider` 与 `summaryModel` 必须成对填写或成对留空、各层预烤线不得高于替换线），通过宿主配置管道持久化。**注意**：由于运行中实例的阈值、路由与 `configHash` 在插件 `apply` 时固化以保持受管会话标记稳定，保存后界面会明确提示**配置将在插件重新加载后生效**。
+表单内置即时校验（例如 `summaryProvider` 与 `summaryModel` 必须成对填写或成对留空、各层预烤线不得高于替换线、`lodMeterHeightPx` 为 `8–48` 整数），通过宿主配置管道持久化。**注意**：`lodMeterHeightPx` 为纯展示项，保存后**即时生效**且不参与 `configHash`；其余运行中实例的阈值、路由与 `configHash` 在插件 `apply` 时固化以保持受管会话标记稳定，保存后界面会明确提示**其余配置将在插件重新加载后生效**。
 
 <!-- 截图占位 1：请将 DSH Desktop 插件可视化配置页截图拖入 docs/images/config-ui.png 后取消下方注释 -->
 <!-- ![可视化配置页](docs/images/config-ui.png) -->
@@ -129,7 +129,15 @@ L1-3 · 覆盖 seq 48-95 · 18.5 万 tokens → 6.2 千 tokens，压缩 96.6% ·
 L2-1 · 覆盖 L1-1~L1-6（seq 4-312） · 8.4 万 tokens → 1.1 万 tokens，压缩 86.9% · 重力合并：已消重
 ```
 
-该收据只给用户看：它由持久化的替换事件元数据在界面中投影出来，不追加会话日志，也不进入模型上下文。发往模型的仍是完整纯 Markdown 归档卡片正文，不改变缓存前缀边界或重启重放一致性。
+该收据只给用户看：它由持久化的替换事件元数据在界面中投影出来，不追加会话日志，也不进入模型上下文，固定显示在可折叠流程之外，并以被覆盖轮次范围的末端作为展示锚点。发往模型的仍是完整纯 Markdown 归档卡片正文，不改变缓存前缀边界或重启重放一致性。
+
+#### 右侧「LOD 上下文」分层计量条（DSH `0.3.0-rc.4`+）
+
+在支持 `sessionProjections` 与 `conversation.session.panel.section` 的 DSH `0.3.0-rc.4` 及后续版本中，插件会在右侧会话面板新增只读的 **`LOD 上下文`** 分区：
+
+- 按模型实际可见顺序分段展示系统提示词、原文及各阶归档（`LOD1` / `LOD2` / `LOD3+`）在当前已用上下文中的占比，顶部显示中文单位总量与窗口占用率；
+- 悬停或键盘聚焦色段可查看段身份、估算 token 与双分母占比（占已用上下文 / 占窗口），悬停底部图例可联动高亮同组全部区段；
+- 可在插件配置页通过 `lodMeterHeightPx`（`8–48` px）即时调节计量条高度；在不支持该槽位的旧版 DSH 宿主中自动静默隐藏，不影响折叠与召回功能。
 
 <!-- 截图占位 2：请将 DSH Desktop 对话流中的中文折叠收据上屏截图拖入 docs/images/fold-notice.png 后取消下方注释 -->
 <!-- ![折叠上屏展示](docs/images/fold-notice.png) -->
@@ -152,6 +160,7 @@ L2-1 · 覆盖 L1-1~L1-6（seq 4-312） · 8.4 万 tokens → 1.1 万 tokens，�
 | 高级与实验开关组 | `turnSummaryThresholdTokens` | `number` | `80000` | 单轮非正文 token 严格超过此值时触发趁热自总结（非负数）。 |
 | 高级与实验开关组 | `emergencyCeilingRatio` | `number` | `0.85` | 相对模型窗口的物理紧急红线比例，范围 `(0, 1]`。 |
 | 高级与实验开关组 | `enableExpTools` | `boolean` | `false` | 是否注册只读实验工具 `ctx_exp_turn_summary`；不参与配置哈希，切换不影响受管会话标记。 |
+| 高级与实验开关组 | `lodMeterHeightPx` | `integer` | `16` | 右侧 LOD 上下文计量条高度（px），范围 `8–48` 的整数；纯展示项，不参与配置哈希，保存后即时生效。 |
 
 ### 4. 进阶手动配置（`cordis.patch.yml`）与生效验证
 
@@ -261,7 +270,7 @@ L2-1 · 覆盖 L1-1~L1-6（seq 4-312） · 8.4 万 tokens → 1.1 万 tokens，�
 ### 兼容性与边界
 
 - **标准模式与 PTC 均兼容**：原生工具调用与 PTC `run_code` 模式全面支持，日志专用的 `tool/ptc-dispatch*` 不会重复计费；`ctx_recall({ tool })` 可同时匹配顶层工具与 PTC 嵌套调用。
-- **配置页生效时机**：通过可视化配置页保存的配置会立即持久化，需**重新加载插件后生效**，以保证运行中受管会话的 `configHash` 语义一致。
+- **配置页生效时机**：通过可视化配置页保存的配置会立即持久化；其中 `lodMeterHeightPx` 保存后**即时生效**，其余配置需**重新加载插件后生效**，以保证运行中受管会话的 `configHash` 语义一致。
 - **仅作用于受管新会话**：不会接管启用前创建的旧会话及其 Fork。
 - **热前缀与罕见工具增删折叠对**：极罕见情况下，若同一工具在目标父卡左侧先通过 `developer/message` 动态加入后又移除，且这两条消息均已被折叠进同一张 LOD1 归档卡，单次后台热前缀重构与主请求 `dsh-llm` 回退分支可能出现一次性缓存未命中（仅影响该次预烤的缓存复用，不影响主请求正确性与数据完整性）。
 - **召回图片元数据**：`ctx_recall` 完整还原真实图片附件块（`attachmentId`、`mediaType`、`bytes`、`width`、`height`、`name`），暂不附带可选的 `originalDimensions` 展示字段。
@@ -276,13 +285,41 @@ L2-1 · 覆盖 L1-1~L1-6（seq 4-312） · 8.4 万 tokens → 1.1 万 tokens，�
 
 ---
 
+## 版本更新
+
+### `v0.3.0`（相对已发布 `v0.2.0` 的变更）
+
+> 以下内容汇总 `v0.2.0`（`5a758fb`）之后的最新功能、兼容性调整与修复。
+
+#### 新增功能
+
+- **DSH `0.3.0-rc.4` 右侧「LOD 上下文」只读分层仪表**：
+  - 宿主侧通过可选的 `sessionProjections` 注册只读投影 `ctxlodLayers`（`wire.summary: false`，不进入侧边栏会话列表摘要；纯同步折叠当前表面，按表面位置定位替换端点以兼容延迟折叠产生的 `startSeq > endSeq` 非单调区间，空/纯空白系统消息计为 `0`，句柄随注入子作用域自动释放，不写日志、不修改模型上下文）；
+  - 客户端在右侧会话面板的 `conversation.session.panel.section` 槽位渲染「LOD 上下文」分区，按模型可见顺序分段展示系统提示词（Tooltip 注明含工具定义与 Developer 指令）、原文及各阶 `LOD1` / `LOD2` / `LOD3+` 占比（已用上下文铺满横条，顶部显示中文单位总量与窗口占用率），支持悬停/键盘聚焦防裁剪提示、图例分组联动高亮，以及无窗口/超窗/异常投影数据的安全降级；
+  - 标题总量与窗口优先锚定宿主 `contextPressure`，各段占比仅按 `ctxlodLayers` 自身当前表面权重以最大余数法等比例缩放（不借用 `contextBreakdown` 重配权，避免长会话系统提示占比漂移）；不修改核心求解器校准逻辑与第三方 `dsh-context` 插件；在未提供该能力的旧版 DSH 宿主上自动静默隐藏。
+- **LOD 计量条高度可配置（`lodMeterHeightPx`）**：
+  - 在原生 Schemastery Schema、宿主校验与可视化配置页「高级与实验开关组」中新增 `lodMeterHeightPx`（`8–48` 的整数，默认 `16`）；
+  - 客户端通过纯快照与可选 `ctx.inject(['configForms'])` 监听配置变化与卸载清理，该配置项仅影响右侧计量条显示，排除在 `configHash` 之外，保存后即时生效，兼容未设置该键的旧配置文件。
+
+#### 改进与修复
+
+- **聊天流常驻用户可见折叠收据**：通过客户端公开的 `uiConversation.events.register` 与 `conversation.chat.node` 槽位，为每次正式 `ctxlod-lodN` / `ctxlod-segment` 替换渲染始终可见的独立中文收据卡（标题标明 `LOD N 上下文归档` 并附“仅界面提示 · 不进入模型上下文”），置于可折叠流程之外，后台静默预烤与无关替换不触发展示。
+- **延迟折叠收据按覆盖轮次位置与提交序稳定排序**：收据节点统一使用 `location: { kind: 'session' }`（不归属后续提交轮），节点 ID 采用 16 位定宽提交 `seq` 编码（避免同末端跨位数 `seq` 字典序反转），并对已闭合轮次定位到页脚之后、开放轮/轮内阶段卡回退到覆盖范围末端，不改动持久化事件的原始 `seq` 或正文；只读轮次索引同时兼容长会话分页或向上 `prepend` 从 `turn/end` 中途开始的窗口，随后补出真正的 `turn/start` 时会重放并校正范围。
+
+#### 兼容性与依赖说明
+
+- 核心折叠求解、热前缀烘焙、系统消息重力合并、Fork 继承与 `ctx_recall` 行为均未改变。
+- 新增运行依赖 `zod@4.6.6` 用于 `ctxlodLayers` 投影状态与线上传输视图的 Schema 校验。
+
+---
+
 ## 开发、测试与架构深读
 
 ```powershell
 # 静态类型检查
 npm.cmd run typecheck
 
-# 运行全量测试套件（Vitest，30 个测试文件 / 372 项测试）
+# 运行全量测试套件（Vitest，33 个测试文件 / 407 项测试）
 npm.cmd test
 
 # 编译输出到 dist/
@@ -295,7 +332,7 @@ npm.cmd run check
 ### 目录结构概览
 
 - `src/core/`：纯函数核心引擎（独立配额求解器 `solver.ts`、Token 校准 `token-calibrator.ts`、LOD1/LOD2+ 渲染与解析、折叠收据 `fold-notice.ts`、系统消息合并 `system-merge.ts`、跨度与工具锚点）。
-- `src/host/`：DSH 宿主集成（Cordis 入口 `index.ts`、会话护栏 `guard.ts`、编排器 `orchestrator.ts`、总结器 `turn-summarizer.ts`、热前缀烘焙器 `baker.ts` / `hot-prefix.ts`、原子提交 `commit.ts`、Fork 继承 `fork-inheritance.ts`、成本账单 `usage-ledger.ts`、无损召回 `recall.ts`）。
+- `src/host/`：DSH 宿主集成（Cordis 入口 `index.ts`、会话护栏 `guard.ts`、编排器 `orchestrator.ts`、总结器 `turn-summarizer.ts`、热前缀烘焙器 `baker.ts` / `hot-prefix.ts`、原子提交 `commit.ts`、Fork 继承 `fork-inheritance.ts`、只读分层上下文投影 `context-ledger.ts`、成本账单 `usage-ledger.ts`、无损召回 `recall.ts`）。
 - `src/config.ts`、`client.js`、`locale/`：原生 Schemastery 配置 Schema、DSH Desktop 可视化配置页与中英文插件元数据。
 - `templates/`：可热加载的提示词与纯 Markdown 卡片模板。
 - `test/`：覆盖核心算法、真实 DSH `Session` / `dsh-system-prompt` 投影、热前缀、重力合并、Fork 继承、超级轮、崩溃恢复与配置/收据/召回筛选的自动化测试套件。
