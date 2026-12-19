@@ -85,38 +85,55 @@ window.__ModuleLoader__.load({
         background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)',
       },
       receiptHead: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
-      receiptMark: {
-        fontSize: '10px', fontWeight: 700, letterSpacing: '0.06em',
+      receiptTitle: {
+        fontSize: '13px', fontWeight: 650, letterSpacing: '0.01em',
         color: 'var(--dsw-alias-brand-primary)',
       },
-      receiptTitle: { fontSize: '12px', fontWeight: 600 },
       receiptScope: {
         marginLeft: 'auto', fontSize: '11px', color: 'var(--dsw-alias-label-secondary)',
       },
       receiptBody: { fontSize: '13px', fontVariantNumeric: 'tabular-nums' },
-      lodPanel: { display: 'flex', flexDirection: 'column', gap: '6px', padding: '2px 6px 6px' },
-      lodBody: { display: 'flex', flexDirection: 'column', gap: '10px', minWidth: 0 },
-      lodTotalRow: { display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', gap: '6px', minWidth: 0 },
+      lodPanel: { display: 'flex', flexDirection: 'column', gap: '6px', padding: '2px 4px 4px', minWidth: 0 },
+      lodCard: {
+        boxSizing: 'border-box', minWidth: 0, padding: '9px 10px', borderRadius: '10px',
+        border: '1px solid var(--dsw-alias-border-l2, var(--dsw-alias-border-l1))',
+        background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)',
+      },
+      lodTitle: {
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px',
+        marginBottom: '8px', fontSize: '13px', lineHeight: '18px', fontWeight: 600,
+      },
+      lodTitleSub: { fontSize: '11px', fontWeight: 400, color: 'var(--dsw-alias-label-secondary)' },
+      lodBody: { display: 'flex', flexDirection: 'column', minWidth: 0 },
+      lodTotalRow: {
+        display: 'flex', alignItems: 'baseline', flexWrap: 'wrap', gap: '5px',
+        minWidth: 0, marginBottom: '8px',
+      },
       lodTotalValue: {
         fontSize: '20px', lineHeight: '24px', fontWeight: 700, fontVariantNumeric: 'tabular-nums',
       },
       lodTotalSuffix: { fontSize: '12px', color: 'var(--dsw-alias-label-secondary)' },
       lodPercent: {
-        marginLeft: 'auto', fontSize: '12px', fontWeight: 600,
+        display: 'inline-flex', alignItems: 'baseline', gap: '4px', marginLeft: 'auto',
+        fontSize: '11px', color: 'var(--dsw-alias-label-secondary)',
+      },
+      lodPercentValue: {
+        fontSize: '20px', lineHeight: '24px', fontWeight: 700,
         color: 'var(--dsw-alias-label-primary)', fontVariantNumeric: 'tabular-nums',
       },
       lodMeterWrap: { position: 'relative', width: '100%', minWidth: 0 },
       lodMeter: {
-        position: 'relative', width: '100%', height: '16px', overflow: 'hidden', borderRadius: '5px',
-        background: 'color-mix(in srgb, var(--color-neutral-500) 32%, transparent)',
+        position: 'relative', display: 'flex', width: '100%', height: '16px',
+        overflow: 'hidden', borderRadius: '5px',
+        background: 'color-mix(in srgb, var(--color-neutral-500) 24%, transparent)',
       },
       lodSegment: {
         position: 'absolute', top: 0, bottom: 0, height: '100%',
         transition: 'opacity 0.2s ease, filter 0.2s ease',
       },
       lodTip: {
-        position: 'absolute', top: 'calc(100% + 6px)', zIndex: 5, boxSizing: 'border-box',
-        width: 'max-content', maxWidth: 'min(230px, calc(100vw - 48px))',
+        position: 'absolute', bottom: 'calc(100% + 6px)', zIndex: 5, boxSizing: 'border-box',
+        width: 'max-content', maxWidth: 'min(220px, calc(100vw - 48px))',
         transform: 'translateX(-50%)', pointerEvents: 'none',
         padding: '6px 10px', borderRadius: '6px',
         border: '1px solid var(--dsw-alias-border-l1)',
@@ -124,16 +141,27 @@ window.__ModuleLoader__.load({
         boxShadow: 'var(--dsw-shadow-lv3, 0 2px 8px rgba(0, 0, 0, 0.18))',
         fontSize: '12px', lineHeight: 1.5,
       },
-      lodTipHead: { fontWeight: 600 },
+      lodTipHead: { display: 'flex', alignItems: 'center', gap: '6px', fontWeight: 600 },
+      lodTipDot: { width: '8px', height: '8px', borderRadius: '2px', flex: 'none', display: 'inline-block' },
       lodTipFigure: { fontVariantNumeric: 'tabular-nums' },
       lodTipNote: { color: 'var(--dsw-alias-label-secondary)', fontSize: '11px' },
-      lodSaved: {
-        display: 'flex', flexWrap: 'wrap', alignItems: 'baseline', gap: '2px 10px',
-        padding: '8px 10px', borderRadius: '8px', background: 'var(--dsw-alias-interactive-bg-hover)',
-        fontSize: '12px', lineHeight: 1.5, color: 'var(--dsw-alias-label-secondary)',
+      lodLegend: {
+        display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(132px, 1fr))',
+        gap: '4px 10px', marginTop: '8px',
       },
-      lodSavedStrong: { color: 'var(--dsw-alias-label-primary)', fontWeight: 650, fontVariantNumeric: 'tabular-nums' },
-      lodFoot: { fontSize: '10px', lineHeight: 1.55, color: 'var(--dsw-alias-label-tertiary)' },
+      lodChip: {
+        display: 'flex', alignItems: 'center', gap: '5px', minWidth: 0, padding: '1px 5px',
+        border: 0, borderRadius: '6px', background: 'transparent', color: 'var(--dsw-alias-label-primary)',
+        cursor: 'pointer', font: 'inherit', fontSize: '11px', lineHeight: '18px',
+        transition: 'background-color 0.2s ease',
+      },
+      lodChipDot: { width: '8px', height: '8px', borderRadius: '2px', flex: 'none', display: 'inline-block' },
+      lodChipLabel: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 600 },
+      lodChipNums: {
+        display: 'inline-flex', alignItems: 'baseline', gap: '4px', marginLeft: 'auto',
+        whiteSpace: 'nowrap', flex: 'none', fontVariantNumeric: 'tabular-nums',
+      },
+      lodChipPct: { color: 'var(--dsw-alias-label-secondary)', fontStyle: 'normal' },
     }
 
     function shapeOf(form) {
@@ -315,13 +343,14 @@ window.__ModuleLoader__.load({
      */
     const LEDGER_PROJECTION_KEY = 'ctxlodLayers'
     const LAYER_COLORS = [
-      'var(--dsw-alias-brand-primary)',
-      '#8b78ff',
-      '#e5a23c',
-      '#2fa88c',
-      '#d168a4',
-      '#4d9de0',
+      'var(--color-blue-500)',
+      'var(--color-orange-500)',
+      'var(--color-purple-500)',
+      'var(--color-teal-500)',
+      'var(--color-amber-500)',
     ]
+    const PROMPT_COLOR = 'var(--color-indigo-500)'
+    const RAW_COLOR = 'var(--color-green-500)'
 
     function finiteNumber(value, fallback) {
       return typeof value === 'number' && Number.isFinite(value) ? value : (fallback || 0)
@@ -335,25 +364,31 @@ window.__ModuleLoader__.load({
     function formatTokens(value) {
       const tokens = Math.max(0, finiteNumber(value, 0))
       if (tokens >= 100000000) return compactNumber(tokens / 100000000, 2) + '亿'
-      if (tokens >= 1000000) return compactNumber(tokens / 1000000, 2) + 'M'
-      if (tokens >= 1000) return compactNumber(tokens / 1000, 1) + 'K'
+      if (tokens >= 10000) return compactNumber(tokens / 10000, 1) + '万'
+      if (tokens >= 1000) return compactNumber(tokens / 1000, 1) + '千'
       return String(Math.round(tokens))
     }
 
-    function formatSavedPercent(value) {
-      const bounded = Math.max(0, Math.min(100, finiteNumber(value, 0)))
-      return compactNumber(bounded, 1) + '%'
+    function formatWindowTokens(value) {
+      const tokens = Math.max(0, finiteNumber(value, 0))
+      if (tokens >= 1000000) return compactNumber(tokens / 1000000, 2) + 'm'
+      return formatTokens(tokens)
     }
 
     function occupancyPercent(tokens, contextWindow) {
       if (!(contextWindow > 0)) return undefined
       const percent = Math.max(0, tokens / contextWindow * 100)
-      return compactNumber(percent, percent >= 10 ? 0 : 1) + '%'
+      return compactNumber(percent, 1) + '%'
     }
 
     function layerColor(level) {
-      if (level === 0) return 'var(--dsw-alias-label-tertiary)'
       return LAYER_COLORS[(Math.abs(Math.round(level)) - 1) % LAYER_COLORS.length]
+    }
+
+    function meterColor(segment) {
+      if (segment.meter === 'prompt') return PROMPT_COLOR
+      if (segment.meter === 'raw') return RAW_COLOR
+      return layerColor(segment.layer)
     }
 
     function normalizeLedger(raw) {
@@ -366,14 +401,17 @@ window.__ModuleLoader__.load({
       for (const rawSegment of raw.meterSegments) {
         if (rawSegment === null || typeof rawSegment !== 'object') continue
         const key = typeof rawSegment.key === 'string' ? rawSegment.key.trim() : ''
+        const meter = rawSegment.meter
         const tokens = finiteNumber(rawSegment.tokens, -1)
         const layer = finiteNumber(rawSegment.layer, -1)
         const count = finiteNumber(rawSegment.count, -1)
         const interimCount = finiteNumber(rawSegment.interimCount, -1)
-        if (key.length === 0 || tokens < 0 || !Number.isInteger(layer) || layer < 0
+        if (key.length === 0 || (meter !== 'prompt' && meter !== 'raw' && meter !== 'lod')
+          || tokens < 0 || !Number.isInteger(layer) || layer < 0
           || !Number.isInteger(count) || count < 0 || !Number.isInteger(interimCount) || interimCount < 0) continue
         meterSegments.push({
           key,
+          meter,
           layer,
           tokens,
           count,
@@ -384,6 +422,9 @@ window.__ModuleLoader__.load({
             ? { lastId: rawSegment.lastId } : {}),
         })
       }
+      // Older projections predate the explicit prompt/raw/lod classification.
+      // Hide instead of drawing a misleading empty composition.
+      if (raw.meterSegments.length > 0 && meterSegments.length === 0) return null
       const layers = []
       for (const layer of raw.layers) {
         if (layer === null || typeof layer !== 'object') continue
@@ -432,7 +473,8 @@ window.__ModuleLoader__.load({
     }
 
     function meterSegmentLabel(segment) {
-      if (segment.layer === 0) return 'LOD0 · 未压缩上下文'
+      if (segment.meter === 'prompt') return '系统提示词'
+      if (segment.meter === 'raw') return '原文'
       if (segment.count === 1 && segment.firstId !== undefined) {
         return 'LOD' + String(segment.layer) + ' · ' + segment.firstId
           + (segment.interimCount === 1 ? '（阶段卡）' : '')
@@ -441,22 +483,99 @@ window.__ModuleLoader__.load({
         + (segment.interimCount > 0 ? '（含 ' + String(segment.interimCount) + ' 张阶段卡）' : '')
     }
 
+    function meterLegendLabel(segment) {
+      if (segment.meter === 'prompt') return '系统提示词'
+      if (segment.meter === 'raw') return '原文'
+      return 'LOD' + String(segment.layer)
+    }
+
+    function meterGroupKey(segment) {
+      return segment.meter === 'lod' ? 'lod:' + String(segment.layer) : segment.meter
+    }
+
     function ledgerSegments(ledger) {
       return ledger.meterSegments
         .filter(segment => segment.tokens > 0)
         .map(segment => ({
           ...segment,
           label: meterSegmentLabel(segment),
-          color: layerColor(segment.layer),
+          legendLabel: meterLegendLabel(segment),
+          group: meterGroupKey(segment),
+          color: meterColor(segment),
         }))
     }
 
+    function ledgerSeries(segments, usedTotal) {
+      const grouped = new Map()
+      for (const segment of segments) {
+        let entry = grouped.get(segment.group)
+        if (entry === undefined) {
+          entry = {
+            key: segment.group,
+            label: segment.legendLabel,
+            color: segment.color,
+            tokens: 0,
+          }
+          grouped.set(segment.group, entry)
+        }
+        entry.tokens += segment.tokens
+      }
+      return [...grouped.values()].map(entry => ({
+        ...entry,
+        percent: usedTotal > 0 ? Math.round(entry.tokens / usedTotal * 100) : 0,
+      }))
+    }
+
     /*
-     * The meter follows DSH's context-insight convention: the full track is
-     * the model's context window, so the colored fill shows actual window
-     * occupancy. Hovering a segment reports its share of the used context (and
-     * separately its share of the window); it never renormalizes the track to
-     * a misleading 100% of currently used tokens.
+     * dsh-context anchors its overview to the host's contextPressure and uses
+     * contextBreakdown's system/tools/messages split before redistributing a
+     * category total. We only anchor our LOD layers here (the solver's own
+     * calibrated estimates remain untouched): the host total/window win when
+     * available and our layer weights are proportionally reconciled to them.
+     */
+    function anchoredLedger(ledger, pressure, breakdown) {
+      const pressureValue = pressure !== null && typeof pressure === 'object' ? pressure : null
+      const projected = pressureValue !== null ? finiteNumber(pressureValue.projectedTokens, 0) : 0
+      const fallback = pressureValue !== null ? finiteNumber(pressureValue.pressureTokens, 0) : 0
+      const anchor = projected > 0 ? projected : fallback > 0 ? fallback : undefined
+      const hostWindow = pressureValue !== null ? finiteNumber(pressureValue.contextWindow, 0) : 0
+      const contextWindow = hostWindow > 0 ? hostWindow : ledger.contextWindow
+      if (anchor === undefined) {
+        return contextWindow === ledger.contextWindow ? ledger : { ...ledger, contextWindow }
+      }
+      const validSplit = breakdown !== null && typeof breakdown === 'object'
+        && [breakdown.systemTokens, breakdown.toolsTokens, breakdown.messageTokens]
+          .every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0)
+      let promptBase = 0
+      let messageBase = 0
+      for (const segment of ledger.meterSegments) {
+        if (segment.meter === 'prompt') promptBase += segment.tokens
+        else messageBase += segment.tokens
+      }
+      const weights = ledger.meterSegments.map(segment => {
+        if (!validSplit) return segment.tokens
+        if (segment.meter === 'prompt') {
+          return promptBase > 0 ? segment.tokens * (breakdown.systemTokens + breakdown.toolsTokens) / promptBase : 0
+        }
+        return messageBase > 0 ? segment.tokens * breakdown.messageTokens / messageBase : 0
+      })
+      const weightTotal = weights.reduce((sum, value) => sum + value, 0)
+      if (!(weightTotal > 0)) return { ...ledger, totalTokens: anchor, contextWindow }
+      return {
+        ...ledger,
+        totalTokens: anchor,
+        contextWindow,
+        meterSegments: ledger.meterSegments.map((segment, index) => ({
+          ...segment,
+          tokens: Math.max(0, Math.round(weights[index] / weightTotal * anchor)),
+        })),
+      }
+    }
+
+    /*
+     * The full track represents the used context, not the context window:
+     * every segment is t / usedTotal, in exact model-visible order. Top-right
+     * occupancy keeps the separate window denominator.
      */
     function LodLedgerBody(props) {
       const [hoverKey, setHoverKey] = React.useState(null)
@@ -465,11 +584,10 @@ window.__ModuleLoader__.load({
       const segments = ledgerSegments(ledger)
       const usedTotal = segments.reduce((sum, segment) => sum + segment.tokens, 0)
       const contextWindow = ledger.contextWindow
-      const scaleTotal = contextWindow !== undefined && contextWindow > 0 ? contextWindow : usedTotal
       let cursor = 0
       const placed = segments.map(segment => {
         const leftPct = cursor
-        const rawWidthPct = scaleTotal > 0 ? segment.tokens / scaleTotal * 100 : 0
+        const rawWidthPct = usedTotal > 0 ? segment.tokens / usedTotal * 100 : 0
         const widthPct = Math.max(0, Math.min(100 - leftPct, rawWidthPct))
         cursor = leftPct + widthPct
         return {
@@ -483,7 +601,10 @@ window.__ModuleLoader__.load({
             : undefined,
         }
       })
-      const active = placed.find(segment => segment.key === hoverKey) || null
+      const series = ledgerSeries(placed, usedTotal)
+      const active = hoverKey !== null && !String(hoverKey).startsWith('group:')
+        ? (placed.find(segment => segment.key === hoverKey) || null)
+        : null
       const occupancy = occupancyPercent(ledger.totalTokens, ledger.contextWindow)
       const segmentLabel = placed.map(segment =>
         segment.label + ' 约 ' + formatTokens(segment.tokens) + ' tokens'
@@ -492,73 +613,106 @@ window.__ModuleLoader__.load({
       ).join('；')
       const tipLeft = active === null ? 0 : Math.max(0, Math.min(100, active.centerPct))
 
-      return h('div', { style: style.lodBody, 'data-ctxlod-ledger': '' },
-        h('div', { style: style.lodTotalRow },
-          h('strong', { style: style.lodTotalValue }, formatTokens(ledger.totalTokens) + ' tokens'),
-          h('span', { style: style.lodTotalSuffix },
-            contextWindow === undefined ? ' · 窗口未知' : ' / ' + formatTokens(contextWindow)),
-          h('span', { style: style.lodPercent }, occupancy === undefined ? '—' : occupancy)),
-        h('div', { style: style.lodMeterWrap },
-          h('div', {
-            style: style.lodMeter,
-            'data-ctxlod-meter': '',
-            role: 'group',
-            'aria-label': placed.length === 0 ? '当前上下文占用为零' : '上下文占用构成：' + segmentLabel,
-          }, placed.map(segment => h('div', {
-            key: segment.key,
-            'data-ctxlod-meter-seg': segment.key,
-            role: 'img',
-            tabIndex: 0,
-            'aria-label': segment.label + ' 约 ' + formatTokens(segment.tokens) + ' tokens · '
-              + segment.shareUsed + '% 占已用上下文'
-              + (segment.windowShare === undefined ? '' : ' · 占窗口 ' + segment.windowShare),
-            style: {
-              ...style.lodSegment,
-              left: segment.leftPct + '%',
-              width: segment.widthPct + '%',
-              background: segment.color,
-              opacity: active !== null && active.key !== segment.key ? 0.35 : 1,
-              filter: active !== null && active.key === segment.key ? 'brightness(1.18)' : undefined,
+      return h('div', { style: style.lodCard },
+        h('div', { style: style.lodBody, 'data-ctxlod-ledger': '' },
+          h('div', { style: style.lodTitle },
+            h('span', null, '当前上下文'),
+            h('span', { style: style.lodTitleSub }, 'LOD 分层')),
+          h('div', { style: style.lodTotalRow },
+            h('strong', { style: style.lodTotalValue }, formatTokens(ledger.totalTokens)),
+            h('span', { style: style.lodTotalSuffix },
+              contextWindow === undefined
+                ? ' tokens · 窗口未知'
+                : ' / ' + formatWindowTokens(contextWindow) + ' tokens'),
+            h('span', { style: style.lodPercent },
+              h('b', { style: style.lodPercentValue }, occupancy === undefined ? '—' : occupancy),
+              '上下文已用')),
+          h('div', { style: style.lodMeterWrap },
+            h('div', {
+              style: style.lodMeter,
+              'data-ctxlod-meter': '',
+              role: 'group',
+              'aria-label': placed.length === 0 ? '当前上下文占用为空' : '已用上下文构成：' + segmentLabel,
+            }, placed.map(segment => {
+              const highlighted = hoverKey !== null
+                && (segment.key === hoverKey || 'group:' + segment.group === hoverKey)
+              return h('div', {
+                key: segment.key,
+                'data-ctxlod-meter-seg': segment.key,
+                role: 'img',
+                tabIndex: 0,
+                'aria-label': segment.label + ' 约 ' + formatTokens(segment.tokens) + ' tokens，占已用上下文 '
+                  + segment.shareUsed + '%'
+                  + (segment.windowShare === undefined ? '' : '，占窗口 ' + segment.windowShare),
+                style: {
+                  ...style.lodSegment,
+                  left: segment.leftPct + '%',
+                  width: segment.widthPct + '%',
+                  background: segment.color,
+                  opacity: hoverKey !== null && !highlighted ? 0.35 : 1,
+                  filter: hoverKey !== null && highlighted ? 'brightness(1.18)' : undefined,
+                },
+                onMouseEnter: () => setHoverKey(segment.key),
+                onMouseLeave: () => setHoverKey(current => current === segment.key ? null : current),
+                onFocus: () => setHoverKey(segment.key),
+                onBlur: () => setHoverKey(current => current === segment.key ? null : current),
+              })
+            })),
+            active === null ? null : h('div', {
+              style: {
+                ...style.lodTip,
+                left: 'clamp(96px, ' + tipLeft.toFixed(2) + '%, calc(100% - 96px))',
+              },
+              role: 'tooltip',
+              'data-ctxlod-meter-tip': active.key,
             },
-            onMouseEnter: () => setHoverKey(segment.key),
-            onMouseLeave: () => setHoverKey(current => current === segment.key ? null : current),
-            onFocus: () => setHoverKey(segment.key),
-            onBlur: () => setHoverKey(current => current === segment.key ? null : current),
-          }))),
-          active === null ? null : h('div', {
-            style: {
-              ...style.lodTip,
-              left: 'clamp(96px, ' + tipLeft.toFixed(2) + '%, calc(100% - 96px))',
+            h('div', { style: style.lodTipHead },
+              h('i', { style: { ...style.lodTipDot, background: active.color } }),
+              active.label),
+            h('div', { style: style.lodTipFigure }, '≈' + formatTokens(active.tokens) + ' tokens'),
+            h('div', { style: style.lodTipNote },
+              active.shareUsed + '% 占已用上下文'
+              + (active.windowShare === undefined ? '' : ' · 占窗口 ' + active.windowShare)))),
+          series.length === 0 ? null : h('div', {
+            style: style.lodLegend,
+            'data-ctxlod-legend': '',
+          }, series.map(item => {
+            const key = 'group:' + item.key
+            const activeChip = hoverKey === key
+            return h('button', {
+              key: item.key,
+              type: 'button',
+              'data-ctxlod-legend-chip': item.key,
+              'aria-label': item.label + ' 约 ' + formatTokens(item.tokens) + ' tokens，占已用上下文 '
+                + item.percent + '%',
+              style: {
+                ...style.lodChip,
+                background: activeChip ? 'var(--dsw-alias-interactive-bg-hover)' : 'transparent',
+              },
+              onMouseEnter: () => setHoverKey(key),
+              onMouseLeave: () => setHoverKey(current => current === key ? null : current),
+              onFocus: () => setHoverKey(key),
+              onBlur: () => setHoverKey(current => current === key ? null : current),
             },
-            role: 'tooltip',
-            'data-ctxlod-meter-tip': active.key,
-          },
-          h('div', { style: style.lodTipHead }, active.label),
-          h('div', { style: style.lodTipFigure },
-            '≈' + formatTokens(active.tokens) + ' tokens · ' + active.shareUsed + '% 占已用上下文'),
-          active.windowShare === undefined
-            ? null
-            : h('div', { style: style.lodTipNote }, '占窗口 ' + active.windowShare))),
-        h('div', { style: style.lodSaved },
-          h('span', { style: style.lodSavedStrong }, '节省 ' + formatTokens(ledger.savedTokens) + ' tokens'),
-          h('span', { style: style.lodSavedStrong }, '等效成本估算 ↓ ' + formatSavedPercent(ledger.savedPercent)),
-          h('span', null,
-            '已折叠原始 ' + formatTokens(ledger.archivedRawTokens)
-            + ' → 在屏卡片 ' + formatTokens(ledger.surfaceCardTokens))))
+            h('i', { style: { ...style.lodChipDot, background: item.color } }),
+            h('span', { style: style.lodChipLabel }, item.label),
+            h('span', { style: style.lodChipNums },
+              '≈' + formatTokens(item.tokens),
+              h('em', { style: style.lodChipPct }, item.percent + '%')))
+          }))))
     }
 
     /** Right-hand Session panel section, alongside DSH's built-in Environment section. */
     function LodPanelSection(props) {
-      const raw = typeof props.useProjection === 'function'
-        ? props.useProjection(LEDGER_PROJECTION_KEY)
-        : undefined
-      const ledger = normalizeLedger(raw)
-      if (ledger === null) return null
+      const projector = typeof props.useProjection === 'function' ? props.useProjection : undefined
+      const raw = projector === undefined ? undefined : projector(LEDGER_PROJECTION_KEY)
+      const pressure = projector === undefined ? undefined : projector('contextPressure')
+      const breakdown = projector === undefined ? undefined : projector('contextBreakdown')
+      const base = normalizeLedger(raw)
+      const ledger = base === null ? null : anchoredLedger(base, pressure, breakdown)
+      if (ledger === null || ledger.totalTokens <= 0) return null
       return h('div', { style: style.lodPanel, 'data-ctxlod-panel': '' },
-        h(LodLedgerBody, { ledger }),
-        h('div', { style: style.lodFoot },
-          '只读估算 · 悬停或聚焦计量条查看各层占已用上下文与窗口的比例；'
-          + '等效成本按已折叠内容的 token 节省比例折算，不代表账单金额，不含缓存折扣与模型单价。'))
+        h(LodLedgerBody, { ledger }))
     }
 
     const FOLD_RECEIPT_KIND = 'ctxlod-fold-receipt'
@@ -589,7 +743,7 @@ window.__ModuleLoader__.load({
       // Very old records could store a multi-paragraph model narrative in
       // `summary`; keep those historical rows compact without rewriting them.
       const summary = raw.length === 0
-        ? id + ' · 上下文已折叠'
+        ? id + ' · 上下文已归档'
         : raw.length > 320 ? raw.slice(0, 319) + '…' : raw
       const seq = Number(event.seq)
       if (!Number.isSafeInteger(seq) || seq < 0) return null
@@ -658,13 +812,12 @@ window.__ModuleLoader__.load({
       return h('div', {
         style: style.receipt,
         role: 'note',
-        'aria-label': '上下文折叠统计：' + receipt.summary,
+        'aria-label': '上下文归档统计：' + receipt.summary,
         'data-ctxlod-receipt': String(receipt.id),
         'data-ctxlod-level': String(receipt.level),
       },
       h('div', { style: style.receiptHead },
-        h('span', { style: style.receiptMark }, 'LOD'),
-        h('strong', { style: style.receiptTitle }, '上下文已折叠'),
+        h('strong', { style: style.receiptTitle }, 'LOD ' + String(receipt.level) + ' 上下文归档'),
         h('span', { style: style.receiptScope }, '仅界面提示 · 不进入模型上下文')),
       h('div', { style: style.receiptBody }, receipt.summary))
     }

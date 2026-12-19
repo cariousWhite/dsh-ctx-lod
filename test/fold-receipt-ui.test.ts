@@ -156,19 +156,15 @@ describe('formal fold receipt conversation projection', () => {
       expect(definition.match(event)).toEqual({ id, role: 'start' })
     }
 
-    // Background/prebake records are not user/message replacements.
     expect(definition.match({ ...replacement(), type: 'plugin:ctxlod/lod2-artifact' })).toBeNull()
-    // Appended cards never imply a fold transition.
     expect(definition.match({ ...replacement(), surfaceOp: 'append' })).toBeNull()
     expect(definition.match({ ...replacement(), surfaceOp: undefined })).toBeNull()
-    // Replacement of some other plugin's context is not ours.
     expect(definition.match(replacement({ source: { kind: 'user', summary: 'L2-1 · 18.5 万 tokens' } }))).toBeNull()
-    // System messages are not visible user receipts.
     expect(definition.match({ ...replacement(), type: 'system/message' })).toBeNull()
     expect(definition.match(replacement({ source: { kind: 'ctxlod-lod0', summary: 'not a formal LOD' } }))).toBeNull()
   })
 
-  it('materializes a visible Chat node from the durable source receipt, never from model card text', () => {
+  it('materializes a visible Chat node with an explicit LOD level archive title, never from model card text', () => {
     const { definition, slots, React, walk } = createClient()
     const event = replacement()
     const location = { kind: 'session' }
@@ -208,19 +204,20 @@ describe('formal fold receipt conversation projection', () => {
     expect(root.type).toBe('div')
     expect(root.props.role).toBe('note')
     expect(root.props.style.borderLeft).toContain('--dsw-alias-brand-primary')
+    expect(root.props['aria-label']).toContain('上下文归档统计')
     expect(root.props['aria-label']).toContain(event.data.source.summary)
     const text = out.filter(item => typeof item === 'string')
-    expect(text).toContain('上下文已折叠')
+    expect(text).toContain('LOD 2 上下文归档')
+    expect(text).not.toContain('上下文已折叠')
+    expect(text).not.toContain('LOD 上下文已折叠')
     expect(text).toContain('仅界面提示 · 不进入模型上下文')
     expect(text).toContain(event.data.source.summary)
-    // The model card body is not copied into the visible receipt payload.
     expect(JSON.stringify(node)).not.toContain('MODEL-VISIBLE-CARD-BODY')
-    // It is an always-visible section, not a collapsed disclosure.
     expect(out.some(item => item?.type === 'details')).toBe(false)
   })
 
-  it('keeps legacy or partially missing receipts readable without changing their durable event', () => {
-    const { definition } = createClient()
+  it('keeps legacy or partially missing receipts readable with the archive-level title', () => {
+    const { definition, slots, React, walk } = createClient()
     const legacy = replacement({
       source: { kind: 'ctxlod-segment', segmentId: 'S1-1', summary: '   ' },
     })
@@ -232,8 +229,14 @@ describe('formal fold receipt conversation projection', () => {
     const state = definition.start({}, { event: legacy, role: 'start', location: { kind: 'session' } }, {})
     expect(state.id).toBe('S1-1')
     expect(state.level).toBe(1)
-    expect(state.summary).toBe('S1-1 · 上下文已折叠')
+    expect(state.summary).toBe('S1-1 · 上下文已归档')
     expect(JSON.stringify(legacy)).toBe(before)
+    const node = definition.buildViewNode({
+      key: 'legacy', kind: definition.kind, id: '92', matches: [], start: {}, state, current: new Map(),
+    })
+    const out: any[] = []
+    walk(React.createElement(slots.get('conversation.chat.node')!.component, { node }), out)
+    expect(out.filter(item => typeof item === 'string')).toContain('LOD 1 上下文归档')
 
     const oldNarrative = '第一段很长的历史摘要 '.repeat(100)
     const old = replacement({ source: { kind: 'ctxlod-lod2', cardId: 'L2-2', summary: oldNarrative } })
@@ -244,8 +247,6 @@ describe('formal fold receipt conversation projection', () => {
 
   it('orders delayed fold receipts by their covered turn span instead of asynchronous commit seq', () => {
     const { definition } = createClient()
-    // Real observed order: L1-16 committed first at seq 8707, then L1-15 at
-    // 8708. Their covered turn spans end at 8699 and 8285 respectively.
     const make = (seq: number, id: string, coveredMinSeq: number, coveredMaxSeq: number) => ({
       ...replacement({
         source: {
@@ -275,8 +276,6 @@ describe('formal fold receipt conversation projection', () => {
     expect([...states].sort((left, right) => left.anchorSeq - right.anchorSeq).map(state => state.id))
       .toEqual(['L1-15', 'L1-16', 'L1-17'])
 
-    // A higher-level fold follows the last turn it covers, regardless of the
-    // later log seq at which its asynchronous summary happened to commit.
     const parentEvent = {
       ...replacement({
         source: {
@@ -293,8 +292,6 @@ describe('formal fold receipt conversation projection', () => {
     }
     const parent = definition.start({}, { event: parentEvent, role: 'start', location: { kind: 'session' } }, {})
     expect(parent.anchorSeq).toBe(8699)
-
-    // Deriving the display anchor is read-only: durable events stay untouched.
     expect(JSON.stringify(events)).toBe(before)
     const state = states[1]!
     const node = definition.buildViewNode({
@@ -321,11 +318,11 @@ function ledgerFixture(overrides: Record<string, unknown> = {}): any {
     developerTokens: 2_000,
     toolsTokens: 7_000,
     meterSegments: [
-      { key: 'node:0', layer: 0, tokens: 67_000, count: 4, interimCount: 0 },
-      { key: 'card:8', layer: 1, tokens: 70_000, count: 1, interimCount: 0, firstId: 'L1-2', lastId: 'L1-2' },
-      { key: 'node:9', layer: 0, tokens: 60_000, count: 1, interimCount: 0 },
-      { key: 'card:11', layer: 1, tokens: 10_000, count: 1, interimCount: 1, firstId: 'S2-1', lastId: 'S2-1' },
-      { key: 'card:6', layer: 2, tokens: 13_000, count: 1, interimCount: 0, firstId: 'L2-1', lastId: 'L2-1' },
+      { key: 'node:0', meter: 'prompt', layer: 0, tokens: 67_000, count: 4, interimCount: 0 },
+      { key: 'card:8', meter: 'lod', layer: 1, tokens: 70_000, count: 1, interimCount: 0, firstId: 'L1-2', lastId: 'L1-2' },
+      { key: 'node:9', meter: 'raw', layer: 0, tokens: 60_000, count: 1, interimCount: 0 },
+      { key: 'card:11', meter: 'lod', layer: 1, tokens: 10_000, count: 1, interimCount: 1, firstId: 'S2-1', lastId: 'S2-1' },
+      { key: 'card:6', meter: 'lod', layer: 2, tokens: 13_000, count: 1, interimCount: 0, firstId: 'L2-1', lastId: 'L2-1' },
     ],
     layers: [
       {
@@ -339,7 +336,7 @@ function ledgerFixture(overrides: Record<string, unknown> = {}): any {
           { id: 'S2-1', seq: 11, tokens: 10_000, rawTokens: 100_000, interim: true },
         ],
       },
-      { level: 0, tokens: 100_000, count: 3, interimCount: 0, rawTokens: 0, cards: [] },
+      { level: 0, tokens: 60_000, count: 1, interimCount: 0, rawTokens: 0, cards: [] },
     ],
     archivedRawTokens: 1_300_000,
     surfaceCardTokens: 93_000,
@@ -349,16 +346,66 @@ function ledgerFixture(overrides: Record<string, unknown> = {}): any {
   }
 }
 
-function panelProps(raw: any) {
-  return { useProjection: (key: string) => key === 'ctxlodLayers' ? raw : undefined }
+function panelProps(raw: any, extras: Record<string, unknown> = {}) {
+  return {
+    useProjection: (key: string) => key === 'ctxlodLayers' ? raw : extras[key],
+  }
 }
 
 function segmentOf(out: any[], key: string): any {
   return out.find(item => item?.props?.['data-ctxlod-meter-seg'] === key)
 }
 
+function chipOf(out: any[], key: string): any {
+  return out.find(item => item?.props?.['data-ctxlod-legend-chip'] === key)
+}
+
 describe('user-visible LOD context meter', () => {
-  it('sizes model-ordered layer slices against the context window and exposes hover/focus details', () => {
+  it('anchors the headline and layer weights to rc4 contextPressure like dsh-context', () => {
+    const client = createClient()
+    const panel = client.slots.get('conversation.session.panel.section')!.component
+    const raw = ledgerFixture({
+      totalTokens: 160_000,
+      meterSegments: [
+        { key: 'node:0', meter: 'prompt', layer: 0, tokens: 20_000, count: 2, interimCount: 0 },
+        { key: 'card:1', meter: 'lod', layer: 1, tokens: 100_000, count: 10, interimCount: 0 },
+        { key: 'node:2', meter: 'raw', layer: 0, tokens: 40_000, count: 3, interimCount: 0 },
+      ],
+    })
+    const props = panelProps(raw, {
+      contextPressure: { projectedTokens: 220_000, pressureTokens: 210_000, contextWindow: 1_000_000 },
+      contextBreakdown: { systemTokens: 6_600, toolsTokens: 13_900, messageTokens: 170_000 },
+    })
+    const out = client.render(panel, props)
+    const text = out.filter(item => typeof item === 'string').join('')
+    expect(text).toContain('22万')
+    expect(text).toContain('/ 1m tokens')
+    expect(text).toContain('22%')
+    const tokens = (key: string) => parseFloat(segmentOf(out, key).props.style.width)
+    expect(tokens('node:0')).toBeGreaterThan(10)
+    expect(tokens('node:0')).toBeLessThan(11.5)
+    expect(tokens('card:1')).toBeGreaterThan(63)
+    expect(tokens('card:1')).toBeLessThan(65)
+    expect(tokens('node:2')).toBeGreaterThan(25)
+    expect(tokens('node:2')).toBeLessThan(27)
+    expect(tokens('node:0') + tokens('card:1') + tokens('node:2')).toBeCloseTo(100, 8)
+    expect(chipOf(out, 'prompt')?.props['aria-label']).toContain('约 2.4万 tokens')
+    // The host values fall back to pressureTokens and then the local ledger;
+    // they never mutate the read-only projection fixture.
+    const fallback = client.render(panel, panelProps(raw, {
+      contextPressure: { projectedTokens: 0, pressureTokens: 180_000, contextWindow: 500_000 },
+      contextBreakdown: { systemTokens: 6_600, toolsTokens: 13_900, messageTokens: 150_000 },
+    }))
+    const fallbackText = fallback.filter(item => typeof item === 'string').join('')
+    expect(fallbackText).toContain('18万')
+    expect(fallbackText).toContain('/ 50万 tokens')
+    expect(fallbackText).toContain('36%')
+    expect(raw.totalTokens).toBe(160_000)
+    expect(raw.contextWindow).toBe(1_000_000)
+    expect(raw.meterSegments[1].tokens).toBe(100_000)
+  })
+
+  it('fills the whole bar from used context, uses Chinese units and the vivid dsh-context palette', () => {
     const client = createClient()
     const panel = client.slots.get('conversation.session.panel.section')!.component
     const raw = ledgerFixture()
@@ -367,17 +414,17 @@ describe('user-visible LOD context meter', () => {
     const root = out.find(item => item?.props?.['data-ctxlod-panel'] !== undefined)
     expect(root).toBeDefined()
     const text = out.filter(item => typeof item === 'string').join('')
-    expect(text).toContain('220K tokens')
-    expect(text).toContain('/ 1M')
+    expect(text).toContain('22万')
+    expect(text).toContain('/ 1m tokens')
     expect(text).toContain('22%')
-    expect(text).toContain('节省 1.21M tokens')
-    expect(text).toContain('等效成本估算 ↓ 92.8%')
-    expect(text).toContain('已折叠原始 1.3M → 在屏卡片 93K')
+    expect(text).toContain('上下文已用')
+    expect(text).not.toContain('节省')
+    expect(text).not.toContain('等效成本')
+    expect(text).not.toContain('已折叠原始')
     expect(text).not.toContain('L2-1')
     expect(text).not.toContain('L1-2')
     expect(text).not.toContain('S2-1')
     expect(text).not.toContain('张归档卡')
-    expect(text).not.toContain('未折叠原文')
     expect(JSON.stringify(root)).not.toContain('MODEL-VISIBLE-CARD-BODY')
     expect(out.some(item => item?.props?.['data-ctxlod-dialog'] !== undefined)).toBe(false)
     expect(out.some(item => item?.props?.['data-ctxlod-dock'] !== undefined)).toBe(false)
@@ -385,17 +432,16 @@ describe('user-visible LOD context meter', () => {
     const meter = out.find(item => item?.props?.['data-ctxlod-meter'] !== undefined)
     expect(meter).toBeDefined()
     expect(meter.props.role).toBe('group')
-    expect(meter.props['aria-label']).toContain('LOD0 · 未压缩上下文 约 67K tokens，占已用上下文 30%，占窗口 6.7%')
-    expect(meter.props['aria-label']).toContain('LOD1 · L1-2 约 70K tokens，占已用上下文 32%，占窗口 7%')
-    expect(meter.props['aria-label']).not.toContain('系统提示')
-    expect(meter.props['aria-label']).not.toContain('工具定义')
+    expect(meter.props['aria-label']).toContain('系统提示词 约 6.7万 tokens，占已用上下文 30%，占窗口 6.7%')
+    expect(meter.props['aria-label']).toContain('LOD1 · L1-2 约 7万 tokens，占已用上下文 32%，占窗口 7%')
+    expect(meter.props['aria-label']).toContain('原文 约 6万 tokens，占已用上下文 27%，占窗口 6%')
 
     const expected = [
-      ['node:0', 0, 6.7],
-      ['card:8', 6.7, 7],
-      ['node:9', 13.7, 6],
-      ['card:11', 19.7, 1],
-      ['card:6', 20.7, 1.3],
+      ['node:0', 0, 30.454545],
+      ['card:8', 30.454545, 31.818182],
+      ['node:9', 62.272727, 27.272727],
+      ['card:11', 89.545454, 4.545455],
+      ['card:6', 94.090909, 5.909091],
     ] as const
     expect(out
       .filter(item => item?.props?.['data-ctxlod-meter-seg'] !== undefined)
@@ -404,24 +450,23 @@ describe('user-visible LOD context meter', () => {
     for (const [key, left, width] of expected) {
       const segment = segmentOf(out, key)
       expect(segment, key).toBeDefined()
-      expect(parseFloat(segment.props.style.left)).toBeCloseTo(left, 5)
-      expect(parseFloat(segment.props.style.width)).toBeCloseTo(width, 5)
+      expect(parseFloat(segment.props.style.left)).toBeCloseTo(left, 4)
+      expect(parseFloat(segment.props.style.width)).toBeCloseTo(width, 4)
       expect(segment.props.tabIndex).toBe(0)
       widthSum += parseFloat(segment.props.style.width)
     }
-    // Contiguous uncompressed pieces form one LOD0 run in their real model
-    // order; only folded cards take LOD colors, never content-type colors.
-    for (const key of ['node:0', 'node:9']) {
-      expect(segmentOf(out, key).props.style.background).toBe('var(--dsw-alias-label-tertiary)')
-    }
-    expect(segmentOf(out, 'card:8').props.style.background).not.toBe('var(--dsw-alias-label-tertiary)')
-    expect(segmentOf(out, 'card:6').props.style.background)
-      .not.toBe(segmentOf(out, 'card:8').props.style.background)
-    // Colored fill equals the 22% window occupancy; the rest is the host track.
-    expect(widthSum).toBeCloseTo(22, 5)
+    expect(widthSum).toBeCloseTo(100, 5)
+    expect(segmentOf(out, 'node:0').props.style.background).toBe('var(--color-indigo-500)')
+    expect(segmentOf(out, 'node:9').props.style.background).toBe('var(--color-green-500)')
+    expect(segmentOf(out, 'card:8').props.style.background).toBe('var(--color-blue-500)')
+    expect(segmentOf(out, 'card:6').props.style.background).toBe('var(--color-orange-500)')
+
+    expect(chipOf(out, 'prompt')?.props['aria-label']).toContain('系统提示词 约 6.7万 tokens，占已用上下文 30%')
+    expect(chipOf(out, 'lod:1')?.props['aria-label']).toContain('LOD1 约 8万 tokens，占已用上下文 36%')
+    expect(chipOf(out, 'raw')?.props['aria-label']).toContain('原文 约 6万 tokens，占已用上下文 27%')
+    expect(chipOf(out, 'lod:2')?.props['aria-label']).toContain('LOD2 约 1.3万 tokens，占已用上下文 6%')
     expect(out.some(item => item?.props?.['data-ctxlod-meter-tip'] !== undefined)).toBe(false)
 
-    // Pointer hover: only the hovered segment is bright, the others dim.
     segmentOf(out, 'card:8').props.onMouseEnter()
     out = client.render(panel, props)
     const tip = out.find(item => item?.props?.['data-ctxlod-meter-tip'] !== undefined)
@@ -429,7 +474,9 @@ describe('user-visible LOD context meter', () => {
     expect(tip.props.role).toBe('tooltip')
     expect(tip.props['data-ctxlod-meter-tip']).toBe('card:8')
     const tipText = out.filter(item => typeof item === 'string').join('')
-    expect(tipText).toContain('LOD1 · L1-2≈70K tokens · 32% 占已用上下文占窗口 7%')
+    expect(tipText).toContain('LOD1 · L1-2')
+    expect(tipText).toContain('≈7万 tokens')
+    expect(tipText).toContain('32% 占已用上下文 · 占窗口 7%')
     expect(tip.props.style.left).toContain('clamp(96px,')
     expect(segmentOf(out, 'card:8').props.style.opacity).toBe(1)
     expect(segmentOf(out, 'card:8').props.style.filter).toBe('brightness(1.18)')
@@ -439,27 +486,38 @@ describe('user-visible LOD context meter', () => {
     out = client.render(panel, props)
     expect(out.some(item => item?.props?.['data-ctxlod-meter-tip'] !== undefined)).toBe(false)
 
-    // Keyboard focus works on an uncompressed run and exposes both denominators.
+    // Hovering a legend chip highlights every model-ordered run of that group.
+    chipOf(out, 'lod:1').props.onMouseEnter()
+    out = client.render(panel, props)
+    expect(segmentOf(out, 'card:8').props.style.opacity).toBe(1)
+    expect(segmentOf(out, 'card:11').props.style.opacity).toBe(1)
+    expect(segmentOf(out, 'card:6').props.style.opacity).toBe(0.35)
+    expect(chipOf(out, 'lod:1').props.style.background).toBe('var(--dsw-alias-interactive-bg-hover)')
+    chipOf(out, 'lod:1').props.onMouseLeave()
+    out = client.render(panel, props)
+
     segmentOf(out, 'node:0').props.onFocus()
     out = client.render(panel, props)
     const focusedTip = out.find(item => item?.props?.['data-ctxlod-meter-tip'] !== undefined)
     expect(focusedTip.props['data-ctxlod-meter-tip']).toBe('node:0')
     const focusedText = out.filter(item => typeof item === 'string').join('')
-    expect(focusedText).toContain('LOD0 · 未压缩上下文≈67K tokens · 30% 占已用上下文占窗口 6.7%')
+    expect(focusedText).toContain('系统提示词')
+    expect(focusedText).toContain('≈6.7万 tokens')
+    expect(focusedText).toContain('30% 占已用上下文 · 占窗口 6.7%')
     segmentOf(out, 'node:0').props.onBlur()
     out = client.render(panel, props)
     expect(out.some(item => item?.props?.['data-ctxlod-meter-tip'] !== undefined)).toBe(false)
   })
 
-  it('uses used tokens as an explicit fallback when the context window is unknown', () => {
+  it('keeps the used-context bar full while showing unknown window explicitly', () => {
     const client = createClient()
     const panel = client.slots.get('conversation.session.panel.section')!.component
     const raw = ledgerFixture({ contextWindow: undefined })
     const props = panelProps(raw)
     let out = client.render(panel, props)
     const text = out.filter(item => typeof item === 'string').join('')
-    expect(text).toContain('窗口未知')
-    expect(text).not.toContain('/ 1M')
+    expect(text).toContain('22万 tokens · 窗口未知')
+    expect(text).not.toContain('/ 1m')
     expect(text).toContain('—')
     let sum = 0
     for (const key of ['node:0', 'card:8', 'node:9', 'card:11', 'card:6']) {
@@ -472,22 +530,25 @@ describe('user-visible LOD context meter', () => {
     const tip = out.find(item => item?.props?.['data-ctxlod-meter-tip'] !== undefined)
     expect(tip).toBeDefined()
     const tipText = out.filter(item => typeof item === 'string').join('')
-    expect(tipText).toContain('LOD1 · L1-2≈70K tokens · 32% 占已用上下文')
+    expect(tipText).toContain('LOD1 · L1-2')
+    expect(tipText).toContain('≈7万 tokens')
+    expect(tipText).toContain('32% 占已用上下文')
     expect(tipText).not.toContain('占窗口')
     expect(segmentOf(out, 'card:8').props['aria-label']).not.toContain('占窗口')
   })
 
-  it('labels a contiguous same-level card run by count without rendering its cards', () => {
+  it('labels a contiguous same-level run by count without rendering its cards', () => {
     const client = createClient()
     const panel = client.slots.get('conversation.session.panel.section')!.component
     const raw = ledgerFixture({
+      totalTokens: 186_800,
       meterSegments: [
-        { key: 'node:0', layer: 0, tokens: 50_000, count: 3, interimCount: 0 },
+        { key: 'node:0', meter: 'prompt', layer: 0, tokens: 16_800, count: 3, interimCount: 0 },
         {
-          key: 'card:4', layer: 1, tokens: 100_000, count: 3, interimCount: 1,
+          key: 'card:4', meter: 'lod', layer: 1, tokens: 100_000, count: 3, interimCount: 1,
           firstId: 'L1-1', lastId: 'L1-3',
         },
-        { key: 'node:7', layer: 0, tokens: 70_000, count: 1, interimCount: 0 },
+        { key: 'node:7', meter: 'raw', layer: 0, tokens: 70_000, count: 1, interimCount: 0 },
       ],
     })
     const props = panelProps(raw)
@@ -496,16 +557,18 @@ describe('user-visible LOD context meter', () => {
     expect(text).not.toContain('L1-1')
     expect(text).not.toContain('L1-3')
     const run = segmentOf(out, 'card:4')
-    expect(run.props['aria-label']).toContain('LOD1 · 3 张归档卡（含 1 张阶段卡） 约 100K tokens')
-    expect(run.props['aria-label']).toContain('45% 占已用上下文 · 占窗口 10%')
+    expect(run.props['aria-label']).toContain('LOD1 · 3 张归档卡（含 1 张阶段卡） 约 10万 tokens')
+    expect(run.props['aria-label']).toContain('占已用上下文 54%，占窗口 10%')
     run.props.onMouseEnter()
     out = client.render(panel, props)
     expect(out.some(item => item?.props?.['data-ctxlod-meter-tip'] === 'card:4')).toBe(true)
-    expect(out.filter(item => typeof item === 'string').join(''))
-      .toContain('LOD1 · 3 张归档卡（含 1 张阶段卡）≈100K tokens · 45% 占已用上下文占窗口 10%')
+    const tipText = out.filter(item => typeof item === 'string').join('')
+    expect(tipText).toContain('LOD1 · 3 张归档卡（含 1 张阶段卡）')
+    expect(tipText).toContain('≈10万 tokens')
+    expect(tipText).toContain('54% 占已用上下文 · 占窗口 10%')
   })
 
-  it('clips overflowing usage to the window track and never renders a card list', () => {
+  it('normalizes over-window usage into a 100% used bar and never renders a card list', () => {
     const client = createClient()
     const panel = client.slots.get('conversation.session.panel.section')!.component
     const cards = Array.from({ length: 15 }, (_, index) => ({
@@ -516,19 +579,16 @@ describe('user-visible LOD context meter', () => {
       totalTokens: 205_000,
       contextWindow: 200_000,
       meterSegments: [
-        { key: 'card:1', layer: 1, tokens: 180_000, count: 1, interimCount: 0, firstId: 'L1-1', lastId: 'L1-1' },
-        { key: 'node:2', layer: 0, tokens: 25_000, count: 2, interimCount: 0 },
+        { key: 'card:1', meter: 'lod', layer: 1, tokens: 180_000, count: 1, interimCount: 0, firstId: 'L1-1', lastId: 'L1-1' },
+        { key: 'node:2', meter: 'raw', layer: 0, tokens: 25_000, count: 2, interimCount: 0 },
       ],
     })
     const out = client.render(panel, panelProps(raw))
-    let widthSum = 0
-    for (const key of ['card:1', 'node:2']) {
-      const segment = segmentOf(out, key)
-      const width = parseFloat(segment.props.style.width)
-      expect(width).toBeGreaterThanOrEqual(0)
-      widthSum += width
-    }
-    expect(widthSum).toBeCloseTo(100, 5)
+    const cardWidth = parseFloat(segmentOf(out, 'card:1').props.style.width)
+    const rawWidth = parseFloat(segmentOf(out, 'node:2').props.style.width)
+    expect(cardWidth).toBeCloseTo(180_000 / 205_000 * 100, 5)
+    expect(rawWidth).toBeCloseTo(25_000 / 205_000 * 100, 5)
+    expect(cardWidth + rawWidth).toBeCloseTo(100, 5)
     const text = out.filter(item => typeof item === 'string').join('')
     expect(text).not.toContain('L1-12')
     expect(text).not.toContain('+3 张')
@@ -538,7 +598,18 @@ describe('user-visible LOD context meter', () => {
   it('stays absent until the Host projection exists and defensively ignores malformed values', () => {
     const client = createClient()
     const panel = client.slots.get('conversation.session.panel.section')!.component
-    for (const raw of [undefined, null, {}, { version: 1, layers: 'bad' }, { version: 1, totalTokens: -1, layers: [] }]) {
+    for (const raw of [
+      undefined,
+      null,
+      {},
+      { version: 1, layers: 'bad' },
+      { version: 1, totalTokens: -1, layers: [] },
+      {
+        ...ledgerFixture(),
+        meterSegments: [{ key: 'legacy', layer: 0, tokens: 10, count: 1, interimCount: 0 }],
+      },
+      ledgerFixture({ totalTokens: 0, meterSegments: [], layers: [] }),
+    ]) {
       const out = client.render(panel, panelProps(raw))
       expect(out).toEqual([])
     }
