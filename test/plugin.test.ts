@@ -1,12 +1,24 @@
 import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { CompactionConflictError } from '../src/host/guard.js'
-import { Config, Orchestrator, apply, inject, name } from '../src/host/index.js'
+import {
+  Config,
+  Orchestrator,
+  apply,
+  contextLedgerProjectionDefinition,
+  inject,
+  name,
+} from '../src/host/index.js'
 import { FakeSession, fakeAgent, userEvent } from './fixtures.js'
 
-function createPluginContext(compaction?: unknown, liveAgents: any[] = []): any {
+function createPluginContext(
+  compaction?: unknown,
+  liveAgents: any[] = [],
+  sessionProjections?: unknown,
+): any {
   const tools: any[] = []
   const sections: any[] = []
+  const warnings: string[] = []
   const listeners = new Map<string, Function[]>()
   const compListeners = new Map<string, Function[]>()
   const cleanups: (() => void)[] = []
@@ -28,7 +40,7 @@ function createPluginContext(compaction?: unknown, liveAgents: any[] = []): any 
   }
 
   const ctx: any = {
-    logger: { warn() {} },
+    logger: { warn(message: unknown) { warnings.push(String(message)) } },
     tools: {
       register(tool: any) {
         tools.push(tool)
@@ -62,6 +74,9 @@ function createPluginContext(compaction?: unknown, liveAgents: any[] = []): any 
           },
         })
       }
+      if (sessionProjections !== undefined && deps.includes('sessionProjections')) {
+        callback({ sessionProjections })
+      }
     },
     async emit(event: string, ...args: any[]) {
       for (const listener of [...(listeners.get(event) ?? [])]) await listener(...args)
@@ -72,7 +87,7 @@ function createPluginContext(compaction?: unknown, liveAgents: any[] = []): any 
     },
     get active() { return active },
   }
-  return { ctx, tools, sections, listeners, compListeners }
+  return { ctx, tools, sections, listeners, compListeners, warnings }
 }
 
 describe('Cordis host entry', () => {
@@ -189,6 +204,50 @@ describe('Cordis host entry', () => {
     ctx.dispose()
     expect(tools).toEqual([])
     expect(sections).toEqual([])
+  })
+
+  it('publishes the read-only ctxlodLayers projection on rc4 and disposes its handle with the plugin', async () => {
+    let finish!: (handle: any) => void
+    const register = vi.fn(() => new Promise(resolve => { finish = resolve }))
+    const host = createPluginContext(undefined, [], { register })
+    apply(host.ctx, {})
+    await Promise.resolve()
+    expect(register).toHaveBeenCalledTimes(1)
+    expect(register).toHaveBeenCalledWith(contextLedgerProjectionDefinition)
+
+    let disposed = 0
+    finish({ dispose: async () => { disposed += 1 } })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(disposed).toBe(0)
+    host.ctx.dispose()
+    await Promise.resolve()
+    expect(disposed).toBe(1)
+  })
+
+  it('releases a registration that becomes ready after teardown and treats the service as optional', async () => {
+    let finish!: (handle: any) => void
+    const late = createPluginContext(undefined, [], {
+      register: () => new Promise(resolve => { finish = resolve }),
+    })
+    apply(late.ctx, {})
+    await Promise.resolve()
+    late.ctx.dispose()
+    let disposed = 0
+    finish({ dispose: async () => { disposed += 1 } })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(disposed).toBe(1)
+
+    const legacy = createPluginContext()
+    expect(() => apply(legacy.ctx, {})).not.toThrow()
+    legacy.ctx.dispose()
+
+    const failed = createPluginContext(undefined, [], {
+      register: vi.fn(async () => { throw new Error('projection duplicate') }),
+    })
+    expect(() => apply(failed.ctx, {})).not.toThrow()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(failed.warnings.some(message => message.includes('ctxlodLayers') && message.includes('projection duplicate'))).toBe(true)
+    failed.ctx.dispose()
   })
 
   it('forwards historical card sourceSpans from ctx_recall to the orchestrator heat callback', async () => {

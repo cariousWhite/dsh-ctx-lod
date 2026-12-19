@@ -1,6 +1,6 @@
 # `dsh-ctx-lod` 终版架构、设计与开发方案（SPEC v3.0 — 唯一权威口径）
 
-> **核心定位**：面向 DSH（DeepSeek Harness `0.3.0-rc.2`）的高精度、高缓存命中、分层独立配额上下文管理插件。
+> **核心定位**：面向 DSH（DeepSeek Harness `0.3.0-rc.2` 及后续 `rc4`）的高精度、高缓存命中、分层独立配额上下文管理插件。
 > **核心哲学**：把模型从“不知道自己不知道”转化为**“知道自己不知道，且手握精确坐标随时逐级无损拉回”**。
 > **核心类比（UE5 Nanite / HLOD）**：
 > - **高模（LOD0）**：DSH 原生 append-only 会话日志（唯一无损真源，以 `seq` 为全系统唯一坐标）。
@@ -149,7 +149,8 @@
 * **媒体直达**：`id="M-1"` 从历史事件与卡片 `mediaRefs` 定位最早来源 `seq`/`attachmentId`，直接返回真实多模态 `{ type: 'image', attachment }` 块与简要来源头。
 * **关键词检索**：仅 `query` 扫描会话日志（默认正文/工具调用/结果/图片占位，不含 reasoning，除非显式 `include`）；默认排除 `system/message`（工具表说明）、`request/header`、整个历史 `ctx_recall` 调用树（含外层 `run_code` 的调用与结果回声）；`id + query` 只扫描指定正式归档或后台砖的 `sourceSpans` 覆盖范围。同一 `seq` 只保留最优 1 条命中；排序优先级为 用户正文 → 正式归档 → 助手正文 → 有效工具结果 → `developer` → `tool/call`。每条命中给出 `seq`、事件类型、所属归档 `cardId`（若已折叠）与约 300 字符上下文窗口；受 `limit` 最多 20 条与 16KB 页上限，`offset` 为排序去重后命中数、`nextOffset` 续页。
 * **精确原文回读**：`seq` 模式保留区间/列表、单 `seq` `grep`/`offset`、窗口化 `tool/call ↔ tool/result` 配对、真图水合、历史卡片识别（同时兼容旧格式与缺少 `cardId` 的旧 `data.source`）与迟到自总结区间包含/相交匹配。`readFoldCoverage` 与 `ctx_recall` 同样识别 `ctxlod-segment`（`level: 'lod1'`、`stage: 'in-turn-segment'`）：其 `sourceSpans` 覆盖的原始事件仍标记为该临时段折叠，超级单轮中途查阅原文不失灵。
-* **折叠上屏展示（用户可见）**：LOD1、interim `ctxlod-segment` 与 LOD2+ 仅在正式 `surfaceOp: replace` 写入时生成 `form: 'notice'` 的中文 `source.summary` 一行收据：正式编号、覆盖范围、压缩前后 token 与压缩比、是否含趁热自总结、重力合并状态。DSH `0.3.0-rc.2` 把替换副本保留为仅模型可见的 surface，不将其渲染成普通注入的 `notice` 行；因此 `client.js` 另经公开的 `uiConversation.events.register` 注册只读 `ctxlod-fold-receipt` conversation definition，并只在 `conversation.chat.node` 的该 keyed 槽位渲染一条始终可见的用户收据卡（标题、收据正文与“仅界面提示 · 不进入模型上下文”说明）。投影只匹配 `user/message`、`surfaceOp.op === 'replace'` 且来源为 `ctxlod-lodN` 或 `ctxlod-segment` 的持久事件，固定置于可折叠流程之外；后台预烤侧车、append 消息和其他插件的替换均不匹配。UI 不改写事件、不追加日志、不发请求，也不改原生 Markdown 卡片正文、`deriveMessages()` 或前缀缓存边界；其状态全部从已有替换事件的只读元数据确定性派生，故重启可重建。LOD2+ 原模型摘要另存可选 `modelSummary`。
+* **折叠上屏展示（用户可见）**：LOD1、interim `ctxlod-segment` 与 LOD2+ 仅在正式 `surfaceOp: replace` 写入时生成 `form: 'notice'` 的中文 `source.summary` 一行收据：正式编号、覆盖范围、压缩前后 token 与压缩比、是否含趁热自总结、重力合并状态。DSH `0.3.0-rc.2` 把替换副本保留为仅模型可见的 surface，不将其渲染成普通注入的 `notice` 行；因此 `client.js` 另经公开的 `uiConversation.events.register` 注册只读 `ctxlod-fold-receipt` conversation definition，并只在 `conversation.chat.node` 的该 keyed 槽位渲染一条始终可见的用户收据卡（标题、收据正文与“仅界面提示 · 不进入模型上下文”说明）。投影只匹配 `user/message`、`surfaceOp.op === 'replace'` 且来源为 `ctxlod-lodN` 或 `ctxlod-segment` 的持久事件，固定置于可折叠流程之外；后台预烤侧车、append 消息和其他插件的替换均不匹配。UI 不改写事件、不追加日志、不发请求，也不改原生 Markdown 卡片正文、`deriveMessages()` 或前缀缓存边界；其状态全部从已有替换事件的只读元数据确定性派生，故重启可重建。LOD2+ 原模型摘要另存可选 `modelSummary`。用户收据的 UI 排序锚点取被覆盖范围的末端（`coveredMaxSeq` / `sourceSpans` 最大末端），而不是异步提交时的日志 `seq`；延迟落盘的较早归档（如 `L1-15` 在 `L1-16` 后提交）因此仍按归档顺序显示，且不修改持久事件自身的 `seq`、payload 或投影位置。
+* **当前在屏 LOD 占用与节省（rc4 用户可见账本）**：Host 向 `sessionProjections` 注册只读投影 `ctxlodLayers`（`stateVersion: 1`，`wire.view` 经 Zod 校验），纯同步折叠当前表面：自有正式/临时卡按 `source.kind`/`level` 分类（临时 `S-N` 单列在 LOD1）、其余普通消息为 LOD0，`system/message`、`developer/message` 与 `request/header.tools` 单列为固定开销；`request/context.contextWindow` 提供分母，受管 `plugin:ctxlod/state.calibrationK` 参与字符计价，`append` / `replace` 精确维护表面贡献，不统计后台侧车、artifact 或已下屏历史。视图给出 `totalTokens`、各层 token/卡数/卡清单、`systemTokens` / `developerTokens` / `toolsTokens`，以及仅按当前在屏折叠卡汇总的 `archivedRawTokens`、`surfaceCardTokens`、`savedTokens`、`savedPercent`（`savedTokens = archivedRaw - surfaceCard`）；被高阶卡吸收的父卡不重复计入。Client 在 rc4 公开的 `conversation.composer.dock` 以新 id `ctxlod` 追加第四个统计胶囊（节省 token 与按折叠 token 比例折算的等效成本降低），并在 `conversation.session.panel.section` 注册 `ctxlod-context` / `LOD 上下文` 右侧面板分区；两处共享同一投影，胶囊可点开分层明细弹层。所有数字均为估算口径：成本百分比只表示已折叠内容的 token 节省比例，不代表账单金额，不含缓存折扣与模型单价。该账本只读内存、不写会话日志，也不改模型卡片正文、`surface.summary`、`deriveMessages()` 或前缀缓存边界；旧版没有 `sessionProjections` 时静默不发布，Client 对应区域自然隐藏。
 
 ---
 
@@ -170,6 +171,8 @@
 
 插件中文展示元数据由 `package.json` 的 `exports`/`files` 暴露的 `locale/zh.json` 与 `locale/en.json` 提供；`src/config.ts` 导出覆盖全部 12 个公开配置项的原生 Schemastery `Config`，`client.js` 在受支持的 `plugins.bundle.config` 槽位注册分组可视化表单（核心配额与模型组、高级与实验开关组），保存前执行与宿主入口一致的 `prebake <= replace`、成对摘要路由及数值范围校验。配置保存不改变插件包标识、既有字段兼容性与 `computeConfigHash` 语义。
 
+`src/host/context-ledger.ts` 另提供 rc4 的 `ctxlodLayers` 只读会话投影；Host 在可选 `sessionProjections` 服务出现时等待注册并随插件卸载释放句柄，旧宿主无该服务时不影响既有能力。`client.js` 在 `conversation.composer.dock` 与 `conversation.session.panel.section` 注册的第四胶囊和右侧 `LOD 上下文` 分区均仅消费这一投影；投影缺失、非法或零数据时安全隐藏。
+
 ### 5.1 Fork 零重烤侧车继承与在途共享
 
 * seeded Fork 准备时只读发现祖先（优先 `header.parentSession`，普通 Fork 缺省时按继承前缀字节匹配 live peers，必要时经官方持久化只读 handle 回退）；只复制覆盖终点严格 `< inheritedEventCount` 的合法 `lod1-brick` / `turn-summary` / `turn-segment` / `artifact` 侧车，绝不复制触及或越过切点的未来记录。复制走 `safeAppendLodRecord`（`ignorable: true`）写入子日志，重复 prepare 幂等。
@@ -186,4 +189,5 @@
 * **原子性与投影安全**：LOD1/高阶替换使用宿主快照校验与原子批提交；重力系统合并保留组外 `retired` 退场语义，并拒绝以旧 section 覆盖日志中更晚的投影状态，模型可见内容与宿主 section 投影抑制解耦。热前缀 L2 烘焙按最新完整日志快照重放（含左侧更晚替换与最新 request/header）、再按当前表面最右目标父卡截断，缓存等待使用表面顺序而非日志 seq 大小；每次折叠提交后都会唤醒缓存等待者以清理已失效父卡任务。
 * **来源与持久化**：LOD1、高阶 artifact、摘要和段砖均为可重放侧车；来源跨度、冻结表面卡 token 与覆盖上界分别校验，半轮切片不会误用整轮砖。路径规范保留 UNC、磁盘根与 `/` 根，侧车恢复透传会话 cwd，Windows 路径大小写不敏感去重。
 * **Fork 与召回**：Fork 继承以完整覆盖终点严格早于切点为条件，过滤未来父卡引用；在途任务通过 live parent job 共享，历史发现先做首尾锚点抽检。`ctx_recall` 统一使用正式归档 id、按当前表面计算 `onScreen`，并支持准确分页、截断标记与可恢复原文；v1.1 增补 `file`/`tool`/`errorsOnly` 筛选、列表主题/关键文件速览、纯内存压缩收益与后台成本账单及同级 ID 区间批量预览。
-* **质量状态**：初轮 P0/P1/P2 共 33 项、第二轮复审检出的 4 High / 3 Medium / 5 Low 次生与残余项及第三轮尾项均已修复并配有对抗性回归；v1.1 增补中文插件元数据、原生配置表单、正式折叠收据与召回筛选/账单/批量预览测试；用户可见收据卡由 Client 只读会话投影呈现，并有匹配、payload、可见性与卸载回归。`typecheck`、全量 `vitest` 与 `tsc` 构建是最终合并门禁。
+* **用户可见统计**：正式折叠收据在聊天流中常驻显示并按覆盖范围排序；rc4 的第四统计胶囊、展开弹层与右侧 `LOD 上下文` 分区展示当前在屏分层占用、固定开销、累计节省 token 和估算等效成本下降。账本只读投影，独立于宿主原生 `contextBreakdown`（后者不扣减自定义替换），也不伪装为原生 compaction 事件。
+* **质量状态**：初轮 P0/P1/P2 共 33 项、第二轮复审检出的 4 High / 3 Medium / 5 Low 次生与残余项及第三轮尾项均已修复并配有对抗性回归；v1.1 增补中文插件元数据、原生配置表单、正式折叠收据与召回筛选/账单/批量预览测试；用户可见收据卡由 Client 只读会话投影呈现，并有匹配、payload、可见性与卸载回归；rc4 增补 Host `ctxlodLayers` 纯折叠/替换/临时段/校准/固定开销测试、投影注册与卸载清理测试，以及 Client 双入口渲染、胶囊弹层、异常投影降级与收据乱序回归。`typecheck`、全量 `vitest` 与 `tsc` 构建是最终合并门禁。

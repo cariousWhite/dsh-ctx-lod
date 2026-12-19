@@ -21,6 +21,10 @@ import { TurnSummarizer } from './turn-summarizer.js'
 import type { ForkLookup, ForkPersistenceLike } from './fork-inheritance.js'
 import { Config as ConfigSchema, liveConfig } from '../config.js'
 import { mergeRecallUsageLedgers } from './usage-ledger.js'
+import {
+  contextLedgerProjectionDefinition,
+  CONTEXT_LEDGER_PROJECTION_KEY,
+} from './context-ledger.js'
 
 export const name = 'ctxlod'
 export const inject = ['tools', 'sessions', 'agents', 'llm'] as const
@@ -284,6 +288,40 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
     }
     compactionCtx.on('agent/request-error', createOverflowBridge(compaction, ctx.logger))
   })
+
+  // Optional rc4 Host integration: publish a read-only view of the current
+  // surface by ctxlod level. Older profiles without sessionProjections keep
+  // all existing behavior and the Client panels simply render nothing.
+  ctx.inject(['sessionProjections'], (projectionCtx) => {
+    if (tornDown) return
+    const registrar = (projectionCtx as unknown as {
+      sessionProjections?: {
+        register(definition: typeof contextLedgerProjectionDefinition): Promise<unknown>
+      }
+    }).sessionProjections
+    if (registrar === undefined || typeof registrar.register !== 'function') return
+    void (async () => {
+      try {
+        const registered = await registrar.register(contextLedgerProjectionDefinition) as {
+          dispose?: () => Promise<void>
+        }
+        const dispose = typeof registered?.dispose === 'function'
+          ? () => { void Promise.resolve(registered.dispose!()).catch(() => {}) }
+          : undefined
+        if (dispose === undefined) return
+        if (tornDown) {
+          dispose()
+          return
+        }
+        disposers.push(dispose)
+      } catch (error: unknown) {
+        ctx.logger.warn(
+          'dsh-ctx-lod: could not register ' + CONTEXT_LEDGER_PROJECTION_KEY
+          + ': ' + (error instanceof Error ? error.message : String(error)),
+        )
+      }
+    })()
+  })
 }
 
 export * from './guard.js'
@@ -295,6 +333,7 @@ export * from './exp-turn-summary.js'
 export * from './hot-prefix.js'
 export * from './turn-summarizer.js'
 export * from './task-registry.js'
+export * from './context-ledger.js'
 export * from '../core/solver.js'
 export * from '../core/token-calibrator.js'
 export * from '../core/lod1.js'
