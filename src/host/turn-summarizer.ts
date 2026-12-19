@@ -522,6 +522,7 @@ export class TurnSummarizer implements Lod1BrickSource {
       this.followParentBrickJob(state, session, brick)
     }
     for (const segment of state.segments.values()) {
+      if (this.disposed || state.cancelled) return
       if (segment.record.status !== 'pending') continue
       if (!await this.followParentSegmentJob(state, session, segment)) {
         // No live parent worker owns this orphaned pending marker.
