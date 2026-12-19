@@ -1,0 +1,79 @@
+# Publish a tagged release to npm after building and running the full checks.
+#
+# The normal path uses npm trusted publishing (GitHub OIDC), so no long-lived
+# npm token is stored in the repository or in GitHub secrets. The package must
+# have a Trusted Publisher configured on npmjs.com for this repository and the
+# `publish.yml` workflow file.
+#
+# npm does not allow the very first version of a package to be published with
+# OIDC alone. For that one-time bootstrap, add an npm granular publish token as
+# the GitHub Actions secret `NPM_TOKEN`; once 0.1.0 exists on npm and its
+# Trusted Publisher is configured, delete that secret. Later tags then publish
+# through OIDC automatically.
+name: publish
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+  id-token: write # exchanged for a short-lived npm trusted-publishing credential
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Keep the optional bootstrap token scoped to the publish steps only.
+      - name: Detect optional bootstrap token
+        id: auth
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        shell: bash
+        run: |
+          if [ -n "$NPM_TOKEN" ]; then
+            echo "bootstrap=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "bootstrap=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.10
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+          cache: 'pnpm'
+
+      # Refuse to publish if the tag and package.json disagree.
+      - name: Check the tag matches package.json
+        shell: bash
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          version="$(node -p "require('./package.json').version")"
+          if [ "$tag" != "$version" ]; then
+            echo "tag $GITHUB_REF_NAME does not match package.json version $version" >&2
+            exit 1
+          fi
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      # Type-check, build dist/, and run the full Vitest suite before publishing.
+      - name: Check and build
+        run: pnpm run check
+
+      - name: Publish 0.1.0 with one-time bootstrap token
+        if: steps.auth.outputs.bootstrap == 'true'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --provenance --access public
+
+      - name: Publish with npm trusted publishing
+        if: steps.auth.outputs.bootstrap != 'true'
+        run: npm publish --provenance --access public
