@@ -39,7 +39,7 @@ describe('fold notice display receipts', () => {
       cardTokens: 12_345,
       gravityMerged: true,
       childCardIds: ['L1-1', 'L1-2', 'L1-9'],
-    })).toBe('L2-1 · 覆盖 L1-1~L1-9（seq 0-39） · 100.0 万 tokens → 1.2 万 tokens，压缩 98.8% · 无趁热自总结 · 重力合并：已消重')
+    })).toBe('L2-1 · 覆盖 L1-1~L1-9（seq 0-39） · 100.0 万 tokens → 1.2 万 tokens，压缩 98.8% · 重力合并：已消重')
   })
 
   it('uses compact Chinese units without losing small token counts', () => {

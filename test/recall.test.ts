@@ -1059,6 +1059,39 @@ describe('ctx_recall v1.1 structured filters, ledger, and batch preview', () => 
     await expect(executeRecall(session as any, { seq: '0', file: 'src/app.ts' })).rejects.toThrow(/cannot be combined/)
   })
 
+  it('does not classify false, zero, or an empty error object as an explicit failure', async () => {
+    const session = new FakeSession('recall-errors-empty-values', [
+      toolCallEvent(0, 'read', { filePath: 'src/a.ts' }, 'e0'),
+      toolResultEvent(1, 'e0', 'ok zero'),
+      toolCallEvent(2, 'read', { filePath: 'src/a.ts' }, 'e1'),
+      toolResultEvent(3, 'e1', 'ok false'),
+      toolCallEvent(4, 'read', { filePath: 'src/a.ts' }, 'e2'),
+      toolResultEvent(5, 'e2', 'ok object'),
+    ])
+    const events = await session.readEvents() as any[]
+    events[1].data.message.error = 0
+    events[3].data.message.error = false
+    events[5].data.message.error = {}
+    const result = await executeRecall(session as any, { errorsOnly: true, tool: 'read' })
+    expect(result.events).toEqual([])
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, result)).toEqual([])
+  })
+
+  it('keeps every active filter in a query continuation footer', async () => {
+    const session = new FakeSession('recall-query-filter-footer', [
+      toolCallEvent(0, 'read', { filePath: 'src/db.ts', note: 'timeout one' }, 'f1'),
+      toolCallEvent(1, 'read', { filePath: 'src/db.ts', note: 'timeout two' }, 'f2'),
+      toolCallEvent(2, 'read', { filePath: 'src/db.ts', note: 'timeout three' }, 'f3'),
+    ])
+    const result = await executeRecall(session as any, {
+      query: 'timeout', file: 'src/db.ts', tool: 'read', limit: 2,
+    })
+    expect(result.truncated).toBe(true)
+    expect(result.nextOffset).toBe(2)
+    expect(result.text).toContain('ctx_recall(query="timeout", file="src/db.ts", tool="read", offset=2, limit=2, include=["text", "tool_call", "tool_result", "image"])')
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, result)).toEqual([])
+  })
+
   it('returns session-level compression and live backend usage in list mode with schema validation', async () => {
     const session = new FakeSession('recall-list-ledger', [
       userEvent(0, 'alpha raw'),
@@ -1078,11 +1111,12 @@ describe('ctx_recall v1.1 structured filters, ledger, and batch preview', () => 
       total: { calls: 4, succeeded: 2, failed: 2, inputTokens: 2300, cacheReadTokens: 800, cacheWriteTokens: 160, outputTokens: 120, hotPrefixHits: 2, coldFallbacks: 1 },
     }
     const result = await executeRecall(session as any, { list: true, limit: 1 }, { usageLedger: () => ledger })
-    // Structured archives are page-only; compression/ledger cover the whole session.
+    // Structured archives are page-only; the compression receipt counts only
+    // formal cards that remain on the active surface (L1-2 is off-screen here).
     expect(result.archives).toHaveLength(1)
-    expect(result.compression).toEqual({ archivedRawTokens: 400, surfaceCardTokens: 20, compressionRatio: 0.95 })
+    expect(result.compression).toEqual({ archivedRawTokens: 100, surfaceCardTokens: 20, compressionRatio: 0.8 })
     expect(result.usageLedger).toEqual(ledger)
-    expect(result.text).toContain('archivedRawTokens=400 | surfaceCardTokens=20 | compressionRatio=95.0%')
+    expect(result.text).toContain('archivedRawTokens=100 | surfaceCardTokens=20 | compressionRatio=80.0%')
     expect(result.text).toContain('turn-summary: calls=2 | succeeded=1 | failed=1')
     expect(result.text).toContain('segment-summary: calls=1')
     expect(result.text).toContain('lod2+')
@@ -1092,6 +1126,22 @@ describe('ctx_recall v1.1 structured filters, ledger, and batch preview', () => 
     })
     expect(result.text).toContain('topic="ALPHA TOPIC"')
     expect(result.text).toContain('topFiles=src/alpha.ts')
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, result)).toEqual([])
+  })
+
+  it('does not double count historical L1 parents when an L2 card is the only active formal card', async () => {
+    const session = new FakeSession('recall-compression-nested', [
+      userEvent(0, 'raw one'), userEvent(1, 'raw two'),
+      lodCardEvent(2, 1, [[0, 0]], 'LOD1级归档，id：L1-1\nONE', { cardId: 'L1-1', rawTokens: 50_000, cardTokens: 5_000 }),
+      lodCardEvent(3, 1, [[1, 1]], 'LOD1级归档，id：L1-2\nTWO', { cardId: 'L1-2', rawTokens: 50_000, cardTokens: 5_000 }),
+      lodCardEvent(4, 2, [[0, 1]], 'LOD2级归档，id：L2-1\n### 阶段总览\nLEVEL2', {
+        cardId: 'L2-1', level: 2, childCardIds: ['L1-1', 'L1-2'], rawTokens: 100_000, cardTokens: 10_000,
+      }),
+    ])
+    session.setSurface([4], 4)
+    const result = await executeRecall(session as any, { list: true })
+    expect(result.compression).toEqual({ archivedRawTokens: 100_000, surfaceCardTokens: 10_000, compressionRatio: 0.9 })
+    expect(result.text).toContain('archivedRawTokens=100000 | surfaceCardTokens=10000 | compressionRatio=90.0%')
     expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, result)).toEqual([])
   })
 
@@ -1142,5 +1192,20 @@ describe('ctx_recall v1.1 structured filters, ledger, and batch preview', () => 
     }
     const filteredRange = await executeRecall(session as any, { id: 'L1-1..L1-3', tool: 'ctx_recall' })
     expect(filteredRange.events).toEqual([])
+  })
+
+  it('keeps later found previews and their order when an earlier range member is missing', async () => {
+    const session = new FakeSession('recall-range-missing-first', [
+      userEvent(0, 'raw two'), userEvent(1, 'raw three'),
+      lodCardEvent(2, 1, [[0, 0]], 'LOD1级归档，id：L1-2\nSECOND', { cardId: 'L1-2', rawTokens: 100, cardTokens: 20 }),
+      lodCardEvent(3, 1, [[1, 1]], 'LOD1级归档，id：L1-3\nTHIRD', { cardId: 'L1-3', rawTokens: 100, cardTokens: 30 }),
+    ])
+    session.setSurface([2, 3], 3)
+    const result = await executeRecall(session as any, { id: 'L1-1..L1-3' })
+    expect(result.batch?.map(item => item.id)).toEqual(['L1-2', 'L1-3'])
+    expect(result.batch?.map(item => item.topic)).toEqual(['SECOND', 'THIRD'])
+    expect(result.text).toContain('- id=L1-1 | not_found')
+    expect(result.text).toContain('3 requested, 2 found')
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, result)).toEqual([])
   })
 })

@@ -516,7 +516,7 @@ describe('Lod2Baker hot-prefix truncation with cache gate', () => {
       expect(cold).toContain(fixture.folds[0].text)
       expect(cold).not.toContain('FUTURE_AFTER_TARGET_SECRET')
       expect(baker.usageLedgerSnapshot(String(fixture.session.id)).lod2Plus).toMatchObject({
-        calls: 1, succeeded: 1, failed: 0, hotPrefixHits: 0, coldFallbacks: 1,
+        calls: 1, succeeded: 1, failed: 0, hotPrefixHits: 0, coldFallbacks: 0,
       })
     } finally {
       baker.dispose()
@@ -546,6 +546,9 @@ describe('Lod2Baker hot-prefix truncation with cache gate', () => {
       expect(options.tools).toBeUndefined()
       expect(options.system).toBeUndefined()
       expect(options.messages[0]?.content?.[0]?.text).toContain('以下是待压缩的 2 张已冻结 LOD1 归档')
+      expect(baker.usageLedgerSnapshot(String(fixture.session.id)).lod2Plus).toMatchObject({
+        calls: 1, succeeded: 1, failed: 0, hotPrefixHits: 0, coldFallbacks: 1,
+      })
     } finally {
       baker.dispose()
     }

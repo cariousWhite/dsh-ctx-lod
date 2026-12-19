@@ -1056,7 +1056,9 @@ export class Lod2Baker {
         parsed = parseLod2Output(textParts.join(''))
         coldSuccess = true
       } finally {
-        this.usageLedger.record(sessionId, 'lod2-plus', assembler.usage, coldSuccess, { coldFallback: true })
+        this.usageLedger.record(sessionId, 'lod2-plus', assembler.usage, coldSuccess, {
+          coldFallback: this.route === undefined,
+        })
       }
     }
 

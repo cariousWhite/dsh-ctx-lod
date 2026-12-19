@@ -59,7 +59,7 @@ export function formatFoldNotice(input: FoldNoticeInput): string {
   const ratio = raw > 0 ? Math.max(0, Math.min(100, (1 - card / raw) * 100)) : 0
   parts.push(formatNoticeTokens(raw) + ' → ' + formatNoticeTokens(card)
     + '，压缩 ' + ratio.toFixed(1) + '%')
-  parts.push(input.hasTurnSummary === true ? '含趁热自总结' : '无趁热自总结')
+  if (input.level === 1) parts.push(input.hasTurnSummary === true ? '含趁热自总结' : '无趁热自总结')
   parts.push(input.gravityMerged === true ? '重力合并：已消重' : '重力合并：无')
   return parts.join(' · ')
 }

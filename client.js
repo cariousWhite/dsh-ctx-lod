@@ -38,7 +38,11 @@ window.__ModuleLoader__.load({
       },
     ]
     const FIELDS = GROUPS.flatMap(group => group.fields)
-    const PAIRS = [['lod0PrebakeTokens', 'lod0ReplaceTokens'], ['lod1PrebakeTokens', 'lod1ReplaceTokens'], ['lod2PlusPrebakeTokens', 'lod2PlusReplaceTokens']]
+    const PAIRS = [
+      { pre: 'lod0PrebakeTokens', replace: 'lod0ReplaceTokens', preDefault: 150000, replaceDefault: 200000 },
+      { pre: 'lod1PrebakeTokens', replace: 'lod1ReplaceTokens', preDefault: 75000, replaceDefault: 100000 },
+      { pre: 'lod2PlusPrebakeTokens', replace: 'lod2PlusReplaceTokens', preDefault: 35000, replaceDefault: 50000 },
+    ]
 
     let forms = null
     let resolveFormsImpl = () => null
@@ -84,8 +88,9 @@ window.__ModuleLoader__.load({
       if (typeof value !== 'number' || !Number.isFinite(value)) return '必须是有限数字'
       if (field.min !== undefined && value < field.min) return '必须不小于 ' + String(field.min)
       if (field.max !== undefined && value > field.max) return '必须不大于 ' + String(field.max)
-      if (key === 'emergencyCeilingRatio' && value <= 0) return '必须大于 0'
-      if (key !== 'emergencyCeilingRatio' && value <= 0) return '必须大于 0'
+      // The turn-summary threshold explicitly supports 0; every other numeric
+      // field is strictly positive (the ratio also has separately bounded max).
+      if (key !== 'turnSummaryThresholdTokens' && value <= 0) return '必须大于 0'
       return null
     }
 
@@ -97,9 +102,13 @@ window.__ModuleLoader__.load({
       const provider = typeof values.summaryProvider === 'string' ? values.summaryProvider.trim() : ''
       const model = typeof values.summaryModel === 'string' ? values.summaryModel.trim() : ''
       if ((provider.length === 0) !== (model.length === 0)) return '摘要 Provider 与摘要 Model 必须成对填写或成对留空'
-      for (const [pre, replace] of PAIRS) {
-        if (typeof values[pre] === 'number' && typeof values[replace] === 'number' && values[pre] > values[replace]) {
-          return pre + ' 不得大于 ' + replace
+      for (const pair of PAIRS) {
+        // An omitted field will use its schema default after reload. Compare
+        // against that default rather than skipping the pair check entirely.
+        const pre = typeof values[pair.pre] === 'number' ? values[pair.pre] : pair.preDefault
+        const replace = typeof values[pair.replace] === 'number' ? values[pair.replace] : pair.replaceDefault
+        if (pre > replace) {
+          return pair.pre + ' 不得大于 ' + pair.replace
         }
       }
       return null
@@ -112,17 +121,17 @@ window.__ModuleLoader__.load({
       let control
       if (field.kind === 'boolean') {
         control = h('input', {
-          type: 'checkbox', checked: shown === true, disabled,
+          type: 'checkbox', name: field.key, checked: shown === true, disabled,
           onChange: event => onChange(field.key, event.target.checked),
         })
       } else if (field.kind === 'select') {
         control = h('select', {
-          style: style.input, value: shown === undefined ? field.fallback : String(shown), disabled,
+          name: field.key, style: style.input, value: shown === undefined ? field.fallback : String(shown), disabled,
           onChange: event => onChange(field.key, event.target.value),
         }, (field.options || []).map(option => h('option', { key: option, value: option }, option)))
       } else {
         control = h('input', {
-          type: field.kind === 'number' ? 'number' : 'text',
+          type: field.kind === 'number' ? 'number' : 'text', name: field.key,
           style: style.input, value: shown === undefined ? '' : String(shown), disabled,
           placeholder: field.kind === 'text' ? '留空跟随主模型' : undefined,
           onChange: event => onChange(field.key, event.target.value),
@@ -167,10 +176,16 @@ window.__ModuleLoader__.load({
           const ops = dirtyKeys.map(key => {
             const field = FIELDS.find(item => item.key === key)
             const raw = draft[key]
-            if (raw === '') return { op: 'unset', path: [key] }
+            if (field && (field.kind === 'text' || field.kind === 'select')) {
+              const text = String(raw ?? '').trim()
+              return text.length === 0
+                ? { op: 'unset', path: [key] }
+                : { op: 'set', path: [key], value: text }
+            }
+            if (raw === '' || String(raw).trim() === '') return { op: 'unset', path: [key] }
             if (field && field.kind === 'number') return { op: 'set', path: [key], value: Number(raw) }
             if (field && field.kind === 'boolean') return { op: 'set', path: [key], value: raw === true }
-            return { op: 'set', path: [key], value: raw }
+            return { op: 'set', path: [key], value: String(raw).trim() }
           })
           const accepted = await mutate(ops, snapshot && snapshot.revision)
           if (accepted === false) setStatus({ ok: false, text: '保存被拒绝：配置不合法、只读或已被外部修改' })

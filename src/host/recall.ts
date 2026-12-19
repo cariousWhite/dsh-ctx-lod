@@ -1346,15 +1346,17 @@ function queryContext(text: string, index: number, length: number): string {
 function buildQueryFooter(
   nextOffset: number,
   query: string,
+  filters: RecallFilterSpec,
   limit: number,
   includeArg: string,
   cardId: string | undefined,
 ): string {
-  const idPart = cardId === undefined ? '' : ', id="' + cardId + '"'
+  const args: string[] = ['query=' + JSON.stringify(query)]
+  if (cardId !== undefined) args.push('id=' + JSON.stringify(cardId))
+  appendFilterArgs(args, filters)
+  args.push('offset=' + String(nextOffset), 'limit=' + String(limit), 'include=' + includeArg)
   return '[truncated] nextOffset=' + String(nextOffset)
-    + ' (continue with ctx_recall(query=' + JSON.stringify(query) + idPart
-    + ', offset=' + String(nextOffset) + ', limit=' + String(limit)
-    + ', include=' + includeArg + '))\n'
+    + ' (continue with ctx_recall(' + args.join(', ') + '))\n'
 }
 
 function describeRecallFilters(filters: RecallFilterSpec): string {
@@ -1374,11 +1376,15 @@ function buildFilterFooter(
 ): string {
   const args: string[] = []
   if (cardId !== undefined) args.push('id=' + JSON.stringify(cardId))
+  appendFilterArgs(args, filters)
+  args.push('offset=' + String(nextOffset), 'limit=' + String(limit), 'include=' + includeArg)
+  return '[truncated] nextOffset=' + String(nextOffset) + ' (continue with ctx_recall(' + args.join(', ') + '))\n'
+}
+
+function appendFilterArgs(args: string[], filters: RecallFilterSpec): void {
   if (filters.file !== undefined) args.push('file=' + JSON.stringify(filters.file))
   if (filters.tool !== undefined) args.push('tool=' + JSON.stringify(filters.tool))
   if (filters.errorsOnly) args.push('errorsOnly=true')
-  args.push('offset=' + String(nextOffset), 'limit=' + String(limit), 'include=' + includeArg)
-  return '[truncated] nextOffset=' + String(nextOffset) + ' (continue with ctx_recall(' + args.join(', ') + '))\n'
 }
 
 interface QueryHit {
@@ -1464,8 +1470,11 @@ function explicitFailure(value: unknown, depth = 0): boolean {
     if (typeof record[key] === 'number' && Number.isFinite(record[key]) && record[key] !== 0) return true
   }
   if (typeof record.status === 'string' && /^(?:error|failed|failure|exception)$/i.test(record.status)) return true
-  if (typeof record.error === 'string' && record.error.trim().length > 0) return true
-  if (record.error !== undefined && record.error !== null && !(typeof record.error === 'string')) return true
+  const errorValue = record.error
+  if (errorValue === true) return true
+  if (typeof errorValue === 'string') return errorValue.trim().length > 0
+  if (typeof errorValue === 'number') return Number.isFinite(errorValue) && errorValue !== 0
+  if (errorValue !== null && typeof errorValue === 'object') return Object.keys(errorValue).length > 0
   return false
 }
 
@@ -1659,7 +1668,7 @@ async function executeQueryRecall(
   const footer = nextOffset === undefined
     ? ''
     : query !== undefined
-      ? buildQueryFooter(nextOffset, query, limit, includeArg, target?.id)
+      ? buildQueryFooter(nextOffset, query, filters, limit, includeArg, target?.id)
       : buildFilterFooter(nextOffset, filters, limit, includeArg, target?.id)
   const text = PAGE_HEADER + body + footer
   if (text.length > MAX_PAGE_CHARS) throw new Error('ctx_recall internal error: query page exceeds ' + String(MAX_PAGE_CHARS))
@@ -2195,8 +2204,13 @@ async function executeListRecall(
     try { diagnostics = options.diagnostics(session) } catch { diagnostics = undefined }
   }
   const diagnosticsText = diagnosticsSection(diagnostics)
-  const surfaceCardTokens = items.reduce((sum, item) => sum + (item.committed && item.onScreen ? item.cardTokens : 0), 0)
-  const archivedRawTokens = items.reduce((sum, item) => sum + item.rawTokens, 0)
+  // Both sides of the ratio describe the same set: formal cards still on the
+  // active surface. Historical parents absorbed by L2/L3 and never-committed
+  // background artifacts must not be counted again (or inflate an empty
+  // session to a bogus 100% saving).
+  const onScreenFormal = items.filter(item => item.committed && item.onScreen)
+  const surfaceCardTokens = onScreenFormal.reduce((sum, item) => sum + item.cardTokens, 0)
+  const archivedRawTokens = onScreenFormal.reduce((sum, item) => sum + item.rawTokens, 0)
   const compression = {
     archivedRawTokens,
     surfaceCardTokens,
@@ -2448,22 +2462,26 @@ async function executeBatchPreview(
   const items = archiveItems(events, [...session.surface.nodes].map(Number), session.header?.cwd)
   const itemsById = new Map<string, RecallArchiveItem>()
   for (const item of items) if (!itemsById.has(asciiLower(item.id))) itemsById.set(asciiLower(item.id), item)
-  const previews: RecallBatchPreview[] = []
-  const blocks: string[] = []
+  interface BatchPreviewBlock {
+    readonly text: string
+    readonly preview?: RecallBatchPreview
+  }
+  const blocks: BatchPreviewBlock[] = []
+  let found = 0
   for (const id of range.ids) {
     const item = itemsById.get(asciiLower(id))
     if (item === undefined) {
-      blocks.push('- id=' + id + ' | not_found\n')
+      blocks.push({ text: '- id=' + id + ' | not_found\n' })
       continue
     }
     const preview = batchPreviewOf(item)
-    previews.push(preview)
-    blocks.push(batchPreviewBlock(preview, item))
+    found += 1
+    blocks.push({ text: batchPreviewBlock(preview, item), preview })
   }
-  const body = blocks.join('')
+  const body = blocks.map(block => block.text).join('')
   const rangeLabel = range.first + '..' + range.last
   const pageTitle = 'ctx_recall batch preview ' + rangeLabel + ' (' + String(range.ids.length) + ' requested, '
-    + String(previews.length) + ' found)\n'
+    + String(found) + ' found)\n'
   const offset = resolveOffset(rawArgs.offset)
   if (offset > body.length) {
     throw new ToolArgsError(['offset ' + String(offset) + ' exceeds batch preview length ' + String(body.length)])
@@ -2480,13 +2498,10 @@ async function executeBatchPreview(
     const endOffset = offset + slice.length
     if (endOffset < body.length) nextOffset = endOffset
     let cursor = 0
-    for (let index = 0; index < blocks.length; index += 1) {
-      const block = blocks[index] as string
-      const next = cursor + block.length
-      if (next > offset && cursor < endOffset && index < previews.length) {
-        const previewIndex = blocks.slice(0, index).filter(item => !item.endsWith('| not_found\n')).length
-        const preview = previews[previewIndex]
-        if (preview !== undefined) returned.push(preview)
+    for (const block of blocks) {
+      const next = cursor + block.text.length
+      if (next > offset && cursor < endOffset && block.preview !== undefined) {
+        returned.push(block.preview)
       }
       cursor = next
     }
