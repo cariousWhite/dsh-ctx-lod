@@ -789,23 +789,32 @@ window.__ModuleLoader__.load({
      * public backward reader. This is pure UI state: no session event is
      * written. DSH re-evaluates the receipt's start when this dependency
      * revises, so even an initially open turn gets its final footer anchor.
+     *
+     * Every boundary advertises `role: 'start'`. A paged window can begin at
+     * turn/end (its turn/start is outside the loaded window); advertising that
+     * first match as an update makes DSH throw before it can reach a later
+     * turn/start. DSH treats later start-role matches of the same id as
+     * updates, and a prepend that reveals an earlier boundary replays from it.
      */
     const foldTurnIndexDefinition = {
       kind: FOLD_TURN_INDEX_KIND,
       match(event) {
-        if (foldTurnNumberOf(event) === undefined) return null
-        return {
-          id: FOLD_TURN_INDEX_ID,
-          role: event.type === 'turn/start' ? 'start' : 'update',
-        }
+        return foldTurnNumberOf(event) === undefined
+          ? null
+          : { id: FOLD_TURN_INDEX_ID, role: 'start' }
       },
       start(_context, match) {
         const event = match.event
         const turn = foldTurnNumberOf(event)
         const seq = Number(event.seq)
-        return Number.isSafeInteger(seq) && seq >= 0 && turn !== undefined
-          ? { turns: [{ turn, startSeq: seq }] }
-          : { turns: [] }
+        if (!Number.isSafeInteger(seq) || seq < 0 || turn === undefined) return { turns: [] }
+        return {
+          turns: [{
+            turn,
+            startSeq: seq,
+            ...(event.type === 'turn/end' ? { endSeq: seq } : {}),
+          }],
+        }
       },
       update(context, match) {
         const event = match.event

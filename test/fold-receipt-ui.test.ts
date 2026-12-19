@@ -195,7 +195,7 @@ describe('formal fold receipt conversation projection', () => {
     expect(client.turnIndexDefinition.match({ type: 'turn/start', seq: 1, data: { turn: 1 } }))
       .toEqual({ id: 'turns', role: 'start' })
     expect(client.turnIndexDefinition.match({ type: 'turn/end', seq: 3, data: { turn: 1 } }))
-      .toEqual({ id: 'turns', role: 'update' })
+      .toEqual({ id: 'turns', role: 'start' })
     expect(client.turnIndexDefinition.match({ type: 'user/message', seq: 2 })).toBeNull()
     expect(client.slots.get('conversation.chat.node')?.key).toBe('ctxlod-fold-receipt')
     expect(client.slots.has('conversation.composer.dock')).toBe(false)
@@ -439,6 +439,91 @@ describe('formal fold receipt conversation projection', () => {
       },
     }
     expect(definition.start({}, { event: interim, role: 'start' }, reader).anchorSeq).toBe(7990)
+  })
+
+  it('keeps mid-turn paged windows and earlier-history prepends valid under DSH start-match rules', () => {
+    const definition = createClient().turnIndexDefinition
+    const turnEvent = (type: 'turn/start' | 'turn/end', seq: number, turn: number) => ({
+      type, seq, data: { turn },
+    })
+    const wrap = (event: any) => {
+      const match = definition.match(event)
+      expect(match).toEqual({ id: 'turns', role: 'start' })
+      return { ...match, event }
+    }
+    const accept = (context: any, event: any) => {
+      const match = wrap(event)
+      const starting = match.role === 'start' && context.start === undefined
+      if (starting && context.matches.length > 0) {
+        throw new Error('conversation Context received an update before its start Match')
+      }
+      context.matches.push(match)
+      if (starting) {
+        context.start = match
+        context.state = definition.start(context, match)
+      } else if (context.state !== undefined) {
+        context.state = definition.update(context, match)
+      }
+    }
+    const replay = (context: any) => {
+      const start = context.matches.find((match: any) => match.role === 'start')
+      if (context.matches[0] !== start) {
+        throw new Error('conversation Context received an update before its start Match')
+      }
+      context.start = start
+      context.state = definition.start(context, start)
+      for (const match of context.matches.slice(1)) {
+        context.state = definition.update(context, match)
+      }
+    }
+
+    // A tail window whose first loaded event is turn/end: the earlier
+    // turn/start stayed outside the page. acceptMatch must be able to start
+    // the singleton index from this boundary and update it with later starts.
+    const midTurnWindow = { matches: [] as any[], start: undefined as any, state: undefined as any }
+    for (const event of [
+      turnEvent('turn/end', 805, 14),
+      turnEvent('turn/start', 806, 15),
+      turnEvent('turn/end', 900, 15),
+      turnEvent('turn/start', 901, 16),
+    ]) {
+      expect(() => accept(midTurnWindow, event)).not.toThrow()
+    }
+    expect(midTurnWindow.state.turns).toEqual([
+      { turn: 14, startSeq: 805, endSeq: 805 },
+      { turn: 15, startSeq: 806, endSeq: 900 },
+      { turn: 16, startSeq: 901 },
+    ])
+
+    // Another page can also start at a complete turn and later prepend only
+    // the older turn's turn/end. DSH merges that boundary before the old
+    // start; it must itself be eligible as the new first Match for replay.
+    const prependTarget = { matches: [] as any[], start: undefined as any, state: undefined as any }
+    for (const event of [
+      turnEvent('turn/start', 806, 15),
+      turnEvent('turn/end', 900, 15),
+      turnEvent('turn/start', 901, 16),
+    ]) accept(prependTarget, event)
+    prependTarget.matches.push(wrap(turnEvent('turn/end', 805, 14)))
+    prependTarget.matches.sort((left: any, right: any) => left.event.seq - right.event.seq)
+    expect(() => replay(prependTarget)).not.toThrow()
+    expect(prependTarget.state.turns).toEqual([
+      { turn: 14, startSeq: 805, endSeq: 805 },
+      { turn: 15, startSeq: 806, endSeq: 900 },
+      { turn: 16, startSeq: 901 },
+    ])
+
+    // Prepending the missing turn/start replays the whole Context from that
+    // earlier boundary and restores the true start rather than keeping the
+    // fallback startSeq from the first page's turn/end.
+    prependTarget.matches.push(wrap(turnEvent('turn/start', 700, 14)))
+    prependTarget.matches.sort((left: any, right: any) => left.event.seq - right.event.seq)
+    replay(prependTarget)
+    expect(prependTarget.state.turns).toEqual([
+      { turn: 14, startSeq: 700, endSeq: 805 },
+      { turn: 15, startSeq: 806, endSeq: 900 },
+      { turn: 16, startSeq: 901 },
+    ])
   })
 })
 
