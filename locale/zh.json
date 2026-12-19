@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "分层上下文（LOD）",
+    "description": "借鉴 UE5 LOD 理念的无损分层上下文管理与召回插件"
+  }
+}

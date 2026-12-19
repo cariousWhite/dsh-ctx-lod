@@ -55,6 +55,8 @@ import { runHotPrefixSummary } from './hot-prefix.js'
 import { DEFAULT_SOLVER_RULES } from '../core/solver.js'
 import { discoverForkPeers, inheritForkLodRecords, type ForkLookup, type ForkPeer } from './fork-inheritance.js'
 import { registerBackgroundTaskProvider } from './task-registry.js'
+import { UsageLedger, type RecallUsageCategory, type RecallUsageLedger } from './usage-ledger.js'
+import type { HotPrefixRunResult } from './hot-prefix.js'
 
 export interface Lod1SegmentReplacement {
   readonly key: string
@@ -392,6 +394,7 @@ export class TurnSummarizer implements Lod1BrickSource {
   private readonly forkPeerIds = new Map<string, readonly string[]>()
   private readonly statusBindings = new WeakSet<object>()
   private readonly listeners: (() => void)[] = []
+  private readonly usageLedger = new UsageLedger()
   private disposed = false
 
   constructor(ctx: Pick<Context, 'llm'>, options: TurnSummarizerOptions) {
@@ -1196,11 +1199,16 @@ export class TurnSummarizer implements Lod1BrickSource {
       })
       signal.throwIfAborted()
       if (!result.complete) {
+        this.recordSummaryUsage('turn-summary', String(job.session.id), result, false)
         if (result.failure !== undefined) throw failureToError(result.failure)
         throw new Error(result.error ?? 'incremental tail summary returned incomplete output')
       }
       tailMarkdown = validateTurnSummaryMarkdown(result.summaryMarkdown)
-      if (tailMarkdown === undefined) throw new Error('incremental tail summary returned empty Markdown')
+      if (tailMarkdown === undefined) {
+        this.recordSummaryUsage('turn-summary', String(job.session.id), result, false)
+        throw new Error('incremental tail summary returned empty Markdown')
+      }
+      this.recordSummaryUsage('turn-summary', String(job.session.id), result, true)
       tailUsage = usageRecordOf(result.usage)
       tailDuration = result.durationMs
       if (result.route !== undefined) tailRoute = { provider: result.route.provider, model: result.route.model }
@@ -1545,11 +1553,16 @@ export class TurnSummarizer implements Lod1BrickSource {
     })
     if (signal.aborted) throw signal.reason ?? new Error('turn summary aborted')
     if (!result.complete) {
+      this.recordSummaryUsage('turn-summary', String(job.session.id), result, false)
       if (result.failure !== undefined) throw failureToError(result.failure)
       throw new Error(result.error ?? 'turn summary returned incomplete output')
     }
     const markdown = validateTurnSummaryMarkdown(result.summaryMarkdown)
-    if (markdown === undefined) throw new Error('turn summary returned empty Markdown')
+    if (markdown === undefined) {
+      this.recordSummaryUsage('turn-summary', String(job.session.id), result, false)
+      throw new Error('turn summary returned empty Markdown')
+    }
+    this.recordSummaryUsage('turn-summary', String(job.session.id), result, true)
     const usage = usageRecordOf(result.usage)
     const record: TurnSummaryRecord = {
       schemaVersion: 1,
@@ -1606,11 +1619,16 @@ export class TurnSummarizer implements Lod1BrickSource {
     })
     if (signal.aborted) throw signal.reason ?? new Error('turn segment summary aborted')
     if (!result.complete) {
+      this.recordSummaryUsage('segment-summary', String(job.session.id), result, false)
       if (result.failure !== undefined) throw failureToError(result.failure)
       throw new Error(result.error ?? 'turn segment summary returned incomplete output')
     }
     const markdown = validateTurnSummaryMarkdown(result.summaryMarkdown)
-    if (markdown === undefined) throw new Error('turn segment summary returned empty Markdown')
+    if (markdown === undefined) {
+      this.recordSummaryUsage('segment-summary', String(job.session.id), result, false)
+      throw new Error('turn segment summary returned empty Markdown')
+    }
+    this.recordSummaryUsage('segment-summary', String(job.session.id), result, true)
     const usage = usageRecordOf(result.usage)
     const effectiveText = attachTurnSummaryToLod1Text(
       record.text,
@@ -1732,5 +1750,24 @@ export class TurnSummarizer implements Lod1BrickSource {
     for (const marker of [...this.inProgressEnds]) {
       if (marker.startsWith(markerPrefix)) this.inProgressEnds.delete(marker)
     }
+    this.usageLedger.clear(sessionId)
+  }
+
+  /** Snapshot of this summarizer's in-memory backend summary billing. */
+  usageLedgerSnapshot(sessionId: string): RecallUsageLedger {
+    return this.usageLedger.snapshot(sessionId)
+  }
+
+  private recordSummaryUsage(
+    category: Extract<RecallUsageCategory, 'turn-summary' | 'segment-summary'>,
+    sessionId: string,
+    result: HotPrefixRunResult,
+    success: boolean,
+  ): void {
+    // Boundary/no-header exits never invoked the model, so they are not calls.
+    if (result.finishKind === 'boundary' || result.finishKind === 'no-header') return
+    this.usageLedger.record(sessionId, category, result.usage, success, {
+      hotPrefix: true,
+    })
   }
 }

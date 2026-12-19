@@ -750,7 +750,7 @@ describe('ctx_recall query search', () => {
 
   it('rejects missing/conflicting selectors and overlong literal queries', async () => {
     const session = queryFixture()
-    await expect(executeRecall(session as any, {})).rejects.toThrow(/provide one of seq, id, query, turn, or list=true/)
+    await expect(executeRecall(session as any, {})).rejects.toThrow(/provide one of seq, id, query, turn, file, tool, errorsOnly, or list=true/)
     await expect(executeRecall(session as any, { seq: '0', query: 'x' })).rejects.toThrow(/cannot be combined/)
     await expect(executeRecall(session as any, { seq: '0', id: 'L1-1' })).rejects.toThrow(/cannot be combined/)
     await expect(executeRecall(session as any, { query: 'x', grep: 'x' })).rejects.toThrow(/grep only applies to seq mode/)
@@ -997,5 +997,150 @@ describe('ctx_recall query denoise', () => {
     expect(result.text).not.toContain('seq=4 |')
     expect(result.text.match(/^\[\d+\] seq=5 \|/gm)).toHaveLength(1)
     expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, result)).toEqual([])
+  })
+})
+
+describe('ctx_recall v1.1 structured filters, ledger, and batch preview', () => {
+  function filterEvents(): any[] {
+    return [
+      userEvent(0, 'Please inspect the project.'),
+      toolCallEvent(1, 'read', { filePath: 'D:\\Repo\\SRC\\App.ts' }, 'r1'),
+      toolResultEvent(2, 'r1', 'read C:\\Repo\\src\\app.ts ok'),
+      toolCallEvent(3, 'shell', { command: 'cat src/other.ts' }, 'c2'),
+      toolResultEvent(4, 'c2', 'exit code 2', { isError: true }),
+      toolCallEvent(5, 'send_message', { text: 'sent' }, 'c3'),
+      toolResultEvent(6, 'c3', 'delivered'),
+      event(7, 'tool/ptc-dispatch-start', {
+        rootCallId: 'outer', parentCallId: 'outer', subCallId: 'outer:ptc:1',
+        name: 'skill', arguments: { filePath: 'src/app.ts' },
+      }),
+      event(8, 'tool/ptc-dispatch', {
+        rootCallId: 'outer', parentCallId: 'outer', subCallId: 'outer:ptc:1',
+        name: 'skill', isError: true, content: [textBlock('failed while reading src/app.ts')],
+      }),
+      toolCallEvent(9, 'ctx_recall', { filePath: 'src/app.ts', query: 'failed' }, 'noise'),
+    ]
+  }
+
+  it('filters by normalized file path and combines file with tool and errorsOnly', async () => {
+    const session = new FakeSession('recall-filters-file', filterEvents())
+    const file = await executeRecall(session as any, { file: 'src/app.ts' })
+    expect(new Set(file.events.map(item => item.seq))).toEqual(new Set([1, 2, 7, 8]))
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, file)).toEqual([])
+
+    const combined = await executeRecall(session as any, { file: 'SRC\\APP.TS', tool: 'skill' })
+    expect(new Set(combined.events.map(item => item.seq))).toEqual(new Set([7, 8]))
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, combined)).toEqual([])
+
+    const erroredFile = await executeRecall(session as any, { file: 'src/app.ts', errorsOnly: true })
+    expect(new Set(erroredFile.events.map(item => item.seq))).toEqual(new Set([7, 8]))
+  })
+
+  it('matches host tool calls/results and nested PTC dispatch names, excluding recall echoes', async () => {
+    const session = new FakeSession('recall-filters-tool', filterEvents())
+    const read = await executeRecall(session as any, { tool: 'read' })
+    expect(new Set(read.events.map(item => item.seq))).toEqual(new Set([1, 2]))
+    expect(read.text).not.toContain('seq=9 |')
+
+    const skillWithQuery = await executeRecall(session as any, { tool: 'skill', query: 'failed' })
+    expect(skillWithQuery.events.map(item => item.seq)).toEqual([8])
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, skillWithQuery)).toEqual([])
+  })
+
+  it('keeps only explicit failed calls/results for errorsOnly, including PTC errors', async () => {
+    const session = new FakeSession('recall-filters-errors', filterEvents())
+    const errors = await executeRecall(session as any, { errorsOnly: true })
+    expect(new Set(errors.events.map(item => item.seq))).toEqual(new Set([3, 4, 7, 8]))
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, errors)).toEqual([])
+    const noSkillErrors = await executeRecall(session as any, { errorsOnly: true, tool: 'read' })
+    expect(noSkillErrors.events).toEqual([])
+    await expect(executeRecall(session as any, { file: '   ' })).rejects.toThrow(/file must be/)
+    await expect(executeRecall(session as any, { errorsOnly: 'yes' as any })).rejects.toThrow(/errorsOnly must be a boolean/)
+    await expect(executeRecall(session as any, { seq: '0', file: 'src/app.ts' })).rejects.toThrow(/cannot be combined/)
+  })
+
+  it('returns session-level compression and live backend usage in list mode with schema validation', async () => {
+    const session = new FakeSession('recall-list-ledger', [
+      userEvent(0, 'alpha raw'),
+      userEvent(1, 'beta raw'),
+      lodCardEvent(2, 1, [[0, 0]], 'LOD1级归档，id：L1-1\nALPHA TOPIC', {
+        cardId: 'L1-1', files: [{ seq: 0, path: 'src/alpha.ts' }], rawTokens: 100, cardTokens: 20,
+      }),
+      lodCardEvent(3, 1, [[1, 1]], 'LOD1级归档，id：L1-2\nBETA TOPIC', {
+        cardId: 'L1-2', files: [{ seq: 1, path: 'src/beta.ts' }], rawTokens: 300, cardTokens: 30,
+      }),
+    ])
+    session.setSurface([2], 3)
+    const ledger = {
+      turnSummary: { calls: 2, succeeded: 1, failed: 1, inputTokens: 1000, cacheReadTokens: 600, cacheWriteTokens: 50, outputTokens: 80, hotPrefixHits: 1, coldFallbacks: 0 },
+      segmentSummary: { calls: 1, succeeded: 1, failed: 0, inputTokens: 400, cacheReadTokens: 200, cacheWriteTokens: 10, outputTokens: 40, hotPrefixHits: 1, coldFallbacks: 0 },
+      lod2Plus: { calls: 1, succeeded: 0, failed: 1, inputTokens: 900, cacheReadTokens: 0, cacheWriteTokens: 100, outputTokens: 0, hotPrefixHits: 0, coldFallbacks: 1 },
+      total: { calls: 4, succeeded: 2, failed: 2, inputTokens: 2300, cacheReadTokens: 800, cacheWriteTokens: 160, outputTokens: 120, hotPrefixHits: 2, coldFallbacks: 1 },
+    }
+    const result = await executeRecall(session as any, { list: true, limit: 1 }, { usageLedger: () => ledger })
+    // Structured archives are page-only; compression/ledger cover the whole session.
+    expect(result.archives).toHaveLength(1)
+    expect(result.compression).toEqual({ archivedRawTokens: 400, surfaceCardTokens: 20, compressionRatio: 0.95 })
+    expect(result.usageLedger).toEqual(ledger)
+    expect(result.text).toContain('archivedRawTokens=400 | surfaceCardTokens=20 | compressionRatio=95.0%')
+    expect(result.text).toContain('turn-summary: calls=2 | succeeded=1 | failed=1')
+    expect(result.text).toContain('segment-summary: calls=1')
+    expect(result.text).toContain('lod2+')
+    expect(result.text).toContain('coldFallbacks=1')
+    expect(result.archives?.[0]).toMatchObject({
+      id: 'L1-1', rawTokens: 100, cardTokens: 20, topic: 'ALPHA TOPIC', topFiles: ['src/alpha.ts'],
+    })
+    expect(result.text).toContain('topic="ALPHA TOPIC"')
+    expect(result.text).toContain('topFiles=src/alpha.ts')
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, result)).toEqual([])
+  })
+
+  it('previews L1/L2 id ranges in order with topics, files, tokens and paging', async () => {
+    const session = new FakeSession('recall-range-preview', [
+      userEvent(0, 'raw alpha'),
+      userEvent(1, 'raw beta'),
+      userEvent(2, 'raw gamma'),
+      lodCardEvent(3, 1, [[0, 0]], 'LOD1级归档，id：L1-1\n### 阶段总览\nFIRST_TOPIC\nmore', {
+        cardId: 'L1-1', files: [{ seq: 0, path: 'src/a.ts' }], rawTokens: 100, cardTokens: 20,
+      }),
+      lodCardEvent(4, 1, [[1, 1]], 'LOD1级归档，id：L1-2\nSECOND_TOPIC', {
+        cardId: 'L1-2', files: [{ seq: 1, path: 'src/b.ts' }], rawTokens: 100, cardTokens: 40,
+      }),
+      lodCardEvent(5, 1, [[2, 2]], 'LOD1级归档，id：L1-3\nTHIRD_TOPIC', {
+        cardId: 'L1-3', files: [{ seq: 2, path: 'src/c.ts' }], rawTokens: 100, cardTokens: 50,
+      }),
+      lodCardEvent(6, 2, [[3, 4]], 'LOD2级归档，id：L2-1\n### 阶段总览与用户诉求\nLEVEL_TWO_TOPIC\nmore', {
+        cardId: 'L2-1', level: 2, sourceSpans: [[0, 1]], childCardIds: ['L1-1', 'L1-2'],
+        files: [{ seq: 4, path: 'src/l2.ts' }], rawTokens: 200, cardTokens: 25,
+      }),
+    ])
+    session.setSurface([3, 4, 5, 6], 6)
+    const l1 = await executeRecall(session as any, { id: 'L1-1..L1-3' })
+    expect(l1.batch?.map(item => item.id)).toEqual(['L1-1', 'L1-2', 'L1-3'])
+    expect(l1.batch?.map(item => item.topic)).toEqual(['FIRST_TOPIC', 'SECOND_TOPIC', 'THIRD_TOPIC'])
+    expect(l1.text).toContain('ctx_recall batch preview L1-1..L1-3 (3 requested, 3 found)')
+    expect(l1.text).toContain('files: src/a.ts')
+    expect(l1.text).toContain('compression=80.0%')
+    expect(l1.text.length).toBeLessThanOrEqual(MAX_PAGE_CHARS)
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, l1)).toEqual([])
+
+    const l2 = await executeRecall(session as any, { id: 'L2-1..L2-2' })
+    expect(l2.batch?.map(item => item.id)).toEqual(['L2-1'])
+    expect(l2.batch?.[0]?.topic).toBe('LEVEL_TWO_TOPIC')
+    expect(l2.batch?.[0]?.topFiles).toEqual(['src/l2.ts'])
+    expect(l2.text).toContain('- id=L2-2 | not_found')
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, l2)).toEqual([])
+
+    const paged = await executeRecall(session as any, { id: 'L1-1..L1-3', offset: 40 })
+    expect(paged.text.length).toBeLessThanOrEqual(MAX_PAGE_CHARS)
+    expect(paged.batch?.length).toBeGreaterThan(0)
+    expect(paged.text).toContain('ctx_recall batch preview')
+    expect(validateJsonSchemaValue(RECALL_OUTPUT_SCHEMA as any, paged)).toEqual([])
+
+    for (const bad of ['L1-1..L2-3', 'L1-3..L1-1', 'L1-1..L1-12', 'L1-1..L1-x', 'L1-0..L1-2']) {
+      await expect(executeRecall(session as any, { id: bad })).rejects.toThrow(ToolArgsError)
+    }
+    const filteredRange = await executeRecall(session as any, { id: 'L1-1..L1-3', tool: 'ctx_recall' })
+    expect(filteredRange.events).toEqual([])
   })
 })

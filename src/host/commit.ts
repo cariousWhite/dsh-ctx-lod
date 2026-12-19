@@ -22,6 +22,7 @@ import {
 } from '../types.js'
 import { renderLod1Card, withLod1CardId } from '../core/lod1.js'
 import { mergeSystemMessages } from '../core/system-merge.js'
+import { formatFoldNotice } from '../core/fold-notice.js'
 import { collectLod1Anchors } from '../core/lod2.js'
 import { buildMediaRegistry, nextCardId, normalizeCardId, normalizeFileRefs, normalizeMediaRefs, normalizeSkillRefs } from '../core/card-meta.js'
 import { estimateTokens } from '../core/tokens.js'
@@ -394,11 +395,19 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
       const segmentId = prebuilt.segmentId.trim()
       if (segmentId.length === 0) throw new FoldConflictError('prebuilt segmentId must be a non-empty string')
       text = prebuilt.text
+      const cardTokens = estimateTokens(text)
       source = {
         kind: 'ctxlod-segment',
         form: 'notice',
-        summary: 'ctxlod LOD1 interim segment ' + segmentId + ' seq '
-          + String(plan.coveredMinSeq) + '-' + String(plan.coveredMaxSeq),
+        summary: formatFoldNotice({
+          level: 1,
+          id: segmentId,
+          sourceSpans: plan.sourceSpans,
+          rawTokens,
+          cardTokens,
+          hasTurnSummary,
+          gravityMerged: plan.sourceEventSeqs.some(seq => isSystemPromptNode(events[seq])),
+        }),
         schemaVersion: 1,
         configHash,
         segmentId,
@@ -414,7 +423,7 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
         skills,
         files,
         rawTokens,
-        cardTokens: estimateTokens(text),
+        cardTokens,
         nodeCount: plan.nodeCount,
         ...(hasTurnSummary ? { hasTurnSummary: true } : {}),
       }
@@ -429,10 +438,19 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
       text = existing !== null && normalizeCardId(existing[0].slice('LOD1级归档，id：'.length)) === cardId
         ? prebuilt.text
         : withLod1CardId(prebuilt.text, cardId)
+      const cardTokens = estimateTokens(text)
       source = {
         kind: 'ctxlod-lod1',
         form: 'notice',
-        summary: 'ctxlod LOD1 archive ' + cardId + ' seq ' + String(plan.coveredMinSeq) + '-' + String(plan.coveredMaxSeq),
+        summary: formatFoldNotice({
+          level: 1,
+          id: cardId,
+          sourceSpans: plan.sourceSpans,
+          rawTokens,
+          cardTokens,
+          hasTurnSummary,
+          gravityMerged: plan.sourceEventSeqs.some(seq => isSystemPromptNode(events[seq])),
+        }),
         schemaVersion: 1,
         configHash,
         cardId,
@@ -446,7 +464,7 @@ export async function commitLod1Fold(options: CommitLod1FoldOptions): Promise<Co
         skills,
         files,
         rawTokens,
-        cardTokens: estimateTokens(text),
+        cardTokens,
         nodeCount: plan.nodeCount,
         ...(hasTurnSummary ? { hasTurnSummary: true } : {}),
       }
@@ -584,7 +602,16 @@ export async function commitHigherLodFold(options: CommitHigherLodFoldOptions): 
       skills,
       files,
       directives,
-      summary,
+      summary: formatFoldNotice({
+        level: artifact.level,
+        id: cardId,
+        sourceSpans: actualParentSpans,
+        rawTokens,
+        cardTokens: artifact.cardTokens,
+        gravityMerged: interveningSystemSeqs.length > 0,
+        childCardIds,
+      }),
+      ...(summary.length === 0 ? {} : { modelSummary: summary }),
       rawTokens,
       cardTokens: artifact.cardTokens,
       nodeCount: plan.nodeCount,

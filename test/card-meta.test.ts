@@ -72,7 +72,8 @@ describe('short card id and media id persistence', () => {
     expect(promoted.source.descendantRanges).toEqual([{ level: 1, firstId: 'L1-1', lastId: 'L1-2' }])
     expect(promoted.source.mediaRefs).toEqual(l2.artifact.mediaRefs)
     expect(promoted.source.directives).toEqual(parsedSummary.directives)
-    expect(promoted.source.summary).toBe(parsedSummary.summary)
+    expect(promoted.source.summary).toMatch(/^L2-1 · 覆盖 /)
+    expect(promoted.source.modelSummary).toBe(parsedSummary.summary)
 
     appendTurnWithImage(session, 'three', 'c')
     const third = await commitLod1Fold({ session, startIndex: 1, endIndex: 2, configHash: 'cfg' })
@@ -87,7 +88,8 @@ describe('short card id and media id persistence', () => {
     expect(nextCardId(eventsAtRestart, 2)).toBe('L2-2')
     const l2Raw = (await restored.session.readEvents()).find((event: any) => event.data?.source?.cardId === 'L2-1') as any
     expect(l2Raw.data.source).toMatchObject({
-      cardId: 'L2-1', level: 2, childCardIds: ['L1-1', 'L1-2'], directives: parsedSummary.directives, summary: parsedSummary.summary,
+      cardId: 'L2-1', level: 2, childCardIds: ['L1-1', 'L1-2'], directives: parsedSummary.directives,
+      summary: expect.stringMatching(/^L2-1 · 覆盖 /), modelSummary: parsedSummary.summary,
     })
     appendTurnWithImage(restored.session, 'four', 'd')
     const fourthStart = restored.session.surface.nodes.length - 2

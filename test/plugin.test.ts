@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { CompactionConflictError } from '../src/host/guard.js'
-import { Orchestrator, apply, inject, name } from '../src/host/index.js'
+import { Config, Orchestrator, apply, inject, name } from '../src/host/index.js'
 import { FakeSession, fakeAgent, userEvent } from './fixtures.js'
 
 function createPluginContext(compaction?: unknown, liveAgents: any[] = []): any {
@@ -259,5 +259,70 @@ describe('Cordis host entry', () => {
     expect(tools.map(tool => tool.name)).toEqual(['ctx_recall'])
     expect(compListeners.get('agent/request-error')).toHaveLength(1)
     ctx.dispose()
+  })
+
+  it('publishes the Chinese plugin title/description through DSH locale exports', () => {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+    expect(pkg.name).toBe('dsh-ctx-lod')
+    expect(pkg.exports['./locale/*.json']).toBe('./locale/*.json')
+    expect(pkg.files).toContain('locale/*.json')
+    expect(pkg.dsh.client).toEqual({ platform: 'web', immediately: true })
+    const zh = JSON.parse(readFileSync(new URL('../locale/zh.json', import.meta.url), 'utf8'))
+    const en = JSON.parse(readFileSync(new URL('../locale/en.json', import.meta.url), 'utf8'))
+    expect(zh.meta).toEqual({
+      title: '分层上下文（LOD）',
+      description: '借鉴 UE5 LOD 理念的无损分层上下文管理与召回插件',
+    })
+    expect(en.meta.title).toBe('Layered Context (LOD)')
+    expect(en.meta.description.length).toBeGreaterThan(20)
+  })
+
+  it('exports a native Schemastery schema covering all twelve public options with live metadata', () => {
+    const schema = Config as any
+    expect(schema[Symbol.for('schemastery')]).toBe(true)
+    expect(schema.type).toBe('object')
+    expect(schema.meta).toBeTypeOf('object')
+    const json = schema.toJSON() as any
+    const root = json.refs[String(json.uid)]
+    const keys = Object.keys(root.dict).sort()
+    expect(keys).toEqual([
+      'emergencyCeilingRatio', 'enableExpTools', 'lod0PrebakeTokens', 'lod0ReplaceTokens',
+      'lod1PrebakeTokens', 'lod1ReplaceTokens', 'lod2PlusPrebakeTokens', 'lod2PlusReplaceTokens',
+      'mode', 'summaryModel', 'summaryProvider', 'turnSummaryThresholdTokens',
+    ])
+    for (const key of keys) {
+      const node = json.refs[String(root.dict[key])]
+      expect(node.meta.volatile, key).toBe(true)
+      expect(String(node.meta.description).length, key).toBeGreaterThan(4)
+    }
+    const parsed = schema({})
+    expect(parsed).toMatchObject({
+      mode: 'default', enableExpTools: false,
+      lod0PrebakeTokens: 150_000, lod0ReplaceTokens: 200_000,
+      lod1PrebakeTokens: 75_000, lod1ReplaceTokens: 100_000,
+      lod2PlusPrebakeTokens: 35_000, lod2PlusReplaceTokens: 50_000,
+      turnSummaryThresholdTokens: 80_000, emergencyCeilingRatio: 0.85,
+    })
+    expect(parsed.lod0PrebakeTokens).toBeTypeOf('number')
+    const ratio = json.refs[String(root.dict.emergencyCeilingRatio)].meta
+    expect(ratio).toMatchObject({ min: 0, max: 1, default: 0.85 })
+    expect(json.refs[String(root.dict.lod1PrebakeTokens)].meta.min).toBe(1)
+  })
+
+  it('ships a grouped visual config page wired to the supported configForms service', () => {
+    const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
+    expect(client).toContain("id: 'dsh-ctx-lod'")
+    expect(client).toContain("ctx.get('configForms')")
+    expect(client).toContain("ctx.slots.inject('plugins.bundle.config'")
+    expect(client).toContain("const NS = 'ctxlod'")
+    expect(client).toContain('核心配额与模型组')
+    expect(client).toContain('高级与实验开关组')
+    for (const key of [
+      'mode', 'summaryProvider', 'summaryModel', 'enableExpTools',
+      'lod0PrebakeTokens', 'lod0ReplaceTokens', 'lod1PrebakeTokens', 'lod1ReplaceTokens',
+      'lod2PlusPrebakeTokens', 'lod2PlusReplaceTokens', 'turnSummaryThresholdTokens', 'emergencyCeilingRatio',
+    ]) expect(client, key).toContain("'" + key + "'")
+    expect(client).toContain('摘要 Provider 与摘要 Model 必须成对填写或成对留空')
+    expect(client).toContain('不得大于')
   })
 })

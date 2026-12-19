@@ -124,6 +124,9 @@ describe('Lod2Baker hot-prefix truncation with cache gate', () => {
       expect(artifact?.level).toBe(2)
       expect(fake.calls).toHaveLength(2)
       expect(waits).toEqual([150])
+      expect(baker.usageLedgerSnapshot(String(fixture.session.id)).lod2Plus).toMatchObject({
+        calls: 2, succeeded: 1, failed: 1, hotPrefixHits: 1, coldFallbacks: 0,
+      })
     } finally {
       baker.dispose()
     }
@@ -512,6 +515,9 @@ describe('Lod2Baker hot-prefix truncation with cache gate', () => {
       expect(cold).toContain('## 刚性约定与约束')
       expect(cold).toContain(fixture.folds[0].text)
       expect(cold).not.toContain('FUTURE_AFTER_TARGET_SECRET')
+      expect(baker.usageLedgerSnapshot(String(fixture.session.id)).lod2Plus).toMatchObject({
+        calls: 1, succeeded: 1, failed: 0, hotPrefixHits: 0, coldFallbacks: 1,
+      })
     } finally {
       baker.dispose()
     }

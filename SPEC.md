@@ -139,7 +139,9 @@
 
 ### 4.3 短编号下钻 / 媒体直达 / 关键词搜索（`ctx_recall`）
 * **零全局 System Prompt 注入**：`index.ts` 不再注册任何 `ctx.systemPrompt.section()`；未折叠会话与原生 DSH 完全一致，零干扰、零降智。全部查阅指南仅保留在 `ctx_recall` 的中性 `description`（仅当上下文出现归档且确需核对时按需使用）。
-* **参数与互斥**：`id` / `query` / `seq` / `turn` / `list: true` 按说明组合，不能与互斥选择器混用；`id` 大小写不敏感（`L1-3`、`L2-1`、`L3-1`、`M-1`；旧 `brick:<turnStartSeq>-<turnEndSeq>`、`turn:<n>` 仅作别名兼容）；`query` 为大小写不敏感字面子串（≤64 字符）；`seq` 保留单点/区间/列表；`offset`/`limit`/`grep`/`include` 及三重硬钳制（20 事件 / 16KB / 4 真图，绝不静默截断）。
+* **参数与互斥**：`id` / `query` / `seq` / `turn` / `list: true` 按说明组合，不能与互斥选择器混用；支持同级递增的归档区间轻量预览（`id: "L1-1..L1-3"` 或 `"L2-1..L2-3"`，最多 10 张，字符 `offset` 分页）；`id` 大小写不敏感（`L1-3`、`L2-1`、`L3-1`、`M-1`；旧 `brick:<turnStartSeq>-<turnEndSeq>`、`turn:<n>` 仅作别名兼容）；`query` 为大小写不敏感字面子串（≤64 字符）；`seq` 保留单点/区间/列表；`offset`/`limit`/`grep`/`include` 及三重硬钳制（20 事件 / 16KB / 4 真图，绝不静默截断）。
+* **结构化筛选**：可选 `file`（路径子串，归一化 `\\`、重复 `/` 并大小写不敏感）、`tool`（顶层工具名与 PTC 嵌套 `tool/ptc-dispatch*`）与 `errorsOnly`（宿主 `isError: true` 或明确非零退出/异常记录）可单独、互相组合或与 `query`/`id` 范围组合；`list`、`seq`、`turn` 与这些筛选互斥。筛选复用统一的事件检索/去回声规则与分页硬钳制。
+* **主题速览、压缩收益与成本账单**：`list: true` 的每条归档/后台砖附约 60 字符确定性 `topic` 与最多 3 个 `topFiles`；顶层 `compression` 汇总全量归档原始 token 与当前表面归档 token 的压缩比，`usageLedger` 以纯内存快照汇总 `turn-summary` / `segment-summary` / `lod2+` 的调用成功失败、输入/缓存读/缓存写/输出 token 及热前缀命中/冷回退次数。结构化 `archives` 仅返回当前字符预算页，零额外会话日志写盘。
 * **后台任务实时状态透视**：`ctx_recall({ list: true })` 的输出末尾与可选 `bakeTasks` 字段展示纯内存实时后台任务快照，覆盖 L2+ 烘焙（`kind: lod2`）与重活 `turn-summary` / `turn-segment`；每项包含目标 `parentCardIds`、`status`（`queued` / `waiting-cache` / `baking` / `cooling-down` / `failed` / `rejected`）、`elapsedMs`、`attempts` 与可选 `lastError`。状态由 worker 生命周期直接维护，成功/销毁清理失败态，最终失败与拒绝保留可查；只读快照零额外日志写入，受 16KB 页上限约束，`RECALL_OUTPUT_SCHEMA` 同步可选 `bakeTasks` 数组。另附可选纯内存 `diagnostics`：`calibrated`、`calibrationK`、`lastCachedNodeSeq`、`restartGateActive`/原因、各层校准 `layerTokens`（数组）与最近一次 `lastPrebakeDispatch`（triggerSeq、key、accepted/rejected/skipped、admission、原因）。这些字段只用于可观测性，不写会话日志；工具描述保留“上下文未出现归档时无需调用”的克制约束。
 * **统一正式 ID 盘点与取回**：`ctx_recall({ list: true })` 同时列出已上屏归档、未提交的 `L1-N` 后台砖与尚未上屏的 `L2-N`/`L3-N+` 预烤 artifact，统一用正式编号（`committed` / `onScreen` 标出状态，附覆盖范围、所属回合与实时 `summaryStatus`）；后台砖的真实状态用最新 `turn-summary` 的 `buildLod1BrickView` 推导，不得照读 brick 创建时固化的 `pending`。已被正式卡覆盖或已不留在表面的 artifact 不再列后台。`ctx_recall({ id: "L1-4" })`：已上屏走原 raw 下钻；只有后台砖时直接返回其完整有效 LOD1（ready 摘要合并，pending 返回机械砖并标注）。`ctx_recall({ id: "L2-1" })`：已上屏走原下级下钻；只有后台 artifact 时返回它的冻结全文；`offset` 字符分页。`turn:N` / `brick:...` 仍可静默定位后台 L1，但列表主编号必须是正式号。语法合法但三处都查无此卡返回结构化 `code: not_found`。`ctx_recall` 描述首句的克制约束——“上下文未出现归档时无需调用”——必须保留。
 * **LOD1 操作交错显示**：正式/后台砖的正文中，操作索引出现在每次用户/助手顶层消息边界之前，而非统一堆在末尾；中途第二个用户提问的呈现为 `用户1 → 操作块 → 用户2 → 操作块 → 助手最终回复`。
@@ -147,6 +149,7 @@
 * **媒体直达**：`id="M-1"` 从历史事件与卡片 `mediaRefs` 定位最早来源 `seq`/`attachmentId`，直接返回真实多模态 `{ type: 'image', attachment }` 块与简要来源头。
 * **关键词检索**：仅 `query` 扫描会话日志（默认正文/工具调用/结果/图片占位，不含 reasoning，除非显式 `include`）；默认排除 `system/message`（工具表说明）、`request/header`、整个历史 `ctx_recall` 调用树（含外层 `run_code` 的调用与结果回声）；`id + query` 只扫描指定正式归档或后台砖的 `sourceSpans` 覆盖范围。同一 `seq` 只保留最优 1 条命中；排序优先级为 用户正文 → 正式归档 → 助手正文 → 有效工具结果 → `developer` → `tool/call`。每条命中给出 `seq`、事件类型、所属归档 `cardId`（若已折叠）与约 300 字符上下文窗口；受 `limit` 最多 20 条与 16KB 页上限，`offset` 为排序去重后命中数、`nextOffset` 续页。
 * **精确原文回读**：`seq` 模式保留区间/列表、单 `seq` `grep`/`offset`、窗口化 `tool/call ↔ tool/result` 配对、真图水合、历史卡片识别（同时兼容旧格式与缺少 `cardId` 的旧 `data.source`）与迟到自总结区间包含/相交匹配。`readFoldCoverage` 与 `ctx_recall` 同样识别 `ctxlod-segment`（`level: 'lod1'`、`stage: 'in-turn-segment'`）：其 `sourceSpans` 覆盖的原始事件仍标记为该临时段折叠，超级单轮中途查阅原文不失灵。
+* **折叠上屏展示**：LOD1、interim `ctxlod-segment` 与 LOD2+ 仅在正式 `surfaceOp: replace` 写入时生成 `form: 'notice'` 的中文 `source.summary` 一行收据：正式编号、覆盖范围、压缩前后 token 与压缩比、是否含趁热自总结、重力合并状态。后台静默预烤不写替换节点、不刷屏；不插入额外日志事件、不改原生 Markdown 卡片正文，也不改变 `deriveMessages()` 或前缀缓存边界。LOD2+ 原模型摘要另存可选 `modelSummary`。
 
 ---
 
@@ -165,6 +168,8 @@
 
 `tailTurns` / `tailMaxTokens` 已废弃并移出配置；最近闭合轮不再额外 Pin，5 万热尾完全由 `M0 - P0` 与前缀截断自然产生。开放轮、`[From-Agent]` 轮与 `zoomHeat >= 2` 的保护仍保留。Fork 首轮的永久保护仅限 `delegationDepth > 0` 的真正委托子代理；普通桌面人类 Fork（`isSeeded: true` 且 `delegationDepth === 0`）的首个自有轮正常参与折页。
 
+插件中文展示元数据由 `package.json` 的 `exports`/`files` 暴露的 `locale/zh.json` 与 `locale/en.json` 提供；`src/config.ts` 导出覆盖全部 12 个公开配置项的原生 Schemastery `Config`，`client.js` 在受支持的 `plugins.bundle.config` 槽位注册分组可视化表单（核心配额与模型组、高级与实验开关组），保存前执行与宿主入口一致的 `prebake <= replace`、成对摘要路由及数值范围校验。配置保存不改变插件包标识、既有字段兼容性与 `computeConfigHash` 语义。
+
 ### 5.1 Fork 零重烤侧车继承与在途共享
 
 * seeded Fork 准备时只读发现祖先（优先 `header.parentSession`，普通 Fork 缺省时按继承前缀字节匹配 live peers，必要时经官方持久化只读 handle 回退）；只复制覆盖终点严格 `< inheritedEventCount` 的合法 `lod1-brick` / `turn-summary` / `turn-segment` / `artifact` 侧车，绝不复制触及或越过切点的未来记录。复制走 `safeAppendLodRecord`（`ignorable: true`）写入子日志，重复 prepare 幂等。
@@ -180,5 +185,5 @@
 * **单轮与超级轮**：`TurnSummarizer` 为每个受管轮次落盘确定性 LOD1 机械砖；真实人类提问识别与 Orchestrator 的校准计价器贯穿 `P0` 路由。超级轮在事件链内只同步落盘并排队，尾段等待/摘要作为可取消、可重试、可在 `listTasks()` 观察的后台任务运行；关闭完成后合并为唯一正式 `L1-N` 砖与摘要侧车。
 * **原子性与投影安全**：LOD1/高阶替换使用宿主快照校验与原子批提交；重力系统合并保留组外 `retired` 退场语义，并拒绝以旧 section 覆盖日志中更晚的投影状态，模型可见内容与宿主 section 投影抑制解耦。热前缀 L2 烘焙按最新完整日志快照重放（含左侧更晚替换与最新 request/header）、再按当前表面最右目标父卡截断，缓存等待使用表面顺序而非日志 seq 大小；每次折叠提交后都会唤醒缓存等待者以清理已失效父卡任务。
 * **来源与持久化**：LOD1、高阶 artifact、摘要和段砖均为可重放侧车；来源跨度、冻结表面卡 token 与覆盖上界分别校验，半轮切片不会误用整轮砖。路径规范保留 UNC、磁盘根与 `/` 根，侧车恢复透传会话 cwd，Windows 路径大小写不敏感去重。
-* **Fork 与召回**：Fork 继承以完整覆盖终点严格早于切点为条件，过滤未来父卡引用；在途任务通过 live parent job 共享，历史发现先做首尾锚点抽检。`ctx_recall` 统一使用正式归档 id、按当前表面计算 `onScreen`，并支持准确分页、截断标记与可恢复原文。
-* **质量状态**：初轮 P0/P1/P2 共 33 项、第二轮复审检出的 4 High / 3 Medium / 5 Low 次生与残余项均已修复并配有对抗性回归；`typecheck`、全量 `vitest` 与 `tsc` 构建是最终合并门禁。
+* **Fork 与召回**：Fork 继承以完整覆盖终点严格早于切点为条件，过滤未来父卡引用；在途任务通过 live parent job 共享，历史发现先做首尾锚点抽检。`ctx_recall` 统一使用正式归档 id、按当前表面计算 `onScreen`，并支持准确分页、截断标记与可恢复原文；v1.1 增补 `file`/`tool`/`errorsOnly` 筛选、列表主题/关键文件速览、纯内存压缩收益与后台成本账单及同级 ID 区间批量预览。
+* **质量状态**：初轮 P0/P1/P2 共 33 项、第二轮复审检出的 4 High / 3 Medium / 5 Low 次生与残余项及第三轮尾项均已修复并配有对抗性回归；v1.1 增补中文插件元数据、原生配置表单、正式折叠上屏收据与召回筛选/账单/批量预览测试。`typecheck`、全量 `vitest` 与 `tsc` 构建是最终合并门禁。

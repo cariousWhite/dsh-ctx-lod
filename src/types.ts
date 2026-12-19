@@ -92,7 +92,12 @@ export function lodNameForLevel(level: number): LodLevel {
 /** Provenance shared by every ctxlod replacement user/message. */
 export interface LodCardSourceBase {
   readonly form: 'notice'
-  /** Required by the host's `ContextFormed` notice form; for LOD2+ this is the structured model narrative summary. */
+  /**
+   * Required by the host's `ContextFormed` notice form. New records store a
+   * concise, one-line fold receipt here (id, coverage, token ratio, summary
+   * and gravity status) so DSH renders it directly in the collapsed row.
+   * Legacy records may still contain their original summary text.
+   */
   readonly summary: string
   readonly schemaVersion: 1
   readonly configHash: string
@@ -123,6 +128,8 @@ export interface LodFoldSource extends LodCardSourceBase {
   readonly descendantRanges?: readonly LodDescendantRange[]
   /** Structured model-authored rules for LOD2+ only. */
   readonly directives?: readonly LodDirective[]
+  /** Raw model-authored narrative summary retained for LOD2+ provenance. */
+  readonly modelSummary?: string
 }
 
 /**
@@ -439,6 +446,56 @@ export interface RecallArchiveItem {
   readonly summaryStatus: TurnSummaryStatus
   /** Persisted event seq of a committed archive or the latest brick record. */
   readonly eventSeq?: number
+  /** Token volume before deterministic compression, for the list ledger. */
+  readonly rawTokens: number
+  /** Effective archived card token volume. */
+  readonly cardTokens: number
+  /** Deterministic one-line topic preview (at most 60 visible characters). */
+  readonly topic: string
+  /** Up to three key file paths recorded by the archive. */
+  readonly topFiles: string[]
+}
+
+export interface RecallUsageBucket {
+  calls: number
+  succeeded: number
+  failed: number
+  inputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+  hotPrefixHits: number
+  coldFallbacks: number
+}
+
+export interface RecallUsageLedger {
+  turnSummary: RecallUsageBucket
+  segmentSummary: RecallUsageBucket
+  lod2Plus: RecallUsageBucket
+  total: RecallUsageBucket
+}
+
+/** Session-wide archived raw volume vs. the card volume currently on screen. */
+export interface RecallCompressionSummary {
+  archivedRawTokens: number
+  surfaceCardTokens: number
+  compressionRatio: number
+}
+
+/** Lightweight structured preview used by `ctx_recall({ id: "L1-1..L1-3" })`. */
+export interface RecallBatchPreview {
+  id: string
+  level: number
+  kind: RecallArchiveItem['kind']
+  committed: boolean
+  onScreen: boolean
+  seqStart: number
+  seqEnd: number
+  summaryStatus: TurnSummaryStatus
+  rawTokens: number
+  cardTokens: number
+  topic: string
+  topFiles: string[]
 }
 
 export interface RecallResult {
@@ -460,6 +517,11 @@ export interface RecallResult {
   bakeTasks?: BackgroundBakeTask[]
   /** Present for list mode when an orchestrator is attached to this session. */
   diagnostics?: OrchestratorDiagnostics
+  /** Present for list mode: session-level compression receipt and backend usage. */
+  compression?: RecallCompressionSummary
+  usageLedger?: RecallUsageLedger
+  /** Present for an id-range preview; ordered lightweight card summaries only. */
+  batch?: RecallBatchPreview[]
 }
 
 export interface RecallArgs {
@@ -474,6 +536,12 @@ export interface RecallArgs {
   list?: boolean
   /** Locate a background brick by its human turn number (1-based). */
   turn?: number
+  /** Match events touching a normalized file path or path substring. */
+  file?: string
+  /** Match a host tool name, including nested PTC dispatch tools. */
+  tool?: string
+  /** Keep only explicit failed tool calls/results. */
+  errorsOnly?: boolean
 }
 
 declare module '@deepseek-ai/dsh-llm' {

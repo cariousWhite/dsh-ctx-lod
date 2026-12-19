@@ -68,7 +68,7 @@ describe('commitLod1Fold (real DSH Session)', () => {
     expect(committed.plan.sourceSpans).toEqual([[0, 4]])
     expect(committed.source.kind).toBe('ctxlod-lod1')
     expect(committed.source.form).toBe('notice')
-    expect(committed.source.summary).toContain('ctxlod LOD1 archive L1-1')
+    expect(committed.source.summary).toMatch(/^L1-1 · 覆盖 seq 0-4 · .*压缩 .* · 无趁热自总结 · 重力合并：无$/)
     expect(committed.source.cardId).toBe('L1-1')
     expect(committed.source.level).toBe(1)
     expect(committed.source.mediaRefs).toEqual([{ mediaId: 'M-1', seq: 1, attachmentId: 'sha256:shot-1', mime: 'image/png' }])

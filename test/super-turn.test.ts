@@ -214,6 +214,7 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
       expect(card.data.content[0].text.startsWith('LOD1级阶段归档，id：S1-1（不含开头用户提问）\n')).toBe(true)
       expect(card.data.source.cardId).toBeUndefined()
       expect(card.data.source.segmentId).toBe('S1-1')
+      expect(card.data.source.summary).toMatch(/^S1-1 · 覆盖 seq \d+-\d+ · .*压缩 .*% · 含趁热自总结 · 重力合并：无$/)
       expect(card.data.content[0].text).not.toContain('STEP_ONE_WORK')
       expect(card.data.content[0].text).not.toContain('STEP_TWO_WORK')
       expect(card.data.source.stage).toBe('in-turn-segment')
@@ -513,6 +514,10 @@ describe('SPEC v3 intra-turn 150k/200k super-turn pipeline', () => {
     expect(view.effectiveText.indexOf('SEGMENT_A_MARKDOWN')).toBeLessThan(
       view.effectiveText.indexOf('TAIL_INCREMENTAL_MARKDOWN'))
     expect(events.some(event => (event.data as any)?.source?.kind === 'ctxlod-lod1')).toBe(false)
+    const ledger = summarizer.usageLedgerSnapshot(String(session.id))
+    expect(ledger.segmentSummary).toMatchObject({ calls: 1, succeeded: 1, failed: 0, hotPrefixHits: 1, coldFallbacks: 0 })
+    expect(ledger.turnSummary).toMatchObject({ calls: 1, succeeded: 1, failed: 0, hotPrefixHits: 1, coldFallbacks: 0 })
+    expect(ledger.total.calls).toBe(2)
     summarizer.dispose()
   })
 

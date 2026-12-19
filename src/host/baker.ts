@@ -47,6 +47,7 @@ import {
 } from './guard.js'
 import { discoverForkPeers, inheritForkLodRecords, type ForkLookup } from './fork-inheritance.js'
 import { registerBackgroundTaskProvider } from './task-registry.js'
+import { UsageLedger, type RecallUsageLedger } from './usage-ledger.js'
 
 export interface BakerRoute {
   readonly provider: string
@@ -380,6 +381,7 @@ export class Lod2Baker {
   private readonly stores = new Map<string, SessionWarehouse>()
   private readonly inFlight = new Map<string, BakerJob>()
   private readonly statusBindings = new WeakSet<object>()
+  private readonly usageLedger = new UsageLedger()
   private detachSessionDisposed: (() => void) | undefined
   private disposed = false
 
@@ -790,6 +792,12 @@ export class Lod2Baker {
       this.mirrorMeta.delete(key)
       this.mirrorJobs.delete(key)
     }
+    this.usageLedger.clear(sessionId)
+  }
+
+  /** Snapshot of this baker's in-memory LOD2+ backend billing. */
+  usageLedgerSnapshot(sessionId: string): RecallUsageLedger {
+    return this.usageLedger.snapshot(sessionId)
   }
 
   /** Plugin unload: abort every lane and prevent any further model call. */
@@ -968,6 +976,7 @@ export class Lod2Baker {
         useHotPrefix = false
       } else {
         if (!result.complete) {
+          this.usageLedger.record(sessionId, 'lod2-plus', result.usage, false, { hotPrefix: true })
           if (result.failure !== undefined) throw failureToError(result.failure)
           const code = result.finishKind === 'max-tokens'
             ? 'LOD2_OUTPUT_TRUNCATED'
@@ -976,7 +985,13 @@ export class Lod2Baker {
               : 'LOD2_OUTPUT_FAILED'
           throw new Lod2OutputError(code, result.error ?? 'LOD2 hot-prefix summary did not complete')
         }
-        parsed = parseLod2Output(result.summaryMarkdown ?? '')
+        try {
+          parsed = parseLod2Output(result.summaryMarkdown ?? '')
+        } catch (error) {
+          this.usageLedger.record(sessionId, 'lod2-plus', result.usage, false, { hotPrefix: true })
+          throw error
+        }
+        this.usageLedger.record(sessionId, 'lod2-plus', result.usage, true, { hotPrefix: true })
       }
     }
 
@@ -1005,38 +1020,44 @@ export class Lod2Baker {
         signal,
       }
       const assembler = new BlockAssembler()
-      for await (const chunk of call.stream(options)) {
-        signal.throwIfAborted()
-        assembler.push(chunk)
-      }
-      signal.throwIfAborted()
-
-      const finish = assembler.finish
-      if (finish.kind === 'aborted') {
-        const error = new Error(finish.failure.message) as ErrorWithFacts
-        error.name = 'AbortError'
-        error.code = finish.failure.code
-        throw error
-      }
-      if (finish.kind === 'error') throw failureToError(finish.failure)
-      if (finish.kind === 'max-tokens') {
-        throw new Lod2OutputError('LOD2_OUTPUT_TRUNCATED', 'background bake reached maxOutputTokens before completing the Markdown summary')
-      }
-
-      const blocks = assembler.blocks()
-      if (finish.kind === 'tool-calls' || blocks.some(block => block.type === 'tool-call')) {
-        throw new Lod2OutputError('LOD2_OUTPUT_TOOL_CALL', 'background bake attempted a tool call instead of returning a Markdown summary')
-      }
-      const textParts: string[] = []
-      for (const block of blocks) {
-        if (block.type === 'text') {
-          textParts.push(block.text)
-          continue
+      let coldSuccess = false
+      try {
+        for await (const chunk of call.stream(options)) {
+          signal.throwIfAborted()
+          assembler.push(chunk)
         }
-        if (block.type === 'reasoning') continue
-        throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'background bake returned non-text block "' + block.type + '"')
+        signal.throwIfAborted()
+
+        const finish = assembler.finish
+        if (finish.kind === 'aborted') {
+          const error = new Error(finish.failure.message) as ErrorWithFacts
+          error.name = 'AbortError'
+          error.code = finish.failure.code
+          throw error
+        }
+        if (finish.kind === 'error') throw failureToError(finish.failure)
+        if (finish.kind === 'max-tokens') {
+          throw new Lod2OutputError('LOD2_OUTPUT_TRUNCATED', 'background bake reached maxOutputTokens before completing the Markdown summary')
+        }
+
+        const blocks = assembler.blocks()
+        if (finish.kind === 'tool-calls' || blocks.some(block => block.type === 'tool-call')) {
+          throw new Lod2OutputError('LOD2_OUTPUT_TOOL_CALL', 'background bake attempted a tool call instead of returning a Markdown summary')
+        }
+        const textParts: string[] = []
+        for (const block of blocks) {
+          if (block.type === 'text') {
+            textParts.push(block.text)
+            continue
+          }
+          if (block.type === 'reasoning') continue
+          throw new Lod2OutputError('LOD2_OUTPUT_INVALID_MARKDOWN', 'background bake returned non-text block "' + block.type + '"')
+        }
+        parsed = parseLod2Output(textParts.join(''))
+        coldSuccess = true
+      } finally {
+        this.usageLedger.record(sessionId, 'lod2-plus', assembler.usage, coldSuccess, { coldFallback: true })
       }
-      parsed = parseLod2Output(textParts.join(''))
     }
 
     signal.throwIfAborted()

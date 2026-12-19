@@ -34,12 +34,16 @@
       "types": "./dist/host/index.d.ts",
       "default": "./dist/host/index.js"
     },
+    "./client": "./client.js",
     "./package.json": "./package.json",
-    "./cordis.patch.yml": "./cordis.patch.yml"
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json"
   },
   "files": [
     "dist",
     "templates",
+    "client.js",
+    "locale/*.json",
     "cordis.patch.yml",
     "README.md",
     "SPEC.md"
@@ -47,6 +51,9 @@
   "engines": {
     "node": ">=22",
     "dsh": "^0.3.0-rc.2"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.20.0"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -90,6 +97,10 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true
     }
   }
 }

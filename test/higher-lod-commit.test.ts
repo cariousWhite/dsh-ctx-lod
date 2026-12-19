@@ -99,7 +99,8 @@ describe('commitHigherLodFold (generic recursive artifacts)', () => {
       skills: [],
       files: [],
       directives: [],
-      summary: '历史摘要正文',
+      summary: expect.stringMatching(/^L2-1 · 覆盖 /),
+      modelSummary: '历史摘要正文',
     })
     expect(committed.source.sourceSpans).toEqual(spans)
     expect(committed.plan.sourceEventSeqs).toEqual([Number(first.seq), Number(second.seq)])

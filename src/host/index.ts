@@ -19,9 +19,13 @@ import { createExpTurnSummaryTool } from './exp-turn-summary.js'
 import { DEFAULT_SOLVER_RULES, type SolverRules } from '../core/solver.js'
 import { TurnSummarizer } from './turn-summarizer.js'
 import type { ForkLookup, ForkPersistenceLike } from './fork-inheritance.js'
+import { Config as ConfigSchema, liveConfig } from '../config.js'
+import { mergeRecallUsageLedgers } from './usage-ledger.js'
 
 export const name = 'ctxlod'
 export const inject = ['tools', 'sessions', 'agents', 'llm'] as const
+/** Native Schemastery config schema surfaced by DSH settings and plugin pages. */
+export const Config = ConfigSchema
 
 /** Phase 3B keeps the single default recursive mode and adds an optional paired summary route. */
 export interface Config {
@@ -149,12 +153,12 @@ function normalizedConfig(config: Config): NormalizedConfig {
   }
 }
 
-export function apply(ctx: Context, config: Config = {}): void {
+export function apply(ctx: Context, rawConfig: Config = {}): void {
   // Fail closed before exposing any capability if an auto-enabled compactor is
   // already mounted. The bundle patch configures basic compaction with auto:false.
   assertCompactionAutoDisabled(ctx.get('compaction'))
 
-  const resolvedConfig = normalizedConfig(config)
+  const resolvedConfig = normalizedConfig(liveConfig(rawConfig))
   // Experimental tool visibility is not a folding policy. Keeping it out of the
   // config hash avoids changing managed-session markers merely by switching it on.
   const configHash = computeConfigHash({
@@ -233,6 +237,10 @@ export function apply(ctx: Context, config: Config = {}): void {
       ...turnSummarizer.listTasks(String(session.id)),
     ],
     diagnostics: session => orchestrator.diagnostics(String(session.id)),
+    usageLedger: session => mergeRecallUsageLedgers(
+      turnSummarizer.usageLedgerSnapshot(String(session.id)),
+      baker.usageLedgerSnapshot(String(session.id)),
+    ),
   })), 'ctxlod.ctx_recall'))
   if (resolvedConfig.enableExpTools === true) {
     disposers.push(ctx.effect(() => ctx.tools.register(createExpTurnSummaryTool({
@@ -297,3 +305,4 @@ export * from '../core/tools-anchor.js'
 export * from '../core/transcript.js'
 export * from '../core/turn-summary.js'
 export * from '../types.js'
+export { liveConfig } from '../config.js'

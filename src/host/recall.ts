@@ -34,6 +34,7 @@ import {
   normalizeCardId,
   normalizeMediaId,
   normalizeMediaRefs,
+  normalizeFileRefs,
   type ArchiveFileScope,
 } from '../core/card-meta.js'
 import {
@@ -54,6 +55,7 @@ import type {
   LodLevel,
   OrchestratorDiagnostics,
   RecallArchiveItem,
+  RecallBatchPreview,
   RecallCardInfo,
   RecallArgs,
   RecallEventMeta,
@@ -64,6 +66,8 @@ import type {
   TurnSummaryStatus,
 } from '../types.js'
 import { backgroundTasksOf } from './task-registry.js'
+import { emptyRecallUsageLedger, type RecallUsageLedger } from './usage-ledger.js'
+import { estimateTokens } from '../core/tokens.js'
 
 const PAGE_HEADER = 'ctx_recall page\n'
 /** Headroom reserved for the truthful truncation/cursor footer. */
@@ -1353,6 +1357,30 @@ function buildQueryFooter(
     + ', include=' + includeArg + '))\n'
 }
 
+function describeRecallFilters(filters: RecallFilterSpec): string {
+  const parts: string[] = []
+  if (filters.file !== undefined) parts.push('file=' + JSON.stringify(filters.file))
+  if (filters.tool !== undefined) parts.push('tool=' + JSON.stringify(filters.tool))
+  if (filters.errorsOnly) parts.push('errorsOnly=true')
+  return '[filters ' + parts.join(', ') + ']'
+}
+
+function buildFilterFooter(
+  nextOffset: number,
+  filters: RecallFilterSpec,
+  limit: number,
+  includeArg: string,
+  cardId: string | undefined,
+): string {
+  const args: string[] = []
+  if (cardId !== undefined) args.push('id=' + JSON.stringify(cardId))
+  if (filters.file !== undefined) args.push('file=' + JSON.stringify(filters.file))
+  if (filters.tool !== undefined) args.push('tool=' + JSON.stringify(filters.tool))
+  if (filters.errorsOnly) args.push('errorsOnly=true')
+  args.push('offset=' + String(nextOffset), 'limit=' + String(limit), 'include=' + includeArg)
+  return '[truncated] nextOffset=' + String(nextOffset) + ' (continue with ctx_recall(' + args.join(', ') + '))\n'
+}
+
 interface QueryHit {
   readonly ordinal: number
   readonly seq: number
@@ -1362,13 +1390,171 @@ interface QueryHit {
   readonly priority: number
 }
 
+interface RecallFilterSpec {
+  readonly active: boolean
+  readonly file?: string
+  readonly tool?: string
+  readonly errorsOnly: boolean
+}
+
+function resolveRecallFilters(rawArgs: RecallArgs): RecallFilterSpec {
+  const raw = rawArgs as unknown as Record<string, unknown>
+  if (raw.file !== undefined) {
+    if (typeof raw.file !== 'string' || raw.file.trim().length === 0) {
+      throw new ToolArgsError(['file must be a non-empty path or path substring'])
+    }
+    if (raw.file.length > 512) throw new ToolArgsError(['file must be at most 512 characters long'])
+  }
+  if (raw.tool !== undefined) {
+    if (typeof raw.tool !== 'string' || raw.tool.trim().length === 0) {
+      throw new ToolArgsError(['tool must be a non-empty tool name'])
+    }
+    if (raw.tool.length > 128) throw new ToolArgsError(['tool must be at most 128 characters long'])
+  }
+  if (raw.errorsOnly !== undefined && typeof raw.errorsOnly !== 'boolean') {
+    throw new ToolArgsError(['errorsOnly must be a boolean'])
+  }
+  const file = typeof raw.file === 'string' ? raw.file.trim() : undefined
+  const tool = typeof raw.tool === 'string' ? raw.tool.trim() : undefined
+  const errorsOnly = raw.errorsOnly === true
+  return {
+    active: file !== undefined || tool !== undefined || errorsOnly,
+    ...(file === undefined ? {} : { file }),
+    ...(tool === undefined ? {} : { tool }),
+    errorsOnly,
+  }
+}
+
+interface ToolFilterIndex {
+  readonly namesByCallId: ReadonlyMap<string, string>
+  readonly errorCallIds: ReadonlySet<string>
+}
+
+function buildToolFilterIndex(events: readonly SessionEvent[]): ToolFilterIndex {
+  const namesByCallId = new Map<string, string>()
+  const errorCallIds = new Set<string>()
+  for (const event of events) {
+    const data = event.data as unknown
+    if (!isRecord(data)) continue
+    const type = event.type as string
+    if (type === 'tool/call') {
+      const callId = typeof data.callId === 'string' ? data.callId : undefined
+      const name = typeof data.name === 'string' ? data.name : undefined
+      if (callId !== undefined && name !== undefined) namesByCallId.set(callId, name)
+    } else if (type === 'tool/ptc-dispatch-start') {
+      const subCallId = typeof data.subCallId === 'string' ? data.subCallId : undefined
+      const name = typeof data.name === 'string' ? data.name : undefined
+      if (subCallId !== undefined && name !== undefined) namesByCallId.set(subCallId, name)
+    } else if (type === 'tool/result') {
+      const callId = resultCallIdOf(event)
+      if (callId !== undefined && (isErrorResult(event) || explicitFailure(data.message))) errorCallIds.add(callId)
+    } else if (type === 'tool/ptc-dispatch' && (data.isError === true || explicitFailure(data))) {
+      if (typeof data.subCallId === 'string') errorCallIds.add(data.subCallId)
+    }
+  }
+  return { namesByCallId, errorCallIds }
+}
+
+function explicitFailure(value: unknown, depth = 0): boolean {
+  if (depth > 4 || value === null || typeof value !== 'object') return false
+  if (Array.isArray(value)) return value.some(item => explicitFailure(item, depth + 1))
+  const record = value as Record<string, unknown>
+  if (record.isError === true) return true
+  for (const key of ['exitCode', 'exit_code']) {
+    if (typeof record[key] === 'number' && Number.isFinite(record[key]) && record[key] !== 0) return true
+  }
+  if (typeof record.status === 'string' && /^(?:error|failed|failure|exception)$/i.test(record.status)) return true
+  if (typeof record.error === 'string' && record.error.trim().length > 0) return true
+  if (record.error !== undefined && record.error !== null && !(typeof record.error === 'string')) return true
+  return false
+}
+
+function collectPathLikeStrings(value: unknown, out: string[], depth = 0): void {
+  if (depth > 5 || value === null || value === undefined) return
+  if (typeof value === 'string') {
+    out.push(value)
+    return
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) collectPathLikeStrings(item, out, depth + 1)
+    return
+  }
+  if (typeof value === 'object') {
+    for (const item of Object.values(value as Record<string, unknown>)) collectPathLikeStrings(item, out, depth + 1)
+  }
+}
+
+function normalizedFileText(value: string): string {
+  return asciiLower(value.replace(/\\/g, '/').replace(/\/{2,}/g, '/'))
+}
+
+function eventTouchesFile(event: SessionEvent, needle: string): boolean {
+  const strings: string[] = []
+  collectPathLikeStrings(event.data, strings)
+  const normalizedNeedle = normalizedFileText(needle)
+  if (normalizedNeedle.length === 0) return false
+  return strings.some(value => normalizedFileText(value).includes(normalizedNeedle))
+}
+
+function eventToolNames(event: SessionEvent, index: ToolFilterIndex): readonly string[] {
+  const data = event.data as unknown
+  if (!isRecord(data)) return []
+  const type = event.type as string
+  if (type === 'tool/call' || type === 'tool/ptc-dispatch-start' || type === 'tool/ptc-dispatch') {
+    return typeof data.name === 'string' ? [data.name] : []
+  }
+  if (type === 'tool/result') {
+    const callId = resultCallIdOf(event)
+    const name = callId === undefined ? undefined : index.namesByCallId.get(callId)
+    return name === undefined ? [] : [name]
+  }
+  return []
+}
+
+function eventMatchesFilters(
+  event: SessionEvent,
+  filters: RecallFilterSpec,
+  index: ToolFilterIndex,
+): boolean {
+  if (filters.file !== undefined && !eventTouchesFile(event, filters.file)) return false
+  if (filters.tool !== undefined) {
+    const wanted = asciiLower(filters.tool)
+    if (!eventToolNames(event, index).some(name => asciiLower(name) === wanted)) return false
+  }
+  if (filters.errorsOnly) {
+    const type = event.type as string
+    const data = event.data as unknown
+    let error = false
+    if (type === 'tool/result') {
+      error = isErrorResult(event) || (isRecord(data) && explicitFailure(data.message))
+    } else if (type === 'tool/ptc-dispatch') {
+      error = isRecord(data) && (data.isError === true || explicitFailure(data))
+    } else if (type === 'tool/call') {
+      const callId = isRecord(data) && typeof data.callId === 'string' ? data.callId : undefined
+      error = callId !== undefined && index.errorCallIds.has(callId)
+    } else if (type === 'tool/ptc-dispatch-start') {
+      const callId = isRecord(data) && typeof data.subCallId === 'string' ? data.subCallId : undefined
+      error = callId !== undefined && index.errorCallIds.has(callId)
+    }
+    if (!error) return false
+  }
+  return true
+}
+
+function filterContext(haystack: string): string {
+  const compact = haystack.replace(/\s+/g, ' ').trim()
+  return compact.length <= 420 ? compact : compact.slice(0, 419) + '…'
+}
+
 async function executeQueryRecall(
   session: Session,
   rawArgs: RecallArgs,
   target: QueryTarget | undefined,
   preloadedEvents?: readonly SessionEvent[],
 ): Promise<RecallResult> {
-  const query = resolveQueryText(rawArgs.query)
+  const query = rawArgs.query === undefined ? undefined : resolveQueryText(rawArgs.query)
+  const filters = resolveRecallFilters(rawArgs)
+  if (query === undefined && !filters.active) throw new ToolArgsError(['query must be a non-empty literal string'])
   const offset = resolveOffset(rawArgs.offset)
   const limit = resolveLimit(rawArgs.limit)
   const include = resolveInclude(rawArgs.include, false)
@@ -1380,13 +1566,15 @@ async function executeQueryRecall(
   const candidates = spans === undefined
     ? allEvents
     : allEvents.filter(event => spans.some(([start, end]) => Number(event.seq) >= start && Number(event.seq) <= end))
-  const needle = asciiLower(query)
+  const needle = query === undefined ? undefined : asciiLower(query)
+  const toolIndex = filters.active ? buildToolFilterIndex(allEvents) : undefined
   const excludedCalls = recallNoiseCallIds(allEvents)
   const seenSeqs = new Set<number>()
   const unorderedHits: QueryHit[] = []
   for (const event of candidates) {
     if (!isQuerySearchableEvent(event)) continue
     if (isRecallNoiseEvent(event, excludedCalls)) continue
+    if (filters.active && toolIndex !== undefined && !eventMatchesFilters(event, filters, toolIndex)) continue
     const seq = Number(event.seq)
     if (seenSeqs.has(seq)) continue
     // Assistant tool-call blocks repeat the same arguments as the standalone
@@ -1399,15 +1587,21 @@ async function executeQueryRecall(
     }
     const render = buildEventRender(event, { status: 'live' }, { include: eventInclude, queryOnly: true })
     const haystack = render.fullText
-    const lower = asciiLower(haystack)
-    const index = lower.indexOf(needle)
-    if (index < 0) continue
+    let context: string
+    if (needle !== undefined) {
+      const lower = asciiLower(haystack)
+      const index = lower.indexOf(needle)
+      if (index < 0) continue
+      context = queryContext(haystack, index, needle.length)
+    } else {
+      context = filterContext(haystack)
+    }
     seenSeqs.add(seq)
     unorderedHits.push({
       ordinal: 0,
       seq,
       type: event.type,
-      context: queryContext(haystack, index, query.length),
+      context,
       meta: render.meta,
       priority: queryPriorityOf(event),
     })
@@ -1423,7 +1617,8 @@ async function executeQueryRecall(
   const returned: QueryHit[] = []
   if (hits.length === 0) {
     const scope = target === undefined ? 'the session log' : target.id
-    body = '[no matches for ' + JSON.stringify(query) + ' in ' + scope + ']\n'
+    const what = query !== undefined ? JSON.stringify(query) : describeRecallFilters(filters)
+    body = '[no matches for ' + what + ' in ' + scope + ']\n'
   } else if (offset >= hits.length) {
     body = '[query offset ' + String(offset) + ' is beyond ' + String(hits.length) + ' matching hit(s)]\n'
   } else {
@@ -1461,7 +1656,11 @@ async function executeQueryRecall(
       ? { ...hit.meta, status: 'live' }
       : { ...hit.meta, status: 'folded', folded })
   }
-  const footer = nextOffset === undefined ? '' : buildQueryFooter(nextOffset, query, limit, includeArg, target?.id)
+  const footer = nextOffset === undefined
+    ? ''
+    : query !== undefined
+      ? buildQueryFooter(nextOffset, query, limit, includeArg, target?.id)
+      : buildFilterFooter(nextOffset, filters, limit, includeArg, target?.id)
   const text = PAGE_HEADER + body + footer
   if (text.length > MAX_PAGE_CHARS) throw new Error('ctx_recall internal error: query page exceeds ' + String(MAX_PAGE_CHARS))
   return {
@@ -1692,10 +1891,17 @@ function archiveItems(
         : undefined)
       ?? ('archive@' + String(event.seq))
     if (normalizeCardId(id) !== undefined) committedIds.add(normalizeCardId(id) as string)
+    const text = eventPlainText(event)
+    const cardTokens = nonNegativeTokenValue(source.cardTokens, estimateTokens(text))
+    const rawTokens = nonNegativeTokenValue(source.rawTokens, cardTokens)
     items.push({
       id, kind: 'committed', level, committed: true, onScreen: surfaceSet.has(Number(event.seq)),
       ...(turnSpan === undefined ? {} : { turn: turnSpan.turn }),
       seqStart, seqEnd, sourceSpans: spans, summaryStatus, eventSeq: Number(event.seq),
+      rawTokens,
+      cardTokens,
+      topic: archiveTopicOf(text),
+      topFiles: topArchiveFiles(normalizeFileRefs(source.files, scope)),
     })
   }
   for (const record of bricks) {
@@ -1707,11 +1913,17 @@ function archiveItems(
     const [seqStart, seqEnd] = minMaxOfSourceSpans(spans, record.turnStartSeq, record.turnEndSeq)
     const turnSpan = turns.find(span => span.startSeq === record.turnStartSeq)
       ?? turns.find(span => span.startSeq <= record.turnStartSeq && span.endSeq >= record.turnEndSeq)
+    const rawTokens = nonNegativeTokenValue(record.rawTokens, view.effectiveCardTokens)
+    const cardTokens = nonNegativeTokenValue(view.effectiveCardTokens, rawTokens)
     items.push({
       id, kind: 'background', level: 1, committed: false, onScreen: false,
       ...(turnSpan === undefined ? {} : { turn: turnSpan.turn }),
       turnStartSeq: record.turnStartSeq, turnEndSeq: record.turnEndSeq,
       seqStart, seqEnd, sourceSpans: spans, summaryStatus: view.status,
+      rawTokens,
+      cardTokens,
+      topic: archiveTopicOf(view.effectiveText),
+      topFiles: topArchiveFiles(normalizeFileRefs(record.files, scope)),
     })
   }
   for (const artifact of backgroundArtifacts(events, surfaceNodes, scope)) {
@@ -1720,10 +1932,16 @@ function archiveItems(
     const spans = normalizeSourceSpans(artifact.sourceSpans).map(([start, end]) => [start, end] as [number, number])
     const [seqStart, seqEnd] = minMaxOfSourceSpans(spans, 0, 0)
     const turnSpan = turns.find(span => span.startSeq <= seqStart && span.endSeq >= seqEnd)
+    const cardTokens = nonNegativeTokenValue(artifact.cardTokens, estimateTokens(artifact.text))
+    const rawTokens = nonNegativeTokenValue(artifact.rawTokens, cardTokens)
     items.push({
       id, kind: 'background', level: artifact.level, committed: false, onScreen: false,
       ...(turnSpan === undefined ? {} : { turn: turnSpan.turn }),
       seqStart, seqEnd, sourceSpans: spans, summaryStatus: 'not-needed',
+      rawTokens,
+      cardTokens,
+      topic: archiveTopicOf(artifact.text),
+      topFiles: topArchiveFiles(normalizeFileRefs(artifact.files, scope)),
     })
   }
   return items.sort((a, b) =>
@@ -1743,15 +1961,104 @@ function archiveListLine(item: RecallArchiveItem): string {
     ...(item.turn === undefined ? [] : ['turn=' + String(item.turn)]),
     ...(item.turnStartSeq === undefined ? [] : ['turnSeq=' + String(item.turnStartSeq) + '-' + String(item.turnEndSeq)]),
     'summaryStatus=' + item.summaryStatus,
+    'rawTokens=' + String(item.rawTokens),
+    'cardTokens=' + String(item.cardTokens),
+    'topic=' + JSON.stringify(item.topic),
+    ...(item.topFiles.length === 0 ? [] : ['topFiles=' + item.topFiles.join(',')]),
   ]
   if (item.kind === 'background') parts.push('retrieve=ctx_recall(id="' + item.id + '")')
   return '- ' + parts.join(' | ')
+}
+
+function eventPlainText(event: SessionEvent): string {
+  const data = event.data as unknown
+  if (!isRecord(data)) return ''
+  const blocks = event.type === 'user/message'
+    ? (Array.isArray(data.content) ? data.content : [])
+    : (isRecord(data.message) && Array.isArray(data.message.content) ? data.message.content : [])
+  const parts: string[] = []
+  for (const block of blocks) {
+    if (isRecord(block) && block.type === 'text' && typeof block.text === 'string') parts.push(block.text)
+  }
+  return parts.join('\n')
+}
+
+function cleanTopicLine(raw: string): string | undefined {
+  let line = raw.trim()
+  if (line.length === 0) return undefined
+  line = line
+    .replace(/^#{1,6}\s+/, '')
+    .replace(/^[-*+]\s+/, '')
+    .replace(/^\d+[.)]\s+/, '')
+    .replace(/^>\s*/, '')
+    .replace(/\*\*|__|`/g, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (line.length === 0 || /^(?:LOD\d+级(?:阶段)?归档|原始步骤|本阶段|来源|覆盖范围)/.test(line)) return undefined
+  return line.length <= 60 ? line : line.slice(0, 59) + '…'
+}
+
+/** Deterministic one-line topic from an archive's frozen card text. */
+function archiveTopicOf(text: string): string {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n').map(line => line.trim())
+  for (let index = 0; index < lines.length; index += 1) {
+    const heading = /^#{1,6}\s*(.+)$/.exec(lines[index] ?? '')
+    if (heading === null) continue
+    const title = (heading[1] ?? '').replace(/[：:]\s*$/, '').trim()
+    if (!/总览|主题|用户诉求/.test(title)) continue
+    for (let next = index + 1; next < lines.length; next += 1) {
+      const candidate = lines[next] ?? ''
+      if (candidate.length === 0) continue
+      if (/^#{1,6}\s/.test(candidate)) break
+      const topic = cleanTopicLine(candidate)
+      if (topic !== undefined) return topic
+    }
+  }
+  for (let index = 0; index < lines.length; index += 1) {
+    if (!/^\*\*用户\*\*[：:]\s*$/.test(lines[index] ?? '')) continue
+    for (let next = index + 1; next < lines.length; next += 1) {
+      const candidate = lines[next] ?? ''
+      if (candidate.length === 0) continue
+      if (/^\*\*(?:助手回复|操作索引)\*\*[：:]/.test(candidate)) break
+      const topic = cleanTopicLine(candidate)
+      if (topic !== undefined) return topic
+    }
+  }
+  for (const line of lines) {
+    const topic = cleanTopicLine(line)
+    if (topic !== undefined) return topic
+  }
+  return ''
+}
+
+function topArchiveFiles(files: readonly { readonly path: string }[] | undefined): string[] {
+  const paths: string[] = []
+  const seen = new Set<string>()
+  for (const file of files ?? []) {
+    const path = typeof file.path === 'string' ? file.path.trim() : ''
+    if (path.length === 0 || seen.has(path)) continue
+    seen.add(path)
+    paths.push(path.length <= 160 ? path : path.slice(0, 157) + '…')
+    if (paths.length >= 3) break
+  }
+  return paths
+}
+
+function nonNegativeTokenValue(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.round(value) : fallback
+}
+
+function compressionRatio(rawTokens: number, cardTokens: number): number {
+  if (!(rawTokens > 0)) return 0
+  return Math.max(0, Math.min(1, 1 - Math.max(0, cardTokens) / rawTokens))
 }
 
 /** Execution-time injection for memory-only background worker status. */
 export interface RecallExecutionOptions {
   readonly backgroundTasks?: (session: Session) => readonly BackgroundBakeTask[]
   readonly diagnostics?: (session: Session) => OrchestratorDiagnostics | undefined
+  readonly usageLedger?: (session: Session) => RecallUsageLedger
 }
 
 function oneLine(value: string, maxChars = 240): string {
@@ -1814,6 +2121,34 @@ function diagnosticsSection(d: OrchestratorDiagnostics | undefined): string {
   return lines.join('\n') + '\n'
 }
 
+function usageBucketLine(label: string, bucket: RecallUsageLedger['total']): string {
+  return label + ': calls=' + String(bucket.calls)
+    + ' | succeeded=' + String(bucket.succeeded)
+    + ' | failed=' + String(bucket.failed)
+    + ' | inputTokens=' + String(bucket.inputTokens)
+    + ' | cacheReadTokens=' + String(bucket.cacheReadTokens)
+    + ' | cacheWriteTokens=' + String(bucket.cacheWriteTokens)
+    + ' | outputTokens=' + String(bucket.outputTokens)
+    + ' | hotPrefixHits=' + String(bucket.hotPrefixHits)
+    + ' | coldFallbacks=' + String(bucket.coldFallbacks)
+}
+
+function usageLedgerSection(
+  ledger: RecallUsageLedger,
+  compression: { archivedRawTokens: number; surfaceCardTokens: number; compressionRatio: number },
+): string {
+  return [
+    '[ctxlod session compression and backend ledger]',
+    'archivedRawTokens=' + String(compression.archivedRawTokens)
+      + ' | surfaceCardTokens=' + String(compression.surfaceCardTokens)
+      + ' | compressionRatio=' + (compression.compressionRatio * 100).toFixed(1) + '%',
+    usageBucketLine('turn-summary', ledger.turnSummary),
+    usageBucketLine('segment-summary', ledger.segmentSummary),
+    usageBucketLine('lod2+', ledger.lod2Plus),
+    usageBucketLine('total', ledger.total),
+  ].join('\n') + '\n'
+}
+
 async function executeListRecall(
   session: Session,
   rawArgs: RecallArgs,
@@ -1823,14 +2158,31 @@ async function executeListRecall(
   const items = archiveItems(events, [...session.surface.nodes].map(Number), session.header?.cwd)
   const offset = resolveOffset(rawArgs.offset)
   const limit = rawArgs.limit === undefined ? MAX_SEQ_EVENTS : resolveLimit(rawArgs.limit)
-  const page = items.slice(offset, offset + limit)
+  const desired = items.slice(offset, offset + limit)
+  const page: RecallArchiveItem[] = []
   let body: string
   if (items.length === 0) {
     body = '[no archives or background bricks in this session]\n'
   } else if (offset >= items.length) {
     body = '[list offset ' + String(offset) + ' is beyond ' + String(items.length) + ' archive item(s)]\n'
   } else {
-    body = page.map(archiveListLine).join('\n') + '\n'
+    const bodyBudget = MAX_PAGE_CHARS - PAGE_HEADER.length - FOOTER_RESERVE
+    const lines: string[] = []
+    let used = 0
+    for (const item of desired) {
+      const line = archiveListLine(item)
+      const addition = line.length + 1
+      if (used + addition > bodyBudget && page.length > 0) break
+      if (used + addition > bodyBudget) {
+        page.push(item)
+        lines.push(line.slice(0, Math.max(1, bodyBudget - 2)) + '…')
+        break
+      }
+      page.push(item)
+      lines.push(line)
+      used += addition
+    }
+    body = lines.join('\n') + '\n'
   }
   const nextOffset = offset + page.length < items.length ? offset + page.length : undefined
   const footer = nextOffset === undefined
@@ -1843,9 +2195,21 @@ async function executeListRecall(
     try { diagnostics = options.diagnostics(session) } catch { diagnostics = undefined }
   }
   const diagnosticsText = diagnosticsSection(diagnostics)
+  const surfaceCardTokens = items.reduce((sum, item) => sum + (item.committed && item.onScreen ? item.cardTokens : 0), 0)
+  const archivedRawTokens = items.reduce((sum, item) => sum + item.rawTokens, 0)
+  const compression = {
+    archivedRawTokens,
+    surfaceCardTokens,
+    compressionRatio: compressionRatio(archivedRawTokens, surfaceCardTokens),
+  }
+  let usageLedger = emptyRecallUsageLedger()
+  if (options.usageLedger !== undefined) {
+    try { usageLedger = options.usageLedger(session) } catch { usageLedger = emptyRecallUsageLedger() }
+  }
+  const ledgerText = usageLedgerSection(usageLedger, compression)
   const baseText = PAGE_HEADER + body + footer
   let text = baseText
-  const suffix = diagnosticsText + tasksText
+  const suffix = diagnosticsText + ledgerText + tasksText
   let suffixTruncated = false
   if (baseText.length + suffix.length <= MAX_PAGE_CHARS) {
     text = baseText + suffix
@@ -1864,6 +2228,8 @@ async function executeListRecall(
     text,
     archives: page,
     bakeTasks,
+    compression,
+    usageLedger,
     ...(diagnostics === undefined ? {} : { diagnostics }),
   }
 }
@@ -2004,6 +2370,144 @@ async function executeArchiveRecall(
   })
 }
 
+interface CardIdRange {
+  readonly first: string
+  readonly last: string
+  readonly ids: readonly string[]
+}
+
+function parseCardIdRange(spec: string): CardIdRange | undefined {
+  if (!spec.includes('..')) return undefined
+  const match = /^([Ll])(\d+)-(\d+)\.\.([Ll])(\d+)-(\d+)$/.exec(spec.trim())
+  if (match === null) {
+    throw new ToolArgsError(['id range must look like L1-1..L1-3 or L2-1..L2-3'])
+  }
+  const levelText = match[2] as string
+  const secondLevelText = match[5] as string
+  const firstText = match[3] as string
+  const lastText = match[6] as string
+  const level = Number(levelText)
+  const secondLevel = Number(secondLevelText)
+  const first = Number(firstText)
+  const last = Number(lastText)
+  if (!Number.isSafeInteger(level) || level < 1 || level !== secondLevel) {
+    throw new ToolArgsError(['id range endpoints must use the same LOD level'])
+  }
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < 1) {
+    throw new ToolArgsError(['id range endpoints must be positive card ordinals'])
+  }
+  if (first > last) throw new ToolArgsError(['id range must be ascending'])
+  if (last - first + 1 > 10) throw new ToolArgsError(['id range preview supports at most 10 cards'])
+  const ids: string[] = []
+  for (let ordinal = first; ordinal <= last; ordinal += 1) ids.push('L' + String(level) + '-' + String(ordinal))
+  return { first: 'L' + String(level) + '-' + String(first), last: 'L' + String(level) + '-' + String(last), ids }
+}
+
+function batchPreviewOf(item: RecallArchiveItem): RecallBatchPreview {
+  return {
+    id: item.id,
+    level: item.level,
+    kind: item.kind,
+    committed: item.committed,
+    onScreen: item.onScreen,
+    seqStart: item.seqStart,
+    seqEnd: item.seqEnd,
+    summaryStatus: item.summaryStatus,
+    rawTokens: item.rawTokens,
+    cardTokens: item.cardTokens,
+    topic: item.topic,
+    topFiles: [...item.topFiles],
+  }
+}
+
+function batchPreviewBlock(preview: RecallBatchPreview, item: RecallArchiveItem | undefined): string {
+  if (item === undefined) return '- id=' + preview.id + ' | not_found\n'
+  const ratio = compressionRatio(preview.rawTokens, preview.cardTokens)
+  return '- id=' + preview.id
+    + ' | level=' + String(preview.level)
+    + ' | kind=' + preview.kind
+    + ' | onScreen=' + String(preview.onScreen)
+    + ' | seqRange=' + String(preview.seqStart) + '-' + String(preview.seqEnd)
+    + ' | summaryStatus=' + preview.summaryStatus
+    + ' | rawTokens=' + String(preview.rawTokens)
+    + ' | cardTokens=' + String(preview.cardTokens)
+    + ' | compression=' + (ratio * 100).toFixed(1) + '%\n'
+    + '  topic: ' + (preview.topic.length === 0 ? '(none)' : preview.topic) + '\n'
+    + '  files: ' + (preview.topFiles.length === 0 ? '(none)' : preview.topFiles.join(', ')) + '\n'
+}
+
+async function executeBatchPreview(
+  session: Session,
+  rawArgs: RecallArgs,
+  range: CardIdRange,
+  preloadedEvents?: readonly SessionEvent[],
+): Promise<RecallResult> {
+  const events = preloadedEvents !== undefined
+    ? [...preloadedEvents]
+    : (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
+  const items = archiveItems(events, [...session.surface.nodes].map(Number), session.header?.cwd)
+  const itemsById = new Map<string, RecallArchiveItem>()
+  for (const item of items) if (!itemsById.has(asciiLower(item.id))) itemsById.set(asciiLower(item.id), item)
+  const previews: RecallBatchPreview[] = []
+  const blocks: string[] = []
+  for (const id of range.ids) {
+    const item = itemsById.get(asciiLower(id))
+    if (item === undefined) {
+      blocks.push('- id=' + id + ' | not_found\n')
+      continue
+    }
+    const preview = batchPreviewOf(item)
+    previews.push(preview)
+    blocks.push(batchPreviewBlock(preview, item))
+  }
+  const body = blocks.join('')
+  const rangeLabel = range.first + '..' + range.last
+  const pageTitle = 'ctx_recall batch preview ' + rangeLabel + ' (' + String(range.ids.length) + ' requested, '
+    + String(previews.length) + ' found)\n'
+  const offset = resolveOffset(rawArgs.offset)
+  if (offset > body.length) {
+    throw new ToolArgsError(['offset ' + String(offset) + ' exceeds batch preview length ' + String(body.length)])
+  }
+  let slice = ''
+  let nextOffset: number | undefined
+  let returned: RecallBatchPreview[] = []
+  if (offset === body.length) {
+    slice = '[offset ' + String(offset) + ' is at end of batch preview; nothing left to page]\n'
+  } else {
+    const footerReserve = 256
+    const budget = Math.max(1, MAX_PAGE_CHARS - PAGE_HEADER.length - pageTitle.length - footerReserve)
+    slice = body.slice(offset, offset + budget)
+    const endOffset = offset + slice.length
+    if (endOffset < body.length) nextOffset = endOffset
+    let cursor = 0
+    for (let index = 0; index < blocks.length; index += 1) {
+      const block = blocks[index] as string
+      const next = cursor + block.length
+      if (next > offset && cursor < endOffset && index < previews.length) {
+        const previewIndex = blocks.slice(0, index).filter(item => !item.endsWith('| not_found\n')).length
+        const preview = previews[previewIndex]
+        if (preview !== undefined) returned.push(preview)
+      }
+      cursor = next
+    }
+  }
+  const footer = nextOffset === undefined
+    ? ''
+    : '[truncated] nextOffset=' + String(nextOffset)
+      + ' (continue with ctx_recall(id=' + JSON.stringify(rangeLabel) + ', offset=' + String(nextOffset) + '))\n'
+  const text = PAGE_HEADER + pageTitle + slice + (slice.endsWith('\n') ? '' : '\n') + footer
+  if (text.length > MAX_PAGE_CHARS) throw new Error('ctx_recall internal error: batch preview exceeds ' + String(MAX_PAGE_CHARS))
+  return {
+    status: 'live',
+    truncated: nextOffset !== undefined,
+    ...(nextOffset === undefined ? {} : { nextOffset }),
+    events: [],
+    images: [],
+    text,
+    batch: returned,
+  }
+}
+
 /** Execute the recall logic against a live Session (separated for unit tests). */
 export async function executeRecall(
   session: Session,
@@ -2018,9 +2522,11 @@ export async function executeRecall(
   const hasId = raw.id !== undefined
   const hasQuery = raw.query !== undefined
   const hasTurn = raw.turn !== undefined
+  const filters = resolveRecallFilters(rawArgs)
+  const hasFilters = filters.active
   if (raw.list === true) {
-    if (hasSeq || hasId || hasQuery || hasTurn) {
-      throw new ToolArgsError(['list=true cannot be combined with seq, id, query, or turn'])
+    if (hasSeq || hasId || hasQuery || hasTurn || hasFilters) {
+      throw new ToolArgsError(['list=true cannot be combined with seq, id, query, turn, file, tool, or errorsOnly'])
     }
     if (raw.grep !== undefined) throw new ToolArgsError(['grep only applies to seq mode'])
     return executeListRecall(session, rawArgs, options)
@@ -2028,13 +2534,15 @@ export async function executeRecall(
   if (raw.grep !== undefined && !hasSeq) {
     throw new ToolArgsError(['grep only applies to seq mode'])
   }
+  if (hasFilters && hasSeq) throw new ToolArgsError(['file, tool, and errorsOnly cannot be combined with seq'])
+  if (hasFilters && hasTurn) throw new ToolArgsError(['file, tool, and errorsOnly cannot be combined with turn'])
   if (hasTurn) {
     if (typeof raw.turn !== 'number' || !Number.isSafeInteger(raw.turn) || raw.turn < 1) {
       throw new ToolArgsError(['turn must be a positive integer (1-based)'])
     }
   }
-  if (!hasSeq && !hasId && !hasQuery && !hasTurn) {
-    throw new ToolArgsError(['provide one of seq, id, query, turn, or list=true'])
+  if (!hasSeq && !hasId && !hasQuery && !hasTurn && !hasFilters) {
+    throw new ToolArgsError(['provide one of seq, id, query, turn, file, tool, errorsOnly, or list=true'])
   }
   if (hasSeq && (hasId || hasQuery || hasTurn)) {
     throw new ToolArgsError(['seq cannot be combined with id, query, or turn'])
@@ -2077,8 +2585,19 @@ export async function executeRecall(
     const mediaId = normalizeMediaId(rawArgs.id)
     if (mediaId !== undefined) {
       if (hasQuery) throw new ToolArgsError(['query cannot be combined with a media id'])
+      if (hasFilters) throw new ToolArgsError(['file, tool, and errorsOnly cannot be combined with a media id'])
       if (rawArgs.grep !== undefined) throw new ToolArgsError(['grep only applies to seq mode'])
       return executeMediaRecall(session, mediaId)
+    }
+    const range = parseCardIdRange(rawArgs.id)
+    if (range !== undefined) {
+      if (rawArgs.grep !== undefined) throw new ToolArgsError(['grep only applies to seq mode'])
+      const events = (await session.readEvents()).filter((event): event is SessionEvent => event !== undefined)
+      if (!hasQuery && !hasFilters) return executeBatchPreview(session, rawArgs, range, events)
+      const items = archiveItems(events, [...session.surface.nodes].map(Number), session.header?.cwd)
+      const wanted = new Set(range.ids.map(id => asciiLower(id)))
+      const spans = items.filter(item => wanted.has(asciiLower(item.id))).flatMap(item => item.sourceSpans)
+      return executeQueryRecall(session, rawArgs, { id: rawArgs.id, sourceSpans: spans }, events)
     }
     const backgroundReference = parseBackgroundReference(rawArgs.id)
     if (backgroundReference !== undefined) {
@@ -2088,7 +2607,7 @@ export async function executeRecall(
       if (record === undefined) {
         return errorRecallResult('not_found', 'background brick id ' + rawArgs.id + ' was not found in this session')
       }
-      if (hasQuery) {
+      if (hasQuery || hasFilters) {
         return executeQueryRecall(
           session,
           rawArgs,
@@ -2111,7 +2630,7 @@ export async function executeRecall(
         buildLod1CardIdContext(events),
       )
       if (background !== undefined) {
-        if (hasQuery) {
+        if (hasQuery || hasFilters) {
           return executeQueryRecall(session, rawArgs, { id: cardId, sourceSpans: background.sourceSpans }, events)
         }
         return executeBackgroundRecall(session, rawArgs, background, events)
@@ -2121,7 +2640,7 @@ export async function executeRecall(
         const artifact = backgroundArtifacts(events, [...session.surface.nodes].map(Number), session.header?.cwd)
           .find(item => normalizeCardId(item.cardId) === cardId)
         if (artifact !== undefined) {
-          if (hasQuery) {
+          if (hasQuery || hasFilters) {
             return executeQueryRecall(session, rawArgs, { id: cardId, sourceSpans: artifact.sourceSpans }, events)
           }
           return executeBackgroundArtifactRecall(session, rawArgs, artifact)
@@ -2129,13 +2648,29 @@ export async function executeRecall(
       }
       return archiveUnavailableResult(cardId)
     }
-    if (hasQuery) {
+    if (hasQuery || hasFilters) {
       return executeQueryRecall(session, rawArgs, { id: cardId, sourceSpans: target.source.sourceSpans }, events)
     }
     return executeArchiveRecall(session, rawArgs, cardId, events)
   }
   return executeQueryRecall(session, rawArgs, undefined)
 }
+
+const recallUsageBucketSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    calls: { type: 'integer', required: true },
+    succeeded: { type: 'integer', required: true },
+    failed: { type: 'integer', required: true },
+    inputTokens: { type: 'number', required: true },
+    cacheReadTokens: { type: 'number', required: true },
+    cacheWriteTokens: { type: 'number', required: true },
+    outputTokens: { type: 'number', required: true },
+    hotPrefixHits: { type: 'integer', required: true },
+    coldFallbacks: { type: 'integer', required: true },
+  },
+} as const
 
 export const RECALL_OUTPUT_SCHEMA = {
   type: 'object',
@@ -2181,6 +2716,50 @@ export const RECALL_OUTPUT_SCHEMA = {
           },
           summaryStatus: { type: 'string', enum: ['not-needed', 'pending', 'ready', 'failed'], required: true },
           eventSeq: { type: 'integer' },
+          rawTokens: { type: 'integer', required: true },
+          cardTokens: { type: 'integer', required: true },
+          topic: { type: 'string', required: true },
+          topFiles: { type: 'array', required: true, items: { type: 'string' } },
+        },
+      },
+    },
+    compression: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        archivedRawTokens: { type: 'integer', required: true },
+        surfaceCardTokens: { type: 'integer', required: true },
+        compressionRatio: { type: 'number', required: true },
+      },
+    },
+    usageLedger: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        turnSummary: recallUsageBucketSchema,
+        segmentSummary: recallUsageBucketSchema,
+        lod2Plus: recallUsageBucketSchema,
+        total: recallUsageBucketSchema,
+      },
+    },
+    batch: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          id: { type: 'string', required: true },
+          level: { type: 'integer', required: true },
+          kind: { type: 'string', enum: ['committed', 'background'], required: true },
+          committed: { type: 'boolean', required: true },
+          onScreen: { type: 'boolean', required: true },
+          seqStart: { type: 'integer', required: true },
+          seqEnd: { type: 'integer', required: true },
+          summaryStatus: { type: 'string', enum: ['not-needed', 'pending', 'ready', 'failed'], required: true },
+          rawTokens: { type: 'integer', required: true },
+          cardTokens: { type: 'integer', required: true },
+          topic: { type: 'string', required: true },
+          topFiles: { type: 'array', required: true, items: { type: 'string' } },
         },
       },
     },
@@ -2371,6 +2950,8 @@ export interface RecallToolOptions {
   readonly backgroundTasks?: (session: Session) => readonly BackgroundBakeTask[]
   /** Optional read-only orchestrator diagnostics for list mode. */
   readonly diagnostics?: (session: Session) => OrchestratorDiagnostics | undefined
+  /** Optional in-memory backend usage ledger for list mode. */
+  readonly usageLedger?: (session: Session) => RecallUsageLedger
 }
 
 export function createRecallTool(options: RecallToolOptions = {}) {
@@ -2380,9 +2961,11 @@ export function createRecallTool(options: RecallToolOptions = {}) {
       '仅当上下文中出现“LOD1级归档”“LOD2级归档”“LOD3级归档”等归档内容，且当前任务确实需要核对被省略的原始细节或图片时按需使用；上下文未出现归档时无需调用。',
       '1. 按归档编号展开下级：ctx_recall(id="L3-1") 查看其包含的 LOD2，ctx_recall(id="L2-1") 查看其包含的 LOD1，ctx_recall(id="L1-3") 查看其覆盖的原始事件；返回文本按 16KB 分页，可用 offset / limit 续页。',
       '2. 关键词检索：ctx_recall(query="关键词") 搜索全会话原始日志事件，或 ctx_recall(id="L2-1", query="关键词") 仅在指定归档覆盖的原始范围内搜索；返回命中的 seq 与上下文片段，可用 offset / limit / nextOffset 续页。',
+      '2b. 结构化筛选：可与 query 组合或单独使用 file="src/foo.ts"（涉及文件路径）、tool="read"（工具名，含 PTC 嵌套调用）与 errorsOnly=true（仅失败调用/报错结果）；继续排除系统提示与历史 ctx_recall 回声。',
       '3. 媒体直达：ctx_recall(id="M-1") 直接返回对应原始图片块。',
       '4. 精确查原文：ctx_recall(seq="17") 或 ctx_recall(seq="10..30") 读取指定原始日志事件（含工具配对结果与图片），单 seq 支持 offset / grep 翻页。',
-      '5. 归档盘点与后台预烤：已出现归档且需要核对时，ctx_recall(list=true) 可列出已上屏归档与尚未上屏的正式编号后台记录（L1-N 的实时 summaryStatus，以及预烤 L2-N 等 artifact），并在末尾附带后台烘焙任务快照（waiting-cache / baking / cooling-down / failed / rejected、目标 parentCardIds、已耗时、尝试次数与 lastError）和纯内存诊断（校准态、layerTokens、重启门控及 lastPrebakeDispatch）。后台 LOD1 可直接用 ctx_recall(id="L1-N") 取回；已就绪的摘要会合并进完整有效内容。旧 brick:/turn 入口仅作兼容。',
+      '5. 归档盘点与后台预烤：已出现归档且需要核对时，ctx_recall(list=true) 可列出已上屏归档与尚未上屏的正式编号后台记录（L1-N 的实时 summaryStatus，以及预烤 L2-N 等 artifact），并附一行主题速览/关键文件、压缩收益与纯内存后台成本账单、后台烘焙任务快照（waiting-cache / baking / cooling-down / failed / rejected、耗时、尝试次数与 lastError）和诊断。后台 LOD1 可直接用 ctx_recall(id="L1-N") 取回；已就绪的摘要会合并进完整有效内容。',
+      '6. 区间轻量预览：ctx_recall(id="L1-1..L1-3") 或 ctx_recall(id="L2-1..L2-3") 按序返回最多 10 张卡的主题、范围、关键文件与压缩比，不展开原文；按 16KB 分页并支持 offset/nextOffset。',
     ].join('\n'),
     host: 'independent',
     isConcurrencySafe: () => true,
@@ -2424,6 +3007,18 @@ export function createRecallTool(options: RecallToolOptions = {}) {
         type: 'integer',
         description: 'Positive 1-based turn number: retrieve that turn\'s background LOD1 brick directly (with optional query scoped to its coverage). Returns structured not_found when absent.',
       },
+      file: {
+        type: 'string',
+        description: 'Optional file path or path substring (1..512 chars). Matches normalized tool arguments, tool outputs, and archive file references; combines with query, id, tool, and errorsOnly.',
+      },
+      tool: {
+        type: 'string',
+        description: 'Optional tool name (1..128 chars, case-insensitive). Matches host tool/call/results and nested PTC dispatch tools; combines with query, id, file, and errorsOnly.',
+      },
+      errorsOnly: {
+        type: 'boolean',
+        description: 'When true, keep only explicit failed tool calls/error results (host isError, nonzero exit code, or explicit exception/error record). Combines with query, id, file, and tool.',
+      },
     },
     output: {
       schema: RECALL_OUTPUT_SCHEMA,
@@ -2438,6 +3033,7 @@ export function createRecallTool(options: RecallToolOptions = {}) {
       const result = await executeRecall(session, recallArgs, {
         backgroundTasks: options.backgroundTasks,
         diagnostics: options.diagnostics,
+        usageLedger: options.usageLedger,
       })
       if (options.onRecalled !== undefined) {
         try {

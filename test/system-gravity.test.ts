@@ -200,6 +200,7 @@ describe('Tetris system-message gravity compaction', () => {
     expect(committed.source.coveredMinSeq).toBe(101)
     expect(committed.source.coveredMaxSeq).toBe(110)
     expect(committed.source.sourceSpans).toEqual([[101, 110]])
+    expect(committed.source.summary).toContain('重力合并：已消重')
     const afterEvents = await session.readEvents() as AnyRecord[]
     const nodes = session.surface.nodes.map(Number)
     expect(nodes).toHaveLength(2)
