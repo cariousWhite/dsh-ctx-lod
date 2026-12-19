@@ -22,6 +22,7 @@ function createPluginContext(
   const listeners = new Map<string, Function[]>()
   const compListeners = new Map<string, Function[]>()
   const cleanups: (() => void)[] = []
+  const scopedCleanups: (() => void)[] = []
   let active = true
 
   const effect = (callback: () => any) => {
@@ -75,7 +76,23 @@ function createPluginContext(
         })
       }
       if (sessionProjections !== undefined && deps.includes('sessionProjections')) {
-        callback({ sessionProjections })
+        callback({
+          sessionProjections,
+          effect(effectCallback: () => any) {
+            const cleanup = effectCallback()
+            let done = false
+            const dispose = () => {
+              if (done) return
+              done = true
+              if (typeof cleanup === 'function') cleanup()
+            }
+            if (typeof cleanup === 'function') {
+              cleanups.push(dispose)
+              scopedCleanups.push(dispose)
+            }
+            return dispose
+          },
+        })
       }
     },
     async emit(event: string, ...args: any[]) {
@@ -87,7 +104,7 @@ function createPluginContext(
     },
     get active() { return active },
   }
-  return { ctx, tools, sections, listeners, compListeners, warnings }
+  return { ctx, tools, sections, listeners, compListeners, warnings, scopedCleanups }
 }
 
 describe('Cordis host entry', () => {
@@ -226,6 +243,26 @@ describe('Cordis host entry', () => {
     expect(disposed).toBe(0)
     host.ctx.dispose()
     await Promise.resolve()
+    expect(disposed).toBe(1)
+  })
+
+  it('disposes the projection handle with the injected service scope even before plugin teardown', async () => {
+    let finish!: (handle: any) => void
+    const register = vi.fn(() => new Promise(resolve => { finish = resolve }))
+    const host = createPluginContext(undefined, [], { register })
+    apply(host.ctx, {})
+    await Promise.resolve()
+    let disposed = 0
+    finish({ dispose: async () => { disposed += 1 } })
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(disposed).toBe(0)
+    expect(host.scopedCleanups).toHaveLength(1)
+
+    // The optional service can reload independently. Its child-scope cleanup
+    // releases the handle while the rest of the plugin remains alive.
+    host.scopedCleanups[0]!()
+    expect(disposed).toBe(1)
+    host.ctx.dispose()
     expect(disposed).toBe(1)
   })
 
@@ -380,7 +417,8 @@ describe('Cordis host entry', () => {
   it('ships a grouped visual config page wired to the supported configForms service', () => {
     const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
     expect(client).toContain("id: 'dsh-ctx-lod'")
-    expect(client).toContain("ctx.get('configForms')")
+    expect(client).toContain("ctx.inject(['configForms']")
+    expect(client).toContain("scope.get('configForms')")
     expect(client).toContain("ctx.slots.inject('plugins.bundle.config'")
     expect(client).toContain("const NS = 'ctxlod'")
     expect(client).toContain('核心配额与模型组')

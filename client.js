@@ -52,9 +52,9 @@ window.__ModuleLoader__.load({
     ]
 
     let forms = null
-    let resolveFormsImpl = () => null
     const listeners = new Set()
     const setForms = (value) => {
+      if (forms === value) return
       forms = value
       for (const listener of listeners) listener()
     }
@@ -134,7 +134,7 @@ window.__ModuleLoader__.load({
       },
       lodTip: {
         position: 'absolute', bottom: 'calc(100% + 6px)', zIndex: 5, boxSizing: 'border-box',
-        width: 'max-content', maxWidth: 'min(220px, calc(100vw - 48px))',
+        width: 'max-content', maxWidth: 'min(220px, calc(100% - 8px))',
         transform: 'translateX(-50%)', pointerEvents: 'none',
         padding: '6px 10px', borderRadius: '6px',
         border: '1px solid var(--dsw-alias-border-l1)',
@@ -326,12 +326,9 @@ window.__ModuleLoader__.load({
     }
 
     function BundleConfig(props) {
-      // The config service may arrive after apply(); retry on first read so a
-      // late service still populates the page when the slot renders.
-      const service = React.useSyncExternalStore(subscribeForms, () => {
-        if (forms === null) forms = resolveFormsImpl()
-        return forms
-      })
+      // getSnapshot is deliberately pure. ConfigForms is an optional service;
+      // ctx.inject below publishes late arrival/removal through this store.
+      const service = React.useSyncExternalStore(subscribeForms, () => forms)
       let form = props && props.form !== undefined ? props.form : undefined
       if (form === undefined && service && typeof service.get === 'function') {
         try { form = service.get(NS) } catch { form = undefined }
@@ -395,7 +392,7 @@ window.__ModuleLoader__.load({
     }
 
     function layerColor(level) {
-      return LAYER_COLORS[(Math.abs(Math.round(level)) - 1) % LAYER_COLORS.length]
+      return LAYER_COLORS[(Math.max(1, Math.abs(Math.round(level))) - 1) % LAYER_COLORS.length]
     }
 
     function meterColor(segment) {
@@ -421,6 +418,7 @@ window.__ModuleLoader__.load({
         const interimCount = finiteNumber(rawSegment.interimCount, -1)
         if (key.length === 0 || (meter !== 'prompt' && meter !== 'raw' && meter !== 'lod')
           || tokens < 0 || !Number.isInteger(layer) || layer < 0
+          || (meter === 'lod' && layer < 1)
           || !Number.isInteger(count) || count < 0 || !Number.isInteger(interimCount) || interimCount < 0) continue
         meterSegments.push({
           key,
@@ -540,13 +538,16 @@ window.__ModuleLoader__.load({
     }
 
     /*
-     * dsh-context anchors its overview to the host's contextPressure and uses
-     * contextBreakdown's system/tools/messages split before redistributing a
-     * category total. We only anchor our LOD layers here (the solver's own
-     * calibrated estimates remain untouched): the host total/window win when
-     * available and our layer weights are proportionally reconciled to them.
+     * Anchor only the *total* to the host's contextPressure. Never use the
+     * host's contextBreakdown for our proportions: dsh-token-meter folds a
+     * ctxlod replacement without a native compaction shadow-price claim as a
+     * zero-delta event, so its message bucket permanently accumulates old
+     * history. Our own ledger correctly removes the replaced nodes; scaling
+     * its model-ordered segments to the host total preserves those LOD
+     * weights while keeping the headline aligned with the official meter.
+     * The solver's calibrated estimates remain untouched.
      */
-    function anchoredLedger(ledger, pressure, breakdown) {
+    function anchoredLedger(ledger, pressure) {
       const pressureValue = pressure !== null && typeof pressure === 'object' ? pressure : null
       const projected = pressureValue !== null ? finiteNumber(pressureValue.projectedTokens, 0) : 0
       const fallback = pressureValue !== null ? finiteNumber(pressureValue.pressureTokens, 0) : 0
@@ -556,31 +557,25 @@ window.__ModuleLoader__.load({
       if (anchor === undefined) {
         return contextWindow === ledger.contextWindow ? ledger : { ...ledger, contextWindow }
       }
-      const validSplit = breakdown !== null && typeof breakdown === 'object'
-        && [breakdown.systemTokens, breakdown.toolsTokens, breakdown.messageTokens]
-          .every(value => typeof value === 'number' && Number.isFinite(value) && value >= 0)
-      let promptBase = 0
-      let messageBase = 0
-      for (const segment of ledger.meterSegments) {
-        if (segment.meter === 'prompt') promptBase += segment.tokens
-        else messageBase += segment.tokens
-      }
-      const weights = ledger.meterSegments.map(segment => {
-        if (!validSplit) return segment.tokens
-        if (segment.meter === 'prompt') {
-          return promptBase > 0 ? segment.tokens * (breakdown.systemTokens + breakdown.toolsTokens) / promptBase : 0
-        }
-        return messageBase > 0 ? segment.tokens * breakdown.messageTokens / messageBase : 0
-      })
+      const weights = ledger.meterSegments.map(segment => segment.tokens)
       const weightTotal = weights.reduce((sum, value) => sum + value, 0)
       if (!(weightTotal > 0)) return { ...ledger, totalTokens: anchor, contextWindow }
+      const exact = weights.map(weight => weight / weightTotal * anchor)
+      const scaled = exact.map(Math.floor)
+      let remainder = Math.max(0, Math.round(anchor) - scaled.reduce((sum, value) => sum + value, 0))
+      const order = exact.map((value, index) => ({ index, fraction: value - Math.floor(value) }))
+        .sort((left, right) => right.fraction - left.fraction || left.index - right.index)
+      for (let index = 0; index < order.length && remainder > 0; index += 1) {
+        scaled[order[index].index] += 1
+        remainder -= 1
+      }
       return {
         ...ledger,
         totalTokens: anchor,
         contextWindow,
         meterSegments: ledger.meterSegments.map((segment, index) => ({
           ...segment,
-          tokens: Math.max(0, Math.round(weights[index] / weightTotal * anchor)),
+          tokens: scaled[index],
         })),
       }
     }
@@ -675,7 +670,11 @@ window.__ModuleLoader__.load({
             active === null ? null : h('div', {
               style: {
                 ...style.lodTip,
-                left: 'clamp(96px, ' + tipLeft.toFixed(2) + '%, calc(100% - 96px))',
+                // Keep the whole tooltip inside the panel even when it is
+                // narrower than its 220px cap. Both bounds use the same
+                // effective half-width as maxWidth.
+                left: 'clamp(calc(min(220px, 100% - 8px) / 2), '
+                  + tipLeft.toFixed(2) + '%, calc(100% - min(220px, 100% - 8px) / 2))',
               },
               role: 'tooltip',
               'data-ctxlod-meter-tip': active.key,
@@ -686,7 +685,10 @@ window.__ModuleLoader__.load({
             h('div', { style: style.lodTipFigure }, '≈' + formatTokens(active.tokens) + ' tokens'),
             h('div', { style: style.lodTipNote },
               active.shareUsed + '% 占已用上下文'
-              + (active.windowShare === undefined ? '' : ' · 占窗口 ' + active.windowShare)))),
+              + (active.windowShare === undefined ? '' : ' · 占窗口 ' + active.windowShare)),
+            active.meter === 'prompt'
+              ? h('div', { style: style.lodTipNote }, '含工具定义与 Developer 指令')
+              : null)),
           series.length === 0 ? null : h('div', {
             style: style.lodLegend,
             'data-ctxlod-legend': '',
@@ -724,10 +726,7 @@ window.__ModuleLoader__.load({
      * policy fields still take effect only after the plugin is reloaded.
      */
     function useConfigFormSnapshot() {
-      const service = React.useSyncExternalStore(subscribeForms, () => {
-        if (forms === null) forms = resolveFormsImpl()
-        return forms
-      })
+      const service = React.useSyncExternalStore(subscribeForms, () => forms)
       let form
       if (service && typeof service.get === 'function') {
         try { form = service.get(NS) } catch { form = undefined }
@@ -758,23 +757,104 @@ window.__ModuleLoader__.load({
       const projector = typeof props.useProjection === 'function' ? props.useProjection : undefined
       const raw = projector === undefined ? undefined : projector(LEDGER_PROJECTION_KEY)
       const pressure = projector === undefined ? undefined : projector('contextPressure')
-      const breakdown = projector === undefined ? undefined : projector('contextBreakdown')
       const base = normalizeLedger(raw)
-      const ledger = base === null ? null : anchoredLedger(base, pressure, breakdown)
+      const ledger = base === null ? null : anchoredLedger(base, pressure)
       if (ledger === null || ledger.totalTokens <= 0) return null
       return h('div', { style: style.lodPanel, 'data-ctxlod-panel': '' },
         h(LodLedgerBody, { ledger, meterHeightPx: heightConfig }))
     }
 
     const FOLD_RECEIPT_KIND = 'ctxlod-fold-receipt'
+    const FOLD_TURN_INDEX_KIND = 'ctxlod-fold-turn-index'
+    const FOLD_TURN_INDEX_ID = 'turns'
+    // DSH sorts equal anchors by the Context key (kind + id) with
+    // localeCompare. A fixed-width id keeps commit order numeric across digit
+    // boundaries, so a parent committed after its child remains after it.
+    const FOLD_RECEIPT_ID_WIDTH = 16
+    // DSH's turn-tail node is anchored at turn/end + 0.1. A receipt for that
+    // closed turn sits just after the footer, but still before the next turn.
+    const FOLD_RECEIPT_AFTER_TAIL = 0.2
     const LOD_SOURCE_KIND = /^ctxlod-lod([1-9]\d*)$/
+
+    function foldTurnNumberOf(event) {
+      if (event === null || typeof event !== 'object') return undefined
+      if (event.type !== 'turn/start' && event.type !== 'turn/end') return undefined
+      const turn = Number(event.data && event.data.turn)
+      return Number.isSafeInteger(turn) && turn >= 0 ? turn : undefined
+    }
+
+    /*
+     * State-only companion projection. One context accumulates turn
+     * boundaries so a receipt can find the covered turn's end using the
+     * public backward reader. This is pure UI state: no session event is
+     * written. DSH re-evaluates the receipt's start when this dependency
+     * revises, so even an initially open turn gets its final footer anchor.
+     */
+    const foldTurnIndexDefinition = {
+      kind: FOLD_TURN_INDEX_KIND,
+      match(event) {
+        if (foldTurnNumberOf(event) === undefined) return null
+        return {
+          id: FOLD_TURN_INDEX_ID,
+          role: event.type === 'turn/start' ? 'start' : 'update',
+        }
+      },
+      start(_context, match) {
+        const event = match.event
+        const turn = foldTurnNumberOf(event)
+        const seq = Number(event.seq)
+        return Number.isSafeInteger(seq) && seq >= 0 && turn !== undefined
+          ? { turns: [{ turn, startSeq: seq }] }
+          : { turns: [] }
+      },
+      update(context, match) {
+        const event = match.event
+        const state = context.state
+        const turn = foldTurnNumberOf(event)
+        const seq = Number(event.seq)
+        if (state === null || typeof state !== 'object' || !Array.isArray(state.turns)
+          || turn === undefined || !Number.isSafeInteger(seq) || seq < 0) return context.state
+        if (event.type === 'turn/start') {
+          if (state.turns.some(item => item && item.turn === turn)) return state
+          return { turns: [...state.turns, { turn, startSeq: seq }] }
+        }
+        const index = state.turns.findIndex(item => item && item.turn === turn)
+        if (index < 0) return { turns: [...state.turns, { turn, startSeq: seq, endSeq: seq }] }
+        if (state.turns[index].endSeq === seq) return state
+        return {
+          turns: state.turns.map((item, at) => at === index ? { ...item, endSeq: seq } : item),
+        }
+      },
+    }
+
+    function receiptAnchorForTurn(reader, coverageMaxSeq, eventSeq) {
+      if (reader === null || reader === undefined || typeof reader.previous !== 'function') return undefined
+      let turnIndex
+      try { turnIndex = reader.previous(FOLD_TURN_INDEX_KIND) } catch { return undefined }
+      const turns = turnIndex && turnIndex.state && Array.isArray(turnIndex.state.turns)
+        ? turnIndex.state.turns
+        : []
+      let endSeq
+      for (const item of turns) {
+        if (item === null || typeof item !== 'object') continue
+        const start = Number(item.startSeq)
+        const end = Number(item.endSeq)
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) continue
+        if (start > coverageMaxSeq || end < coverageMaxSeq) continue
+        // A still-open turn has no footer to clear yet. Only use a closed
+        // boundary that already existed when this receipt was committed.
+        if (end >= eventSeq) continue
+        if (endSeq === undefined || end > endSeq) endSeq = end
+      }
+      return endSeq === undefined ? undefined : endSeq + FOLD_RECEIPT_AFTER_TAIL
+    }
 
     /*
      * Read only the durable receipt already attached to a formal replacement.
      * Sidecar bricks, prebake tasks, appended messages and unrelated notices
      * deliberately do not match.
      */
-    function foldReceiptOf(event) {
+    function foldReceiptOf(event, reader) {
       if (event === null || typeof event !== 'object' || event.type !== 'user/message') return null
       const op = event.surfaceOp
       if (op === null || typeof op !== 'object' || op.op !== 'replace') return null
@@ -798,42 +878,44 @@ window.__ModuleLoader__.load({
         : raw.length > 320 ? raw.slice(0, 319) + '…' : raw
       const seq = Number(event.seq)
       if (!Number.isSafeInteger(seq) || seq < 0) return null
-      // A delayed fold can be committed after a later turn already finalized
-      // (for example L1-16 before L1-15). Turn spans are monotonic in the log,
-      // so anchoring at the covered range's end restores turn order even when
-      // asynchronous commits arrive in the opposite order. It also keeps the
-      // receipt beside the content it summarizes rather than at its start.
-      let anchorSeq = seq
-      let hasAnchor = false
+      // Find the covered turn first. Its closed footer (resolved through the
+      // turn-index dependency above) gives the final anchor; a delayed fold
+      // (L1-16 before L1-15) still lands by turn order rather than commit time.
+      // Open turns and in-turn segments fall back to the covered range end.
+      let coverageMaxSeq = seq
+      let hasCoverage = false
       const coveredMaxSeq = Number(source.coveredMaxSeq)
       if (Number.isSafeInteger(coveredMaxSeq) && coveredMaxSeq >= 0 && coveredMaxSeq <= seq) {
-        anchorSeq = coveredMaxSeq
-        hasAnchor = true
+        coverageMaxSeq = coveredMaxSeq
+        hasCoverage = true
       }
       if (Array.isArray(source.sourceSpans)) {
         for (const span of source.sourceSpans) {
           if (!Array.isArray(span)) continue
           const coveredEnd = Number(span[1])
           if (Number.isSafeInteger(coveredEnd) && coveredEnd >= 0 && coveredEnd <= seq) {
-            anchorSeq = hasAnchor ? Math.max(anchorSeq, coveredEnd) : coveredEnd
-            hasAnchor = true
+            coverageMaxSeq = hasCoverage ? Math.max(coverageMaxSeq, coveredEnd) : coveredEnd
+            hasCoverage = true
           }
         }
       }
+      const anchorSeq = receiptAnchorForTurn(reader, coverageMaxSeq, seq) ?? coverageMaxSeq
       return { id, level, summary, seq, anchorSeq }
     }
 
     function matchFoldReceipt(event) {
       const receipt = foldReceiptOf(event)
-      return receipt === null ? null : { id: String(receipt.seq), role: 'start' }
+      return receipt === null
+        ? null
+        : { id: String(receipt.seq).padStart(FOLD_RECEIPT_ID_WIDTH, '0'), role: 'start' }
     }
 
     const foldReceiptDefinition = {
       kind: FOLD_RECEIPT_KIND,
       target: 'chat',
       match: matchFoldReceipt,
-      start(_context, match) {
-        return foldReceiptOf(match.event)
+      start(_context, match, reader) {
+        return foldReceiptOf(match.event, reader)
       },
       update(context) {
         return context.state
@@ -847,7 +929,11 @@ window.__ModuleLoader__.load({
           id: context.id,
           target: 'chat',
           anchorSeq: receipt.anchorSeq,
-          location: context.start ? context.start.location : { kind: 'unresolved' },
+          // A delayed replacement is appended in a later turn's execution
+          // context even though it summarizes an earlier turn. Session scope
+          // avoids registering that receipt as a member/navigation anchor of
+          // the commit turn; ordering comes solely from the covered turn.
+          location: { kind: 'session' },
           visibility: 'visible',
           // A fold receipt is outside the turn's collapsible process run.
           groupTree: 'turn',
@@ -876,19 +962,37 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots', 'uiConversation'],
       apply(ctx) {
-        const resolve = () => {
-          try { return ctx.get('configForms') || null } catch { return null }
+        const readConfigForms = (scope) => {
+          try {
+            if (scope && typeof scope.get === 'function') return scope.get('configForms') || null
+            if (scope && scope.configForms) return scope.configForms
+          } catch { /* optional service unavailable */ }
+          return null
         }
-        resolveFormsImpl = resolve
-        setForms(resolve())
+        setForms(readConfigForms(ctx))
         ctx.effect(() => () => setForms(null), 'ctxlod: configForms')
+        // Optional-service lifecycle: do not assume configForms was ready at
+        // apply. Cordis calls this again when it appears and runs the child
+        // cleanup when it goes away; no getSnapshot side effect is involved.
+        if (typeof ctx.inject === 'function') {
+          ctx.inject(['configForms'], (configCtx) => {
+            setForms(readConfigForms(configCtx))
+            if (configCtx && typeof configCtx.effect === 'function') {
+              configCtx.effect(() => () => setForms(null), 'ctxlod: configForms binding')
+            }
+          })
+        }
         ctx.slots.inject('plugins.bundle.config', () =>
           ctx.slots.register({ name: 'plugins.bundle.config', key: 'dsh-ctx-lod' }, BundleConfig))
 
-        ctx.effect(
-          () => ctx.uiConversation.events.register(foldReceiptDefinition),
-          'ctxlod: fold receipts',
-        )
+        ctx.effect(() => {
+          const disposeReceipts = ctx.uiConversation.events.register(foldReceiptDefinition)
+          const disposeTurnIndex = ctx.uiConversation.events.register(foldTurnIndexDefinition)
+          return () => {
+            if (typeof disposeReceipts === 'function') disposeReceipts()
+            if (typeof disposeTurnIndex === 'function') disposeTurnIndex()
+          }
+        }, 'ctxlod: fold receipts')
         ctx.slots.inject('conversation.chat.node', () =>
           ctx.slots.register({ name: 'conversation.chat.node', key: FOLD_RECEIPT_KIND }, FoldReceiptView))
 

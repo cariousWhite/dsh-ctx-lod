@@ -10,12 +10,19 @@ interface RenderedElement {
 }
 
 /** Run the real browser client entry against the small surface it uses. */
-function createClient(configValue?: Record<string, unknown>) {
+function createClient(
+  configValue?: Record<string, unknown>,
+  options: { deferConfigForms?: boolean } = {},
+) {
   let loaded: any
   const effects: unknown[] = []
   const slots = new Map<string, any>()
-  let definition: any
-  let disposed = false
+  const definitions = new Map<string, any>()
+  const disposedKinds = new Set<string>()
+  const injectedConfigEffects: Array<() => void> = []
+  const externalUnsubscribers: Array<() => void> = []
+  let configInject: ((scope: any) => void) | undefined
+  let configAvailable = options.deferConfigForms === true ? false : configValue !== undefined
   let configuredValue = configValue
   const configListeners = new Set<() => void>()
   const configForm = {
@@ -48,7 +55,12 @@ function createClient(configValue?: Record<string, unknown>) {
     useRef(initial: any) { return { current: initial } },
     useEffect() {},
     useCallback(fn: any) { return fn },
-    useSyncExternalStore(_subscribe: any, getSnapshot: any) { return getSnapshot() },
+    useSyncExternalStore(subscribe: any, getSnapshot: any) {
+      const value = getSnapshot()
+      const unsubscribe = subscribe(() => { getSnapshot() })
+      if (typeof unsubscribe === 'function') externalUnsubscribers.push(unsubscribe)
+      return value
+    },
   }
   runInNewContext(source, {
     window: { __ModuleLoader__: { load(value: unknown) { loaded = value } } },
@@ -57,15 +69,28 @@ function createClient(configValue?: Record<string, unknown>) {
     if (name === 'react') return React
     throw new Error('unexpected browser module: ' + name)
   })
+  const bindConfigScope = (callback: (scope: any) => void) => callback({
+    get: (name: string) => name === 'configForms' ? { get: () => configForm } : null,
+    effect(fn: () => unknown) {
+      const cleanup = fn()
+      if (typeof cleanup === 'function') injectedConfigEffects.push(cleanup)
+      return cleanup
+    },
+  })
   plugin.apply({
-    get: (name: string) => name === 'configForms' && configuredValue !== undefined
+    get: (name: string) => name === 'configForms' && configAvailable
       ? { get: () => configForm }
       : null,
+    inject(deps: string[], callback: (scope: any) => void) {
+      if (!deps.includes('configForms')) return
+      configInject = callback
+      if (configAvailable) bindConfigScope(callback)
+    },
     uiConversation: {
       events: {
         register(value: any) {
-          definition = value
-          return () => { disposed = true }
+          definitions.set(value.kind, value)
+          return () => { disposedKinds.add(value.kind) }
         },
       },
     },
@@ -107,12 +132,25 @@ function createClient(configValue?: Record<string, unknown>) {
   }
 
   return {
-    plugin, effects, definition, slots, React, walk, render,
+    plugin, effects, slots, definitions, React, walk, render,
+    get definition() { return definitions.get('ctxlod-fold-receipt') },
+    get turnIndexDefinition() { return definitions.get('ctxlod-fold-turn-index') },
     resetHooks() { hookCursor = 0; hookStates = [] },
-    isDisposed: () => disposed,
+    isDisposed: () => disposedKinds.has('ctxlod-fold-receipt'),
+    injectedConfigEffects,
+    externalUnsubscribers,
     setConfigValue(value: Record<string, unknown>) {
       configuredValue = value
       for (const listener of configListeners) listener()
+    },
+    publishConfigForms() {
+      configAvailable = true
+      if (configInject === undefined) return
+      bindConfigScope(configInject)
+    },
+    removeConfigForms() {
+      configAvailable = false
+      for (const cleanup of injectedConfigEffects.splice(0)) cleanup()
     },
   }
 }
@@ -141,12 +179,24 @@ function replacement(overrides: Record<string, unknown> = {}): any {
   }
 }
 
+function receiptId(seq: number): string {
+  return String(seq).padStart(16, '0')
+}
+
 describe('formal fold receipt conversation projection', () => {
   it('registers the read-only Chat receipt and right Session-panel section, but no composer dock entry', () => {
     const client = createClient()
     expect(client.plugin.inject).toEqual(['slots', 'uiConversation'])
     expect(client.definition.kind).toBe('ctxlod-fold-receipt')
     expect(client.definition.target).toBe('chat')
+    expect(client.turnIndexDefinition.kind).toBe('ctxlod-fold-turn-index')
+    expect(client.turnIndexDefinition.target).toBeUndefined()
+    expect(client.definitions.size).toBe(2)
+    expect(client.turnIndexDefinition.match({ type: 'turn/start', seq: 1, data: { turn: 1 } }))
+      .toEqual({ id: 'turns', role: 'start' })
+    expect(client.turnIndexDefinition.match({ type: 'turn/end', seq: 3, data: { turn: 1 } }))
+      .toEqual({ id: 'turns', role: 'update' })
+    expect(client.turnIndexDefinition.match({ type: 'user/message', seq: 2 })).toBeNull()
     expect(client.slots.get('conversation.chat.node')?.key).toBe('ctxlod-fold-receipt')
     expect(client.slots.has('conversation.composer.dock')).toBe(false)
     expect(client.slots.get('conversation.session.panel.section')).toMatchObject({
@@ -165,9 +215,9 @@ describe('formal fold receipt conversation projection', () => {
   it('matches only formal ctxlod replacements, including interim segments and higher LODs', () => {
     const { definition } = createClient()
     for (const [event, id] of [
-      [replacement(), '92'],
-      [replacement({ source: { kind: 'ctxlod-segment', segmentId: 'S5-1', level: 1, summary: 'S5-1 · 覆盖 seq 40-59 · 2.0 万 tokens → 2.0 千 tokens，压缩 90.0% · 无趁热自总结 · 重力合并：无' } }), '92'],
-      [replacement({ source: { kind: 'ctxlod-lod3', level: 3, cardId: 'L3-1', summary: 'L3-1 · 覆盖 L2-1~L2-2' } }), '92'],
+      [replacement(), receiptId(92)],
+      [replacement({ source: { kind: 'ctxlod-segment', segmentId: 'S5-1', level: 1, summary: 'S5-1 · 覆盖 seq 40-59 · 2.0 万 tokens → 2.0 千 tokens，压缩 90.0% · 无趁热自总结 · 重力合并：无' } }), receiptId(92)],
+      [replacement({ source: { kind: 'ctxlod-lod3', level: 3, cardId: 'L3-1', summary: 'L3-1 · 覆盖 L2-1~L2-2' } }), receiptId(92)],
     ] as const) {
       expect(definition.match(event)).toEqual({ id, role: 'start' })
     }
@@ -241,7 +291,7 @@ describe('formal fold receipt conversation projection', () => {
     Object.freeze(legacy.data.source)
     Object.freeze(legacy)
     const before = JSON.stringify(legacy)
-    expect(definition.match(legacy)).toEqual({ id: '92', role: 'start' })
+    expect(definition.match(legacy)).toEqual({ id: receiptId(92), role: 'start' })
     const state = definition.start({}, { event: legacy, role: 'start', location: { kind: 'session' } }, {})
     expect(state.id).toBe('S1-1')
     expect(state.level).toBe(1)
@@ -261,8 +311,10 @@ describe('formal fold receipt conversation projection', () => {
     expect(oldState.summary.endsWith('…')).toBe(true)
   })
 
-  it('orders delayed fold receipts by their covered turn span instead of asynchronous commit seq', () => {
-    const { definition } = createClient()
+  it('places closed-turn receipts after the turn footer and sorts delayed or same-anchor receipts by stable keys', () => {
+    const client = createClient()
+    const definition = client.definition
+    const turnIndex = client.turnIndexDefinition
     const make = (seq: number, id: string, coveredMinSeq: number, coveredMaxSeq: number) => ({
       ...replacement({
         source: {
@@ -282,15 +334,46 @@ describe('formal fold receipt conversation projection', () => {
       make(8708, 'L1-15', 7531, 8285),
       make(9724, 'L1-17', 8710, 9380),
     ]
+    const turnEvents = [
+      { type: 'turn/start', seq: 7480, data: { turn: 15 } },
+      { type: 'turn/end', seq: 8289, data: { turn: 15 } },
+      { type: 'turn/start', seq: 8290, data: { turn: 16 } },
+      { type: 'turn/end', seq: 8701, data: { turn: 16 } },
+      { type: 'turn/start', seq: 8702, data: { turn: 17 } },
+      { type: 'turn/end', seq: 9391, data: { turn: 17 } },
+      { type: 'turn/start', seq: 9395, data: { turn: 18 } },
+      { type: 'turn/end', seq: 9900, data: { turn: 18 } },
+    ]
+    const turnState = (source: any[]) => {
+      let state = turnIndex.start({}, { event: source[0], role: 'start' })
+      for (const turnEvent of source.slice(1)) {
+        state = turnIndex.update({ state }, { event: turnEvent, role: 'update' })
+      }
+      return state
+    }
+    const seenKinds: string[] = []
+    const readerFor = (source: any[]) => {
+      const state = turnState(source)
+      return {
+        previous(kind: string) {
+          seenKinds.push(kind)
+          return { state }
+        },
+      }
+    }
+    const reader = readerFor(turnEvents)
     const before = JSON.stringify(events)
-    const states = events.map(event => definition.start({}, { event, role: 'start', location: { kind: 'session' } }, {}))
+    const states = events.map(event => definition.start({}, {
+      event, role: 'start', location: { kind: 'turn', id: '17' },
+    }, reader))
     expect(states.map(state => [state.id, state.seq, state.anchorSeq])).toEqual([
-      ['L1-16', 8707, 8699],
-      ['L1-15', 8708, 8285],
-      ['L1-17', 9724, 9380],
+      ['L1-16', 8707, 8701.2],
+      ['L1-15', 8708, 8289.2],
+      ['L1-17', 9724, 9391.2],
     ])
     expect([...states].sort((left, right) => left.anchorSeq - right.anchorSeq).map(state => state.id))
       .toEqual(['L1-15', 'L1-16', 'L1-17'])
+    expect(seenKinds.every(kind => kind === 'ctxlod-fold-turn-index')).toBe(true)
 
     const parentEvent = {
       ...replacement({
@@ -304,23 +387,58 @@ describe('formal fold receipt conversation projection', () => {
           sourceSpans: [[7531, 8285], [8298, 8699]],
         },
       }),
-      seq: 9800,
+      seq: 10000,
     }
-    const parent = definition.start({}, { event: parentEvent, role: 'start', location: { kind: 'session' } }, {})
-    expect(parent.anchorSeq).toBe(8699)
+    const parent = definition.start({}, { event: parentEvent, role: 'start', location: { kind: 'session' } }, reader)
+    expect(parent.anchorSeq).toBe(8701.2)
     expect(JSON.stringify(events)).toBe(before)
     const state = states[1]!
     const node = definition.buildViewNode({
-      key: '8708:ctxlod-fold-receipt8708',
+      key: '19:ctxlod-fold-receipt' + receiptId(8708),
       kind: definition.kind,
-      id: '8708',
+      id: receiptId(8708),
       matches: [],
-      start: { event: events[1], role: 'start', location: { kind: 'session' } },
+      start: { event: events[1], role: 'start', location: { kind: 'turn', id: '17' } },
       state,
       current: new Map(),
     })
-    expect(node.anchorSeq).toBe(8285)
+    expect(node.anchorSeq).toBe(8289.2)
+    expect(node.location).toEqual({ kind: 'session' })
     expect(node.data.seq).toBe(8708)
+
+    // DSH's tie-break uses the conversationContextKey string. Padding makes
+    // commit seq 8707 sort before parent seq 10000 despite the digit boundary;
+    // without it localeCompare would place "10000" ahead of "8707".
+    const nodes = [
+      ...events.map((event, index) => ({
+        name: states[index].id,
+        anchorSeq: states[index].anchorSeq,
+        key: '19:ctxlod-fold-receipt' + receiptId(event.seq),
+      })),
+      { name: 'L2-8', anchorSeq: parent.anchorSeq, key: '19:ctxlod-fold-receipt' + receiptId(parentEvent.seq) },
+    ].sort((left, right) => left.anchorSeq - right.anchorSeq || left.key.localeCompare(right.key))
+    expect(nodes.map(node => node.name)).toEqual(['L1-15', 'L1-16', 'L2-8', 'L1-17'])
+
+    // The target reader is live: before the receipt is committed against a
+    // closed boundary, an open turn falls back to the covered end. Once the
+    // turn index revises with its end, the same receipt moves behind the tail.
+    const openTurnReader = readerFor([
+      turnEvents[0], turnEvents[2], turnEvents[3], turnEvents[4],
+    ])
+    expect(definition.start({}, { event: events[1], role: 'start' }, openTurnReader).anchorSeq).toBe(8285)
+    expect(definition.start({}, { event: events[1], role: 'start' }, reader).anchorSeq).toBe(8289.2)
+
+    // An in-turn segment arrives before its turn closes. It must stay at its
+    // covered content, not jump to a future footer that did not exist yet.
+    const interim = {
+      ...replacement({ source: { kind: 'ctxlod-segment', segmentId: 'S15-1', level: 1 } }),
+      seq: 8000,
+      surfaceOp: { op: 'replace', startSeq: 7900, endSeq: 7990 },
+      data: {
+        source: { kind: 'ctxlod-segment', segmentId: 'S15-1', level: 1, coveredMaxSeq: 7990, sourceSpans: [[7900, 7990]] },
+      },
+    }
+    expect(definition.start({}, { event: interim, role: 'start' }, reader).anchorSeq).toBe(7990)
   })
 })
 
@@ -377,7 +495,7 @@ function chipOf(out: any[], key: string): any {
 }
 
 describe('user-visible LOD context meter', () => {
-  it('anchors the headline and layer weights to rc4 contextPressure like dsh-context', () => {
+  it('anchors only the total to rc4 contextPressure and scales our own clean LOD weights', () => {
     const client = createClient()
     const panel = client.slots.get('conversation.session.panel.section')!.component
     const raw = ledgerFixture({
@@ -390,7 +508,10 @@ describe('user-visible LOD context meter', () => {
     })
     const props = panelProps(raw, {
       contextPressure: { projectedTokens: 220_000, pressureTokens: 210_000, contextWindow: 1_000_000 },
-      contextBreakdown: { systemTokens: 6_600, toolsTokens: 13_900, messageTokens: 170_000 },
+      // H2: an unpaired replace makes this host composition bucket drift
+      // forever. The LOD meter must not let that poisoned split change its
+      // proportions (20k / 100k / 40k here).
+      contextBreakdown: { systemTokens: 0, toolsTokens: 0, messageTokens: 1_000_000 },
     })
     const out = client.render(panel, props)
     const text = out.filter(item => typeof item === 'string').join('')
@@ -398,19 +519,20 @@ describe('user-visible LOD context meter', () => {
     expect(text).toContain('/ 1m tokens')
     expect(text).toContain('22%')
     const tokens = (key: string) => parseFloat(segmentOf(out, key).props.style.width)
-    expect(tokens('node:0')).toBeGreaterThan(10)
-    expect(tokens('node:0')).toBeLessThan(11.5)
-    expect(tokens('card:1')).toBeGreaterThan(63)
-    expect(tokens('card:1')).toBeLessThan(65)
-    expect(tokens('node:2')).toBeGreaterThan(25)
-    expect(tokens('node:2')).toBeLessThan(27)
+    expect(tokens('node:0')).toBeCloseTo(12.5, 8)
+    expect(tokens('card:1')).toBeCloseTo(62.5, 8)
+    expect(tokens('node:2')).toBeCloseTo(25, 8)
     expect(tokens('node:0') + tokens('card:1') + tokens('node:2')).toBeCloseTo(100, 8)
-    expect(chipOf(out, 'prompt')?.props['aria-label']).toContain('约 2.4万 tokens')
+    expect(chipOf(out, 'prompt')?.props['aria-label']).toContain('约 2.8万 tokens')
+    // The integer scaled segments add up exactly to the anchored headline.
+    const total = text.match(/22万/)
+    expect(total).not.toBeNull()
+    expect(segmentOf(out, 'node:0').props['aria-label']).toContain('约 2.8万 tokens，占已用上下文 13%')
     // The host values fall back to pressureTokens and then the local ledger;
     // they never mutate the read-only projection fixture.
     const fallback = client.render(panel, panelProps(raw, {
       contextPressure: { projectedTokens: 0, pressureTokens: 180_000, contextWindow: 500_000 },
-      contextBreakdown: { systemTokens: 6_600, toolsTokens: 13_900, messageTokens: 150_000 },
+      contextBreakdown: { systemTokens: 0, toolsTokens: 0, messageTokens: 1_000_000 },
     }))
     const fallbackText = fallback.filter(item => typeof item === 'string').join('')
     expect(fallbackText).toContain('18万')
@@ -419,6 +541,29 @@ describe('user-visible LOD context meter', () => {
     expect(raw.totalTokens).toBe(160_000)
     expect(raw.contextWindow).toBe(1_000_000)
     expect(raw.meterSegments[1].tokens).toBe(100_000)
+  })
+
+  it('keeps a developer-only prompt segment visible despite a poisoned host breakdown', () => {
+    const client = createClient()
+    const panel = client.slots.get('conversation.session.panel.section')!.component
+    const raw = ledgerFixture({
+      totalTokens: 10_000,
+      systemTokens: 0,
+      developerTokens: 4_000,
+      toolsTokens: 0,
+      meterSegments: [
+        { key: 'node:0', meter: 'prompt', layer: 0, tokens: 4_000, count: 1, interimCount: 0 },
+        { key: 'node:1', meter: 'raw', layer: 0, tokens: 6_000, count: 1, interimCount: 0 },
+      ],
+      layers: [{ level: 0, tokens: 6_000, count: 1, interimCount: 0, rawTokens: 0, cards: [] }],
+    })
+    const out = client.render(panel, panelProps(raw, {
+      contextPressure: { projectedTokens: 10_000, contextWindow: 100_000 },
+      contextBreakdown: { systemTokens: 0, toolsTokens: 0, messageTokens: 5_000_000 },
+    }))
+    expect(segmentOf(out, 'node:0')).toBeDefined()
+    expect(parseFloat(segmentOf(out, 'node:0').props.style.width)).toBeCloseTo(40, 8)
+    expect(chipOf(out, 'prompt')?.props['aria-label']).toContain('约 4千 tokens')
   })
 
   it('fills the whole bar from used context, uses Chinese units and the vivid dsh-context palette', () => {
@@ -493,7 +638,9 @@ describe('user-visible LOD context meter', () => {
     expect(tipText).toContain('LOD1 · L1-2')
     expect(tipText).toContain('≈7万 tokens')
     expect(tipText).toContain('32% 占已用上下文 · 占窗口 7%')
-    expect(tip.props.style.left).toContain('clamp(96px,')
+    expect(tip.props.style.left).toContain('clamp(calc(min(220px, 100% - 8px) / 2),')
+    expect(tip.props.style.left).not.toContain('clamp(96px,')
+    expect(tip.props.style.left).toContain('calc(100% - min(220px, 100% - 8px) / 2)')
     expect(segmentOf(out, 'card:8').props.style.opacity).toBe(1)
     expect(segmentOf(out, 'card:8').props.style.filter).toBe('brightness(1.18)')
     expect(segmentOf(out, 'card:6').props.style.opacity).toBe(0.35)
@@ -520,6 +667,7 @@ describe('user-visible LOD context meter', () => {
     expect(focusedText).toContain('系统提示词')
     expect(focusedText).toContain('≈6.7万 tokens')
     expect(focusedText).toContain('30% 占已用上下文 · 占窗口 6.7%')
+    expect(focusedText).toContain('含工具定义与 Developer 指令')
     segmentOf(out, 'node:0').props.onBlur()
     out = client.render(panel, props)
     expect(out.some(item => item?.props?.['data-ctxlod-meter-tip'] !== undefined)).toBe(false)
@@ -653,6 +801,10 @@ describe('user-visible LOD context meter', () => {
         ...ledgerFixture(),
         meterSegments: [{ key: 'legacy', layer: 0, tokens: 10, count: 1, interimCount: 0 }],
       },
+      {
+        ...ledgerFixture(),
+        meterSegments: [{ key: 'bad-layer', meter: 'lod', layer: 0, tokens: 10, count: 1, interimCount: 0 }],
+      },
       ledgerFixture({ totalTokens: 0, meterSegments: [], layers: [] }),
     ]) {
       const out = client.render(panel, panelProps(raw))
@@ -660,5 +812,43 @@ describe('user-visible LOD context meter', () => {
     }
     expect(client.render(panel, {})).toEqual([])
     expect(client.slots.has('conversation.composer.dock')).toBe(false)
+  })
+
+  it('receives a late configForms service through ctx.inject and falls back when it leaves', () => {
+    const client = createClient(undefined, { deferConfigForms: true })
+    const panel = client.slots.get('conversation.session.panel.section')!.component
+    const raw = ledgerFixture()
+    const height = (out: any[]) =>
+      out.find(item => item?.props?.['data-ctxlod-meter'] !== undefined).props.style.height
+
+    let out = client.render(panel, panelProps(raw))
+    expect(height(out)).toBe('16px')
+    client.publishConfigForms()
+    client.setConfigValue({ lodMeterHeightPx: 34 })
+    // setConfigValue only notifies the form store; the panel observes the
+    // optional service's publication through the real subscribe callback.
+    out = client.render(panel, panelProps(raw))
+    expect(height(out)).toBe('34px')
+    client.removeConfigForms()
+    out = client.render(panel, panelProps(raw))
+    expect(height(out)).toBe('16px')
+  })
+
+  it('does not resurrect configForms through getSnapshot while unloading', () => {
+    const client = createClient({ lodMeterHeightPx: 32 })
+    const panel = client.slots.get('conversation.session.panel.section')!.component
+    const raw = ledgerFixture()
+    const height = () => {
+      const out = client.render(panel, panelProps(raw))
+      return out.find(item => item?.props?.['data-ctxlod-meter'] !== undefined).props.style.height
+    }
+    expect(height()).toBe('32px')
+    // The panel's useSyncExternalStore hooks registered real subscription
+    // callbacks. The old impure getSnapshot re-resolved the still-reaching ctx
+    // from inside the notification caused by cleanup and immediately restored
+    // the destroyed service. Unlinking must leave only the default.
+    expect(client.externalUnsubscribers.length).toBeGreaterThan(0)
+    ;(client.effects[0] as () => void)()
+    expect(height()).toBe('16px')
   })
 })

@@ -354,6 +354,71 @@ describe('ctxlod context ledger projection', () => {
     expect(view.meterSegments.reduce((sum, segment) => sum + segment.tokens, 0)).toBe(view.totalTokens)
   })
 
+  it('replaces by surface position even when asynchronous commits made startSeq greater than endSeq', () => {
+    const initial = applyAll([
+      event(0, 'user/message', { content: [{ type: 'text', text: 'earlier turn raw'.repeat(20) }] }),
+      event(1, 'user/message', { content: [{ type: 'text', text: 'later turn raw'.repeat(20) }] }),
+    ])
+    // Turn 16 commits first (seq 8707); delayed turn 15 commits after it
+    // (seq 8708). The current surface is therefore [8708: L1-15, 8707: L1-16].
+    const laterTurn = card(8707, 1, 1, cardSource({
+      cardId: 'L1-16', coveredMinSeq: 1, coveredMaxSeq: 1, sourceSpans: [[1, 1]],
+    }))
+    const earlierTurn = card(8708, 0, 0, cardSource({
+      cardId: 'L1-15', coveredMinSeq: 0, coveredMaxSeq: 0, sourceSpans: [[0, 0]],
+    }))
+    const both = applyAll([laterTurn, earlierTurn], initial)
+    expect(both.nodes.map(node => [node.seq, node.id])).toEqual([[8708, 'L1-15'], [8707, 'L1-16']])
+
+    const parent = card(10000, 8708, 8707, cardSource({
+      kind: 'ctxlod-lod2',
+      level: 2,
+      cardId: 'L2-8',
+      coveredMinSeq: 0,
+      coveredMaxSeq: 1,
+      sourceSpans: [[0, 1]],
+      childCardIds: ['L1-15', 'L1-16'],
+      rawTokens: 2000,
+      cardTokens: 100,
+    }))
+    const l2 = applyContextLedgerEvent(both, parent)
+    expect(l2).not.toBe(both)
+    expect(l2.nodes.map(node => [node.seq, node.id, node.layer])).toEqual([[10000, 'L2-8', 2]])
+    expect(contextLedgerView(l2).totalTokens).toBe(CARD_BODY_TOKENS)
+
+    const root = card(10001, 10000, 10000, cardSource({
+      kind: 'ctxlod-lod3',
+      level: 3,
+      cardId: 'L3-1',
+      coveredMinSeq: 0,
+      coveredMaxSeq: 1,
+      sourceSpans: [[0, 1]],
+      childCardIds: ['L2-8'],
+      rawTokens: 2000,
+      cardTokens: 100,
+    }))
+    const l3 = applyContextLedgerEvent(l2, root)
+    expect(l3.nodes.map(node => [node.seq, node.id, node.layer])).toEqual([[10001, 'L3-1', 3]])
+    const view = contextLedgerView(l3)
+    expect(view.totalTokens).toBe(CARD_BODY_TOKENS)
+    expect(view.meterSegments).toEqual([expect.objectContaining({
+      key: 'card:10001', meter: 'lod', layer: 3, count: 1, interimCount: 0,
+    })])
+    expect(view.archivedRawTokens).toBe(2000)
+  })
+
+  it('counts empty and whitespace-only system messages as zero so an empty session stays hidden', () => {
+    const state = applyAll([
+      event(0, 'system/message', { message: { content: [] } }),
+      event(1, 'system/message', { message: { content: [{ type: 'text', text: '  \n\t ' }] } }),
+    ])
+    const view = contextLedgerView(state)
+    expect(view.systemTokens).toBe(0)
+    expect(view.totalTokens).toBe(0)
+    expect(view.meterSegments).toEqual([])
+    expect(view.layers).toEqual([])
+  })
+
   it('ignores sidecars, unrelated events, unmatched replacements, and never mutates input', () => {
     const state = applyAll([
       event(0, 'user/message', { content: [{ type: 'text', text: 'raw A' }] }),
@@ -384,6 +449,9 @@ describe('ctxlod context ledger projection', () => {
     expect(CONTEXT_LEDGER_STATE_VERSION).toBe(2)
     expect(contextLedgerProjectionDefinition.key).toBe(CONTEXT_LEDGER_PROJECTION_KEY)
     expect(contextLedgerProjectionDefinition.stateVersion).toBe(CONTEXT_LEDGER_STATE_VERSION)
+    // The full layer/card inspector is on demand. Session-list summaries omit
+    // it just like the built-in contextPressure/contextBreakdown projections.
+    expect(contextLedgerProjectionDefinition.wire.summary).toBe(false)
     const empty = contextLedgerView(init())
     expect(empty).toMatchObject({
       version: 1,

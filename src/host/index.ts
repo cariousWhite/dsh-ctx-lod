@@ -314,6 +314,23 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
       }
     }).sessionProjections
     if (registrar === undefined || typeof registrar.register !== 'function') return
+    let active = true
+    let disposeHandle: (() => void) | undefined
+    const release = (): void => {
+      active = false
+      const dispose = disposeHandle
+      disposeHandle = undefined
+      if (dispose !== undefined) dispose()
+    }
+    // The service can be reloaded independently of this plugin. Bind the
+    // handle to the injected child scope rather than the plugin-wide
+    // disposer list so that a projection is never left registered with an
+    // already-disposed service context.
+    if (typeof projectionCtx.effect === 'function') {
+      projectionCtx.effect(() => release, 'ctxlod: ctxlodLayers')
+    } else {
+      disposers.push(release)
+    }
     void (async () => {
       try {
         const registered = await registrar.register(contextLedgerProjectionDefinition) as {
@@ -323,11 +340,11 @@ export function apply(ctx: Context, rawConfig: Config = {}): void {
           ? () => { void Promise.resolve(registered.dispose!()).catch(() => {}) }
           : undefined
         if (dispose === undefined) return
-        if (tornDown) {
+        if (!active || tornDown) {
           dispose()
           return
         }
-        disposers.push(dispose)
+        disposeHandle = dispose
       } catch (error: unknown) {
         ctx.logger.warn(
           'dsh-ctx-lod: could not register ' + CONTEXT_LEDGER_PROJECTION_KEY

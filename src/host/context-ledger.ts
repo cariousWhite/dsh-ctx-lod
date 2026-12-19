@@ -373,7 +373,10 @@ function systemContentTokens(content: unknown): number {
       // Non-serializable blocks contribute nothing, matching dsh-context.
     }
   }
-  return safeTokens(Math.ceil(total / 4) + 4)
+  // dsh-token-meter counts an empty (or whitespace-only) system message as
+  // zero. Treating it as one envelope (+4) made an otherwise empty session
+  // render a bogus "4 tokens / 100%" meter.
+  return total === 0 ? 0 : safeTokens(Math.ceil(total / 4) + 4)
 }
 
 function toolsTokensOf(header: unknown): number {
@@ -543,7 +546,10 @@ export function applyContextLedgerEvent(
   if (op !== null && typeof op === 'object' && !Array.isArray(op)) {
     const replace = op as { op?: unknown; startSeq?: unknown; endSeq?: unknown }
     if (replace.op !== 'replace' || !validSeq(replace.startSeq) || !validSeq(replace.endSeq)) return state
-    if (replace.endSeq < replace.startSeq) return state
+    // A surface replacement is positional, not a numeric seq interval. A
+    // delayed fold can legitimately replace nodes whose seq order is reversed
+    // (the earlier turn was committed later); DSH still accepts the operation.
+    // Locate the endpoints by their current surface indexes instead.
     const startIndex = state.nodes.findIndex(node => node.seq === replace.startSeq)
     const endIndex = startIndex < 0
       ? -1
@@ -718,6 +724,9 @@ export const contextLedgerProjectionDefinition = {
   wire: {
     viewSchema: contextLedgerViewSchema,
     view: contextLedgerView,
+    // This is an on-demand inspector projection, not session-list summary
+    // material. Keep its full cards/meter payload out of the sidebar index.
+    summary: false,
   },
 } as const
 
