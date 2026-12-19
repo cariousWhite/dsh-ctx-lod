@@ -1,8 +1,31 @@
 {
   "name": "dsh-ctx-lod",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Clean-room LOD context management plugin for DeepSeek Harness: lossless ctx_recall parachute, frozen LOD1/LOD2 history, and host-safe guardrails.",
   "license": "Apache-2.0",
+  "keywords": [
+    "dsh-plugin",
+    "dsh",
+    "deepseek-harness",
+    "cordis",
+    "plugin",
+    "context",
+    "context-compression",
+    "context-management",
+    "prompt-cache",
+    "kv-cache",
+    "compaction",
+    "token-saving",
+    "lod"
+  ],
+  "homepage": "https://github.com/cariousWhite/dsh-ctx-lod#readme",
+  "bugs": {
+    "url": "https://github.com/cariousWhite/dsh-ctx-lod/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/cariousWhite/dsh-ctx-lod.git"
+  },
   "type": "module",
   "main": "./dist/host/index.js",
   "types": "./dist/host/index.d.ts",
