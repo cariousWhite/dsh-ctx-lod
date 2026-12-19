@@ -27,8 +27,11 @@ interface EffectiveRetired {
 
 type EffectiveSection = EffectiveActive | EffectiveRetired
 
-interface StructuredInput {
+interface StructuredScan {
   readonly sections: readonly unknown[]
+  readonly touched: ReadonlySet<string>
+  readonly activeNames: ReadonlySet<string>
+  readonly retiredNames: ReadonlySet<string>
 }
 
 export interface SequencedSystemMessage {
@@ -59,9 +62,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** Only plain incremental section updates are safely canonicalizable without
- * knowing unrelated system messages outside this merge group. */
-function structuredInput(message: SystemMessage): StructuredInput | undefined {
+/**
+ * Validate the section metadata and optionally require every content block to
+ * be referenced. Host section projection only consumes the referenced blocks;
+ * internal merging additionally needs all blocks indexed so a later merge can
+ * safely canonicalize the message.
+ */
+function scanStructuredSections(
+  message: SystemMessage,
+  requireAllBlocksReferenced: boolean,
+): StructuredScan | undefined {
   const source = message.source as unknown
   if (!isRecord(source) || source.kind !== 'system-prompt') return undefined
   if (source.reset === true || source.complete === true) return undefined
@@ -70,13 +80,18 @@ function structuredInput(message: SystemMessage): StructuredInput | undefined {
     if (!isRecord(block) || block.type !== 'text' || typeof block.text !== 'string') return undefined
   }
   const names = new Set<string>()
+  const touched = new Set<string>()
+  const activeNames = new Set<string>()
+  const retiredNames = new Set<string>()
   const referenced = new Set<number>()
   for (const raw of source.sections) {
     if (!isRecord(raw) || typeof raw.name !== 'string' || raw.name.length === 0) return undefined
     if (names.has(raw.name)) return undefined
     names.add(raw.name)
+    touched.add(raw.name)
     if (raw.state === 'retired') {
       if ('contentIndex' in raw && raw.contentIndex !== undefined) return undefined
+      retiredNames.add(raw.name)
       if (raw.noticeIndex !== undefined) {
         if (!validNoticeIndexes(message, raw.noticeIndex)) return undefined
         for (const index of raw.noticeIndex) referenced.add(index)
@@ -87,19 +102,29 @@ function structuredInput(message: SystemMessage): StructuredInput | undefined {
     if (typeof raw.contentIndex !== 'number' || !Number.isSafeInteger(raw.contentIndex) || raw.contentIndex < 0) return undefined
     const block = message.content[raw.contentIndex] as unknown
     if (!isRecord(block) || block.type !== 'text' || typeof block.text !== 'string') return undefined
+    activeNames.add(raw.name)
     referenced.add(raw.contentIndex)
     if (raw.noticeIndex !== undefined) {
       if (!validNoticeIndexes(message, raw.noticeIndex)) return undefined
       for (const index of raw.noticeIndex) referenced.add(index)
     }
   }
-  // Unindexed blocks are invisible to section folding. Treat such messages as
-  // opaque so a subsequent merge concatenates them instead of silently losing
-  // their content (important for safe `sections: []` no-op replacements).
-  for (let index = 0; index < message.content.length; index += 1) {
-    if (!referenced.has(index)) return undefined
+  if (requireAllBlocksReferenced) {
+    // Unindexed blocks are invisible to section folding. Treat such messages
+    // as opaque internally so a subsequent merge concatenates them instead of
+    // silently losing their content.
+    for (let index = 0; index < message.content.length; index += 1) {
+      if (!referenced.has(index)) return undefined
+    }
   }
-  return { sections: source.sections }
+  return { sections: source.sections, touched, activeNames, retiredNames }
+}
+
+/** Only plain incremental section updates are safely canonicalizable without
+ * knowing unrelated system messages outside this merge group. */
+function structuredInput(message: SystemMessage): StructuredScan | undefined {
+  const scan = scanStructuredSections(message, true)
+  return scan === undefined ? undefined : scan
 }
 
 function validNoticeIndexes(message: SystemMessage, raw: unknown): raw is readonly number[] {
@@ -152,7 +177,7 @@ export function mergeSystemMessages(
   for (let messageIndex = 0; messageIndex < messages.length; messageIndex += 1) {
     const message = messages[messageIndex] as SystemMessage
     const sourceSeq = options.sourceSeqs?.[messageIndex]
-    const source = message.source as unknown as StructuredInput
+    const source = message.source as unknown as { readonly sections: readonly unknown[] }
     for (const raw of source.sections) {
       const section = raw as Record<string, unknown>
       const name = section.name as string
@@ -182,12 +207,22 @@ export function mergeSystemMessages(
   let sourceSupersededNames: ReadonlySet<string> = new Set<string>()
   let suppressAllSourceSections = false
   if (options.externalMessages !== undefined) {
+    const sourceSeqs = (options.sourceSeqs ?? [...sourceSeqByName.values()])
+      .filter(seq => Number.isFinite(seq))
+    const minSourceSeq = sourceSeqs.length === 0 ? Number.NEGATIVE_INFINITY : Math.min(...sourceSeqs)
     const externalNames = new Set<string>()
     for (const item of options.externalMessages) {
       const inspected = inspectIncrementalSystemMessage(item.message)
       if (inspected === undefined) {
-        suppressAllSourceSections = true
-        break
+        // A wholesale reset/complete/opaque write only threatens this group
+        // when it is newer than every group source snapshot. Earlier history
+        // is already represented by the group's own states and must not cause
+        // permanent suppression (R3-M1).
+        if (item.seq > minSourceSeq) {
+          suppressAllSourceSections = true
+          break
+        }
+        continue
       }
       for (const name of inspected.touched) {
         const sourceSeq = sourceSeqByName.get(name)
@@ -196,14 +231,16 @@ export function mergeSystemMessages(
     }
     sourceSupersededNames = externalNames
     // Model-visible content may only drop an old section for a confirmed,
-    // valid right-side update. Reset/complete/opaque later messages preserve all
-    // merged content and only suppress host section write-back.
-    if (!later.unsafe) contentSupersededNames = later.activeNames
+    // valid right-side update or retirement. Reset/complete/opaque later
+    // messages preserve all merged content and only suppress host write-back.
+    if (!later.unsafe) {
+      contentSupersededNames = new Set([...later.activeNames, ...later.retiredNames])
+    }
   } else if (later.unsafe) {
     suppressAllSourceSections = true
   } else {
     sourceSupersededNames = later.touched
-    contentSupersededNames = later.activeNames
+    contentSupersededNames = new Set([...later.activeNames, ...later.retiredNames])
   }
   const remaining = [...effective.values()].filter(section => !contentSupersededNames.has(section.name))
   const active = remaining
@@ -247,40 +284,36 @@ export function mergeSystemMessages(
   }
 }
 
+function inspectIncrementalSystemMessage(message: SystemMessage): IncrementalInspection | undefined {
+  const scan = scanStructuredSections(message, false)
+  return scan === undefined
+    ? undefined
+    : { touched: scan.touched, activeNames: scan.activeNames, retiredNames: scan.retiredNames }
+}
+
 interface IncrementalInspection {
   readonly touched: ReadonlySet<string>
   readonly activeNames: ReadonlySet<string>
-}
-
-function inspectIncrementalSystemMessage(message: SystemMessage): IncrementalInspection | undefined {
-  const source = message.source as unknown
-  if (!isRecord(source) || source.kind !== 'system-prompt') return undefined
-  if (source.reset === true || source.complete === true) return undefined
-  const structured = structuredInput(message)
-  if (structured === undefined) return undefined
-  const touched = new Set<string>()
-  const activeNames = new Set<string>()
-  for (const raw of structured.sections) {
-    const section = raw as Record<string, unknown>
-    const name = section.name as string
-    touched.add(name)
-    if (section.state === 'active') activeNames.add(name)
-  }
-  return { touched, activeNames }
+  readonly retiredNames: ReadonlySet<string>
 }
 
 function inspectLaterMessages(messages: readonly SystemMessage[]): {
   readonly unsafe: boolean
   readonly touched: ReadonlySet<string>
   readonly activeNames: ReadonlySet<string>
+  readonly retiredNames: ReadonlySet<string>
 } {
   const names = new Set<string>()
   const activeNames = new Set<string>()
+  const retiredNames = new Set<string>()
   for (const message of messages) {
     const inspected = inspectIncrementalSystemMessage(message)
-    if (inspected === undefined) return { unsafe: true, touched: new Set(), activeNames: new Set() }
+    if (inspected === undefined) {
+      return { unsafe: true, touched: new Set(), activeNames: new Set(), retiredNames: new Set() }
+    }
     for (const name of inspected.touched) names.add(name)
     for (const name of inspected.activeNames) activeNames.add(name)
+    for (const name of inspected.retiredNames) retiredNames.add(name)
   }
-  return { unsafe: false, touched: names, activeNames }
+  return { unsafe: false, touched: names, activeNames, retiredNames }
 }

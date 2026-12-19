@@ -523,7 +523,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     }
     for (const segment of state.segments.values()) {
       if (segment.record.status !== 'pending') continue
-      if (!this.followParentSegmentJob(state, session, segment)) {
+      if (!await this.followParentSegmentJob(state, session, segment)) {
         // No live parent worker owns this orphaned pending marker.
         segment.record = { ...segment.record, status: 'failed' }
       }
@@ -573,7 +573,7 @@ export class TurnSummarizer implements Lod1BrickSource {
     return false
   }
 
-  private followParentSegmentJob(state: FactoryState, session: Session, segment: MutableSegment): boolean {
+  private async followParentSegmentJob(state: FactoryState, session: Session, segment: MutableSegment): Promise<boolean> {
     const childId = String(session.id)
     const record = segment.record
     const suffix = segmentKey(record.turnStartSeq, record.segmentStartSeq, record.segmentEndSeq)
@@ -585,11 +585,32 @@ export class TurnSummarizer implements Lod1BrickSource {
     for (const parentId of this.forkPeerIds.get(childId) ?? []) {
       const key = 'segment:' + parentId + ':' + suffix
       const job = this.jobs.get(key)
-      if (job?.kind !== 'segment') continue
-      const follower: SegmentFollower = { key: 'segment:' + childId + ':' + suffix, session, state, segment }
-      if (!job.followers?.some(item => item.key === follower.key)) job.followers?.push(follower)
-      segment.waitingOnParentJob = key
-      return true
+      if (job?.kind === 'segment') {
+        const follower: SegmentFollower = { key: 'segment:' + childId + ':' + suffix, session, state, segment }
+        if (!job.followers?.some(item => item.key === follower.key)) job.followers?.push(follower)
+        segment.waitingOnParentJob = key
+        return true
+      }
+      // The parent task may have finished between the refreshed peer read and
+      // this subscription (and been removed from the live job table). Its
+      // state holds the terminal record; adopt and persist it rather than
+      // misclassifying a successful shared bake as an orphan failure.
+      const finished = this.states.get(parentId)?.segments.get(suffix)
+      if (finished !== undefined && finished.record.status !== 'pending') {
+        const adopted = finished.record
+        if (adopted.status === 'ready') {
+          try {
+            await safeAppendLodRecord(session, TURN_SEGMENT_RECORD_TYPE, adopted, this.appendRecord)
+          } catch (error: unknown) {
+            this.warn('could not mirror completed parent turn-segment to ' + childId + ': ' + errorMessage(error))
+          }
+        }
+        if (this.disposed || state.cancelled) return true
+        segment.record = adopted
+        segment.waitingOnParentJob = undefined
+        segment.resolveCompletion?.()
+        return true
+      }
     }
     return false
   }
@@ -688,6 +709,8 @@ export class TurnSummarizer implements Lod1BrickSource {
         // A live parent may finish between the two inheritance passes. Adopt
         // its newly persisted ready/failed record instead of keeping pending.
         existing.record = record
+        existing.waitingOnParentJob = undefined
+        existing.resolveCompletion?.()
       }
     }
   }

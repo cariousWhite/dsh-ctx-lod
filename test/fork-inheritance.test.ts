@@ -10,6 +10,7 @@ import { Orchestrator } from '../src/host/orchestrator.js'
 import { executeRecall } from '../src/host/recall.js'
 import { ownFoldSourceOf } from '../src/core/spans.js'
 import { Lod2Baker, restoredLodArtifacts } from '../src/host/baker.js'
+import * as forkInheritance from '../src/host/fork-inheritance.js'
 import { discoverForkPeers, inheritedRecordFromEvent } from '../src/host/fork-inheritance.js'
 import { TURN_SEGMENT_RECORD_TYPE, TURN_SUMMARY_RECORD_TYPE } from '../src/types.js'
 import {
@@ -509,6 +510,68 @@ describe('zero-rebake Fork sidecar inheritance', () => {
       gate.resolve()
       childSummarizer.dispose()
       parentSummarizer.dispose()
+    }
+  })
+
+  it('adopts a parent segment that finishes between the refreshed peer read and the child subscription', async () => {
+    const { session: parent, guard } = await managedParent('fork-race-finished-parent-segment')
+    parent.append('turn/start', { turn: 1 } as any)
+    appendUserMessage(parent, 'RACE_PARENT_QUESTION')
+    parent.append('request/header', {
+      header: { config: { provider: 'test-provider', model: 'test-model' } },
+      reason: 'initial',
+    } as any)
+    parent.append('step/start', { turn: 1, step: 1 } as any)
+    appendAssistantMessage(parent, [reasoningBlock('R'.repeat(20_000)), textBlock('RACE_PARENT_WORK')])
+    const end = parent.append('step/end', { turn: 1, step: 1 } as any)
+    const prefix = await parent.readEvents()
+    const cut = prefix.length
+    const child = restoreRealSession('fork-race-finished-parent-child', prefix, true, cut).session
+    expect(await guard.classify(child)).toBe('managed')
+    const gate = deferred<void>()
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: async function* () {
+        await gate.promise
+        yield* successChunks('## 工作总览\nRACE_ADOPTED_PARENT_SEGMENT_SUMMARY')
+      },
+    })
+    const lookup = {
+      resolveSession: (id: string) => id === String(parent.id) ? parent : undefined,
+      listSessions: () => [parent],
+    }
+    const summarizer = new TurnSummarizer({ llm: fake as any }, {
+      guard, configHash: 'cfg', logger: { warn() {} }, maxRetries: 0,
+      lod0PrebakeTokens: 50, minSegmentRawTokens: 0, getProjections: () => [], forkLookup: lookup,
+    })
+    const originalInherit = forkInheritance.inheritForkLodRecords
+    let inheritancePasses = 0
+    const inheritSpy = vi.spyOn(forkInheritance, 'inheritForkLodRecords').mockImplementation(async (...args: any[]) => {
+      inheritancePasses += 1
+      if (inheritancePasses === 2) {
+        // The refreshed peer snapshot above still carries the pending record.
+        // Let the live parent finish before this old snapshot is inherited;
+        // the subscription step must discover its terminal in-memory record.
+        gate.resolve()
+        await waitFor(async () => restoredTurnSegments(await parent.readEvents())[0]?.status === 'ready')
+        await waitFor(() => summarizer.listTasks(String(parent.id)).length === 0)
+      }
+      return originalInherit(...(args as Parameters<typeof originalInherit>))
+    })
+    try {
+      await summarizer.handleStepEnd(parent, prefix[Number(end.seq)] as any)
+      await waitFor(() => fake.calls.length === 1)
+      expect(restoredTurnSegments(await parent.readEvents())[0]?.status).toBe('pending')
+      await summarizer.prepare(child)
+      expect(inheritancePasses).toBe(2)
+      const adopted = restoredTurnSegments(await child.readEvents())[0]
+      expect(adopted?.status).toBe('ready')
+      expect(adopted?.summaryMarkdown).toContain('RACE_ADOPTED_PARENT_SEGMENT_SUMMARY')
+      expect(fake.calls).toHaveLength(1)
+    } finally {
+      inheritSpy.mockRestore()
+      gate.resolve()
+      summarizer.dispose()
     }
   })
 

@@ -907,12 +907,15 @@ function evaluateFormalLayer(
   const replacePressure = formalTokens + (level === 1 ? lod1SegmentTokens : 0)
   const toleranceFloor = thresholds.prebake * SOLVER_PREFIX_TOLERANCE_RATIO
   const tinyFloor = thresholds.prebake * 0.40
-  // At LOD1, interim segments may independently push replace pressure past
-  // M1 while the formal LOD1 bucket is still below P1. Do not discard an
-  // already-paid tolerance prefix before checking ready artifacts.
-  const segmentReplaceRelief = level === 1 && replacePressure >= thresholds.replace
-  if (formalTokens < toleranceFloor && !segmentReplaceRelief) return
-  const readyMinimum = segmentReplaceRelief && formalTokens < toleranceFloor ? 0 : toleranceFloor
+  // At LOD1, interim segments may push replace pressure past M1 while the
+  // formal LOD1 bucket is still below P1. Likewise, a fragmented left prefix
+  // can be shorter than the tolerance floor even though the whole formal
+  // layer (or pressure including interim segments) has reached replace.
+  // Consume any already-paid, net-profitable ready prefix in that state;
+  // creating new bakes below P1 remains gated below.
+  const replaceRelief = replacePressure >= thresholds.replace
+  if (formalTokens < toleranceFloor && !replaceRelief) return
+  const readyMinimum = replaceRelief ? 0 : toleranceFloor
   const islands = collectLayerIslands(blocks, level)
   if (islands.length === 0) return
   const isAvailablePrefix = (block: SolverBlock): boolean => isFormalLayerCard(block, level) && !isPinned(block)

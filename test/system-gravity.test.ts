@@ -434,6 +434,114 @@ describe('Tetris system-message gravity compaction', () => {
     }
   })
 
+  it('drops a right-side retired section from merged content so repeated gravity merges stay canonical and deduplicated', () => {
+    const head = systemMessage('tail-retired-head', [
+      { name: 'identity', order: -1000, text: 'IDENTITY_CANONICAL' },
+      { name: 'beta', order: 300, text: 'BETA_OLD_CONTENT' },
+    ])
+    const alphaOne = systemMessage('tail-retired-alpha-one', [
+      { name: 'alpha', order: 200, text: 'ALPHA_ONE' },
+    ])
+    const retiredTail = retiredSystemMessage('tail-retired-beta', 'beta', ['BETA_RETIRED_NOTICE'])
+    const first = mergeSystemMessages([head, alphaOne], { laterMessages: [retiredTail] })
+    expect(first.content.map(block => block.type === 'text' ? block.text : ''))
+      .toEqual(['IDENTITY_CANONICAL', 'ALPHA_ONE'])
+    expect((first.source as any).sections.map((section: AnyRecord) => section.name))
+      .toEqual(['identity', 'alpha'])
+    expect(first.content.every((_, index) =>
+      (first.source as any).sections.some((section: AnyRecord) => section.contentIndex === index))).toBe(true)
+
+    const alphaTwo = systemMessage('tail-retired-alpha-two', [
+      { name: 'alpha', order: 200, text: 'ALPHA_TWO' },
+      { name: 'gamma', order: 400, text: 'GAMMA_TWO' },
+    ])
+    const second = mergeSystemMessages([first, alphaTwo])
+    expect(second.content.map(block => block.type === 'text' ? block.text : ''))
+      .toEqual(['IDENTITY_CANONICAL', 'ALPHA_TWO', 'GAMMA_TWO'])
+    expect((second.source as any).sections.map((section: AnyRecord) => section.name))
+      .toEqual(['identity', 'alpha', 'gamma'])
+    expect(JSON.stringify(second.content)).not.toContain('ALPHA_ONE')
+    expect(JSON.stringify(second.content)).not.toContain('BETA_OLD_CONTENT')
+
+    // Merge 3 is an independent frozen group later in the surface. Historical
+    // records from Merge 1/2, a prior no-op, and an early reset must not turn
+    // this unrelated merge into an uncoupled `sections: []` fallback.
+    const floorDelta = systemMessage('tail-retired-floor-delta', [
+      { name: 'delta', order: 100, text: 'DELTA_AFTER_HISTORY' },
+    ])
+    const floorEpsilon = systemMessage('tail-retired-floor-epsilon', [
+      { name: 'epsilon', order: 200, text: 'EPSILON_AFTER_HISTORY' },
+    ])
+    const earlyReset = {
+      id: 'tail-retired-early-reset',
+      role: 'system',
+      content: [{ type: 'text', text: 'EARLY_RESET_BODY' }],
+      source: { kind: 'system-prompt', reset: true },
+    } as unknown as SystemMessage
+    const historicalNoop = {
+      id: 'tail-retired-history-noop',
+      role: 'system',
+      content: [{ type: 'text', text: 'HISTORICAL_NOOP_BODY' }],
+      source: { kind: 'system-prompt', sections: [] },
+    } as unknown as SystemMessage
+    const third = mergeSystemMessages([floorDelta, floorEpsilon], {
+      sourceSeqs: [1200, 1100],
+      externalMessages: [
+        { seq: 1, message: earlyReset },
+        { seq: 500, message: head },
+        { seq: 600, message: first },
+        { seq: 700, message: second },
+        { seq: 800, message: retiredTail },
+        { seq: 850, message: historicalNoop },
+      ],
+    })
+    expect(third.content.map(block => block.type === 'text' ? block.text : ''))
+      .toEqual(['DELTA_AFTER_HISTORY', 'EPSILON_AFTER_HISTORY'])
+    expect((third.source as any).sections.map((section: AnyRecord) => section.name))
+      .toEqual(['delta', 'epsilon'])
+  })
+
+  it('ignores historical reset/no-op system records outside the merge group while keeping newer unsafe writes guarded', () => {
+    const head = systemMessage('scope-head', [
+      { name: 'identity', order: -1000, text: 'IDENTITY_SCOPE' },
+      { name: 'beta', order: 300, text: 'BETA_SCOPE' },
+    ])
+    const alpha = systemMessage('scope-alpha', [
+      { name: 'alpha', order: 200, text: 'ALPHA_SCOPE' },
+    ])
+    const historicalReset = {
+      id: 'scope-historical-reset',
+      role: 'system',
+      content: [{ type: 'text', text: 'ANCIENT_RESET_BODY' }],
+      source: { kind: 'system-prompt', reset: true },
+    } as unknown as SystemMessage
+    const historicalNoop = {
+      id: 'scope-historical-noop',
+      role: 'system',
+      content: [{ type: 'text', text: 'HISTORICAL_WHOLE_PROMPT_NOOP' }],
+      source: { kind: 'system-prompt', sections: [] },
+    } as unknown as SystemMessage
+    const merged = mergeSystemMessages([head, alpha], {
+      sourceSeqs: [900, 800],
+      externalMessages: [
+        { seq: 1, message: historicalReset },
+        { seq: 850, message: historicalNoop },
+      ],
+    })
+    expect(merged.content.map(block => block.type === 'text' ? block.text : ''))
+      .toEqual(['IDENTITY_SCOPE', 'ALPHA_SCOPE', 'BETA_SCOPE'])
+    expect((merged.source as any).sections.map((section: AnyRecord) => section.name))
+      .toEqual(['identity', 'alpha', 'beta'])
+
+    const stillGuarded = mergeSystemMessages([head, alpha], {
+      sourceSeqs: [900, 800],
+      externalMessages: [{ seq: 950, message: historicalReset }],
+    })
+    expect(stillGuarded.content.map(block => block.type === 'text' ? block.text : ''))
+      .toEqual(['IDENTITY_SCOPE', 'ALPHA_SCOPE', 'BETA_SCOPE'])
+    expect((stillGuarded.source as any).sections).toEqual([])
+  })
+
   it('suppresses a stale GRAVITY section even when its group source seq is older than an external write at a lower log seq than the merged head', () => {
     const staleHead = systemMessage('merged-head-no-beta', [
       { name: 'identity', order: -1000, text: 'IDENTITY_KEEP' },

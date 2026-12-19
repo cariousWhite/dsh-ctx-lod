@@ -1482,13 +1482,17 @@ export class Orchestrator {
   }
 
   private adjustCacheAfterCommit(state: SessionState, startIndex: number): void {
-    if (state.lastCachedNodeSeq === null) return
-    const nodes = [...state.session.surface.nodes].map(Number)
-    const cachedIndex = nodes.indexOf(state.lastCachedNodeSeq)
-    if (cachedIndex < 0 || cachedIndex >= startIndex) {
-      state.lastCachedNodeSeq = startIndex > 0 ? (nodes[startIndex - 1] ?? null) : null
-      this.artifactSource.noteCachedBoundary?.(String(state.session.id), state.lastCachedNodeSeq)
+    if (state.lastCachedNodeSeq !== null) {
+      const nodes = [...state.session.surface.nodes].map(Number)
+      const cachedIndex = nodes.indexOf(state.lastCachedNodeSeq)
+      if (cachedIndex < 0 || cachedIndex >= startIndex) {
+        state.lastCachedNodeSeq = startIndex > 0 ? (nodes[startIndex - 1] ?? null) : null
+      }
     }
+    // Even an unchanged (or still absent) cached boundary wakes cache-gated
+    // bakes: a committed fold may have evicted their required parent cards,
+    // and waitForCachedParent resolves that stale task only when rechecked.
+    this.artifactSource.noteCachedBoundary?.(String(state.session.id), state.lastCachedNodeSeq)
   }
 
   private noteMainRequest(options: GenerateOptions): void {

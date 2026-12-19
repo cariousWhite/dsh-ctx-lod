@@ -632,4 +632,61 @@ describe('SPEC v3 per-layer independent-quota solver', () => {
     expect(promoted.prebakeRequests).toEqual([])
     expect(run(blocks).prebakeRequests).toEqual([])
   })
+
+  it('promotes a ready short prefix in the tolerance-to-P1 band under replace pressure', () => {
+    const blocks = makeBlocks([
+      { kind: 'artifact', level: 1, tokens: 110, foldSeq: 10 },
+      { kind: 'artifact', level: 1, tokens: 110, foldSeq: 11 },
+      { kind: 'artifact', level: 1, tokens: 115, foldSeq: 12 },
+      { kind: 'artifact', level: 1, tokens: 115, foldSeq: 13 },
+      { kind: 'artifact', level: 1, tokens: 600, foldSeq: 99 },
+    ])
+    blocks[4] = { ...blocks[4]!, interim: true }
+    // Formal LOD1 is 450: above the 420 tolerance floor but below P1=600.
+    // Only the first two ready cards (220 tokens) are covered by the artifact,
+    // so the old shared tolerance minimum would skip it and return no action.
+    const ready = artifact('l2-ready-mid-band', 2, [10, 11], 50, unionSpans(blocks, 0, 1))
+    const decision = run(blocks, { availableArtifacts: [ready] })
+    expect(decision.actions).toHaveLength(1)
+    expect(decision.actions[0]).toMatchObject({
+      kind: 'promote-artifact', startIndex: 0, endIndex: 1, targetLevel: 2,
+      parentFoldSeqs: [10, 11],
+    })
+    expect(decision.prebakeRequests).toEqual([])
+  })
+
+  it('consumes a ready shorter fragment when a growing island pushes replace pressure past M1', () => {
+    const rules: SolverRules = {
+      ...RULES,
+      lod1PrebakeTokens: 1000,
+      lod1ReplaceTokens: 1300,
+    }
+    const specs: BlockSpec[] = [
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 10 },
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 11 },
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 12 },
+      { kind: 'opaque', tokens: 1 },
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 20 },
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 21 },
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 22 },
+      { kind: 'opaque', tokens: 1 },
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 30 },
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 31 },
+      { kind: 'artifact', level: 1, tokens: 130, foldSeq: 32 },
+      { kind: 'artifact', level: 1, tokens: 300, foldSeq: 99 },
+    ]
+    const blocks = makeBlocks(specs)
+    blocks[11] = { ...blocks[11]!, interim: true }
+    // Each fragmented island is 390 tokens, just below 40% P1=400. The first
+    // island grew from the two cards already covered by the paid artifact.
+    // Pressure is 1170 formal + 300 interim = 1470 >= M1, and formal >= P1.
+    const ready = artifact('l2-ready-grown-island', 2, [10, 11], 50, unionSpans(blocks, 0, 1))
+    const decision = run(blocks, { rules, availableArtifacts: [ready] })
+    expect(decision.actions).toHaveLength(1)
+    expect(decision.actions[0]).toMatchObject({
+      kind: 'promote-artifact', startIndex: 0, endIndex: 1, targetLevel: 2,
+      parentFoldSeqs: [10, 11],
+    })
+    expect(decision.prebakeRequests).toEqual([])
+  })
 })

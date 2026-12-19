@@ -3,6 +3,7 @@ import type { GenerateOptions, TokenUsage } from '@deepseek-ai/dsh-llm'
 import { markAgentLoopRequest } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { Orchestrator, weighGenerateOptions } from '../src/host/orchestrator.js'
+import { Lod2Baker } from '../src/host/baker.js'
 import { SessionGuard, findStateRecord } from '../src/host/guard.js'
 import { commitLod1Fold } from '../src/host/commit.js'
 import { createRecallTool } from '../src/host/recall.js'
@@ -23,6 +24,14 @@ import {
   restoreRealSession,
   textBlock,
 } from './fixtures.js'
+import {
+  createFakeLlm,
+  makePrebakeRequest,
+  managedLod1Session,
+  markdownAnswer,
+  successPlan,
+  waitFor,
+} from './baker-helpers.js'
 
 function createHarness(contextWindow = 1000) {
   const listeners = new Map<string, Function[]>()
@@ -633,6 +642,77 @@ describe('Orchestrator', () => {
     expect(orchestrator.telemetry(session)?.lastCachedNodeSeq).toBe(Number(oldFold.seq))
     expect(orchestrator.telemetry(session)?.lastCachedIdx).toBe(0)
     orchestrator.dispose()
+  })
+
+  it('wakes a cache-gated bake through the real commit path when the cached boundary starts null', async () => {
+    const { session, guard, folds } = await managedLod1Session('orchestrator-wake-stale-baker-lane', 4)
+    session.append('request/header', {
+      header: {
+        config: { provider: 'main-provider', model: 'main-model' },
+        tools: [{ name: 'probe', description: 'probe', parameters: { type: 'object', properties: {} } }],
+      },
+      reason: 'initial',
+    } as any)
+    const fake = createFakeLlm({
+      efforts: [],
+      plan: successPlan(markdownAnswer('The stale waiter released the lane and the next bake completed.')),
+    })
+    const baker = new Lod2Baker({ llm: fake }, {
+      logger: { warn() {} },
+      maxRetries: 0,
+      retryBaseDelayMs: 1,
+      retryMaxDelayMs: 2,
+    })
+    let staleSettled = false
+    try {
+      const stale = baker.enqueue(
+        makePrebakeRequest(session, [folds[0]!, folds[1]!]),
+        { session, modelSelection: { provider: 'main-provider', model: 'main-model' } },
+      )
+      stale.then(() => { staleSettled = true }, () => { staleSettled = true })
+      await waitFor(() => baker.listTasks(String(session.id)).some(task => task.status === 'waiting-cache'))
+      const replacement: LodArtifact = {
+        id: 'orchestrator-stale-parents-l2',
+        level: 2,
+        text: 'LOD2级归档，id：L2-1\nSTALE_PARENTS_REPLACED_BY_PRE_STEP',
+        cardTokens: 30,
+        sourceSpans: normalizeSourceSpans([
+          ...folds[0]!.source.sourceSpans,
+          ...folds[1]!.source.sourceSpans,
+        ]),
+        parentFoldSeqs: [Number(folds[0]!.seq), Number(folds[1]!.seq)],
+      }
+      const harness = createHarness()
+      const orchestrator = makeOrchestrator(harness.ctx, guard, {
+        artifactSource: {
+          list: () => [replacement],
+          noteCachedBoundary: (sessionId, lastCachedNodeSeq) => {
+            baker.noteCachedBoundary(sessionId, lastCachedNodeSeq)
+          },
+        },
+        solverRules: { ...RULES },
+      })
+      orchestrator.attach(harness.ctx)
+      try {
+        await harness.preStep(session)
+        await waitFor(() => staleSettled)
+        await expect(stale).resolves.toBeUndefined()
+        const next = await baker.enqueue(
+          makePrebakeRequest(session, [folds[2]!, folds[3]!]),
+          {
+            session,
+            lastCachedNodeSeq: Number(folds[3]!.seq),
+            modelSelection: { provider: 'main-provider', model: 'main-model' },
+          },
+        )
+        expect(next?.level).toBe(2)
+        expect(fake.calls).toHaveLength(1)
+      } finally {
+        orchestrator.dispose()
+      }
+    } finally {
+      baker.dispose()
+    }
   })
 
   it('prices artifact cardTokens through route k for selection but persists the baseline count', async () => {
