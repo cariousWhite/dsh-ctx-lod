@@ -20,6 +20,7 @@ const DEFAULTS = {
   lod2PlusReplaceTokens: 50_000,
   turnSummaryThresholdTokens: 80_000,
   emergencyCeilingRatio: 0.85,
+  lodMeterHeightPx: 16,
 }
 
 /** Execute the real browser client with a tiny synchronous React/hook runtime. */
@@ -175,5 +176,21 @@ describe('v1.1 visual config form validation', () => {
       { op: 'set', path: ['summaryProvider'], value: 'summary-provider' },
       { op: 'set', path: ['summaryModel'], value: 'summary-model' },
     ])
+  })
+
+  it('accepts an integer LOD meter height from 8 to 48 and rejects fractions or out-of-range values', async () => {
+    const ui = createConfigUi({ ...DEFAULTS })
+    ui.change('lodMeterHeightPx', '28')
+    expect(ui.saveButton().props.disabled).toBe(false)
+    expect((await ui.save()).ops).toContainEqual({
+      op: 'set', path: ['lodMeterHeightPx'], value: 28,
+    })
+
+    for (const invalid of ['7', '49', '16.5']) {
+      const rejected = createConfigUi({ ...DEFAULTS })
+      rejected.change('lodMeterHeightPx', invalid)
+      expect(rejected.saveButton().props.disabled, invalid).toBe(true)
+      expect(rejected.text()).toMatch(/LOD 计量条高度（px）：(?:必须不小于 8|必须不大于 48|必须是整数)/)
+    }
   })
 })

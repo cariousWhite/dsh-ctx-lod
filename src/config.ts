@@ -1,8 +1,8 @@
 /**
  * Native DSH/Cordis configuration schema for all public plugin options.
  *
- * The schema is flat because every key is one of the twelve existing public
- * config keys. `.volatile()` exposes the options to the host settings
+ * The schema is flat because every key is one of the public config keys.
+ * `.volatile()` exposes the options to the host settings
  * projector; `liveConfig()` unwraps Schemastery live nodes so host callers and
  * plain-object tests keep the same typed shape.
  */
@@ -30,6 +30,8 @@ const ConfigSchema = Schema.object({
     .description('单轮非正文 token 达到该值时触发趁热自总结（tokens，可为 0）'),
   emergencyCeilingRatio: Schema.number().default(0.85).min(0).max(1).volatile()
     .description('上下文窗口物理紧急红线比例（范围 (0, 1]，默认 0.85）'),
+  lodMeterHeightPx: Schema.number().default(16).min(8).max(48).step(1).volatile()
+    .description('右侧 LOD 上下文计量条高度（px，范围 8-48 的整数，默认 16）'),
 }) as unknown as Schema<Record<string, unknown>>
 
 /** True for a Schemastery volatile node, whose current value is read through get(). */

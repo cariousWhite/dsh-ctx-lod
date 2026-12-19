@@ -56,6 +56,8 @@ export interface Config {
   readonly turnSummaryThresholdTokens?: number
   /** Window fraction accepted as the physical emergency ceiling (default 0.85). */
   readonly emergencyCeilingRatio?: number
+  /** Right-hand LOD meter track height in pixels (integer 8-48, default 16). */
+  readonly lodMeterHeightPx?: number
 }
 
 interface NormalizedConfig {
@@ -64,6 +66,7 @@ interface NormalizedConfig {
   readonly summaryModel?: string
   readonly enableExpTools?: true
   readonly rules: SolverRules
+  readonly lodMeterHeightPx: number
 }
 
 const CONFIG_KEYS: ReadonlySet<string> = new Set([
@@ -72,6 +75,7 @@ const CONFIG_KEYS: ReadonlySet<string> = new Set([
   'lod1PrebakeTokens', 'lod1ReplaceTokens',
   'lod2PlusPrebakeTokens', 'lod2PlusReplaceTokens',
   'turnSummaryThresholdTokens', 'emergencyCeilingRatio',
+  'lodMeterHeightPx',
 ])
 
 function normalizedConfig(config: Config): NormalizedConfig {
@@ -108,6 +112,13 @@ function normalizedConfig(config: Config): NormalizedConfig {
     if (value === undefined) return fallback
     if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
       throw new RangeError('dsh-ctx-lod: ' + name + ' must be a positive finite number')
+    }
+    return value
+  }
+  const meterHeight = (value: unknown): number => {
+    if (value === undefined) return 16
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 8 || value > 48) {
+      throw new RangeError('dsh-ctx-lod: lodMeterHeightPx must be an integer in [8, 48]')
     }
     return value
   }
@@ -154,6 +165,9 @@ function normalizedConfig(config: Config): NormalizedConfig {
       : {}),
     ...(config.enableExpTools === true ? { enableExpTools: true as const } : {}),
     rules,
+    // Display-only: deliberately excluded from computeConfigHash so tuning the
+    // user meter height never invalidates an already managed session.
+    lodMeterHeightPx: meterHeight(config.lodMeterHeightPx),
   }
 }
 

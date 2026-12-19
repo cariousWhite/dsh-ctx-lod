@@ -40,6 +40,7 @@ window.__ModuleLoader__.load({
           { key: 'turnSummaryThresholdTokens', label: '自总结阈值（tokens）', kind: 'number', min: 0, hint: '默认 80000；非正文达到该值时触发趁热自总结' },
           { key: 'emergencyCeilingRatio', label: '物理紧急红线比例', kind: 'number', min: 0, max: 1, hint: '范围 (0, 1]，默认 0.85' },
           { key: 'enableExpTools', label: '启用实验工具', kind: 'boolean', hint: '注册只读 ctx_exp_turn_summary；不参与配置哈希' },
+          { key: 'lodMeterHeightPx', label: 'LOD 计量条高度（px）', kind: 'number', min: 8, max: 48, step: 1, integer: true, hint: '8–48 的整数，默认 16；仅影响右侧 LOD 上下文计量条，保存后即时生效' },
         ],
       },
     ]
@@ -177,6 +178,7 @@ window.__ModuleLoader__.load({
       if (field.kind === 'boolean') return null
       if (field.kind === 'text' || field.kind === 'select') return null
       if (typeof value !== 'number' || !Number.isFinite(value)) return '必须是有限数字'
+      if (field.integer === true && !Number.isInteger(value)) return '必须是整数'
       if (field.min !== undefined && value < field.min) return '必须不小于 ' + String(field.min)
       if (field.max !== undefined && value > field.max) return '必须不大于 ' + String(field.max)
       // The turn-summary threshold explicitly supports 0; every other numeric
@@ -225,6 +227,9 @@ window.__ModuleLoader__.load({
           type: field.kind === 'number' ? 'number' : 'text', name: field.key,
           style: style.input, value: shown === undefined ? '' : String(shown), disabled,
           placeholder: field.kind === 'text' ? '留空跟随主模型' : undefined,
+          min: field.kind === 'number' ? field.min : undefined,
+          max: field.kind === 'number' ? field.max : undefined,
+          step: field.kind === 'number' ? field.step : undefined,
           onChange: event => onChange(field.key, event.target.value),
         })
       }
@@ -282,7 +287,7 @@ window.__ModuleLoader__.load({
           if (accepted === false) setStatus({ ok: false, text: '保存被拒绝：配置不合法、只读或已被外部修改' })
           else {
             setDraft({})
-            setStatus({ ok: true, text: '已保存；配置将在插件重新加载后生效' })
+            setStatus({ ok: true, text: '已保存；计量条高度即时生效，其余配置将在插件重新加载后生效' })
           }
         } catch (error) {
           setStatus({ ok: false, text: '保存失败：' + String(error) })
@@ -351,6 +356,9 @@ window.__ModuleLoader__.load({
     ]
     const PROMPT_COLOR = 'var(--color-indigo-500)'
     const RAW_COLOR = 'var(--color-green-500)'
+    const DEFAULT_METER_HEIGHT_PX = 16
+    const MIN_METER_HEIGHT_PX = 8
+    const MAX_METER_HEIGHT_PX = 48
 
     function finiteNumber(value, fallback) {
       return typeof value === 'number' && Number.isFinite(value) ? value : (fallback || 0)
@@ -379,6 +387,11 @@ window.__ModuleLoader__.load({
       if (!(contextWindow > 0)) return undefined
       const percent = Math.max(0, tokens / contextWindow * 100)
       return compactNumber(percent, 1) + '%'
+    }
+
+    function normalizeMeterHeightPx(value) {
+      const number = finiteNumber(value, DEFAULT_METER_HEIGHT_PX)
+      return Math.max(MIN_METER_HEIGHT_PX, Math.min(MAX_METER_HEIGHT_PX, Math.round(number)))
     }
 
     function layerColor(level) {
@@ -581,6 +594,7 @@ window.__ModuleLoader__.load({
       const [hoverKey, setHoverKey] = React.useState(null)
       const ledger = normalizeLedger(props && props.ledger)
       if (ledger === null) return null
+      const meterHeightPx = normalizeMeterHeightPx(props && props.meterHeightPx)
       const segments = ledgerSegments(ledger)
       const usedTotal = segments.reduce((sum, segment) => sum + segment.tokens, 0)
       const contextWindow = ledger.contextWindow
@@ -629,7 +643,7 @@ window.__ModuleLoader__.load({
               '上下文已用')),
           h('div', { style: style.lodMeterWrap },
             h('div', {
-              style: style.lodMeter,
+              style: { ...style.lodMeter, height: String(meterHeightPx) + 'px' },
               'data-ctxlod-meter': '',
               role: 'group',
               'aria-label': placed.length === 0 ? '当前上下文占用为空' : '已用上下文构成：' + segmentLabel,
@@ -702,8 +716,45 @@ window.__ModuleLoader__.load({
           }))))
     }
 
+    const EMPTY_CONFIG_SNAPSHOT = { value: {}, writable: false, revision: 0 }
+
+    /*
+     * The meter height is display-only and lives on the already-supported
+     * configForms store. Reading it here makes tuning immediate; all folding
+     * policy fields still take effect only after the plugin is reloaded.
+     */
+    function useConfigFormSnapshot() {
+      const service = React.useSyncExternalStore(subscribeForms, () => {
+        if (forms === null) forms = resolveFormsImpl()
+        return forms
+      })
+      let form
+      if (service && typeof service.get === 'function') {
+        try { form = service.get(NS) } catch { form = undefined }
+      }
+      const subscribe = React.useCallback(listener => {
+        if (form && typeof form.subscribe === 'function') {
+          const unsubscribe = form.subscribe(listener)
+          return typeof unsubscribe === 'function' ? unsubscribe : () => {}
+        }
+        return () => {}
+      }, [form])
+      const getSnapshot = React.useCallback(() => {
+        if (form && typeof form.getSnapshot === 'function') {
+          try { return form.getSnapshot() } catch { return EMPTY_CONFIG_SNAPSHOT }
+        }
+        if (form && form.state !== undefined) return form.state
+        return EMPTY_CONFIG_SNAPSHOT
+      }, [form])
+      return React.useSyncExternalStore(subscribe, getSnapshot)
+    }
+
     /** Right-hand Session panel section, alongside DSH's built-in Environment section. */
     function LodPanelSection(props) {
+      const config = useConfigFormSnapshot()
+      const heightConfig = config && config.value && typeof config.value === 'object'
+        ? config.value.lodMeterHeightPx
+        : undefined
       const projector = typeof props.useProjection === 'function' ? props.useProjection : undefined
       const raw = projector === undefined ? undefined : projector(LEDGER_PROJECTION_KEY)
       const pressure = projector === undefined ? undefined : projector('contextPressure')
@@ -712,7 +763,7 @@ window.__ModuleLoader__.load({
       const ledger = base === null ? null : anchoredLedger(base, pressure, breakdown)
       if (ledger === null || ledger.totalTokens <= 0) return null
       return h('div', { style: style.lodPanel, 'data-ctxlod-panel': '' },
-        h(LodLedgerBody, { ledger }))
+        h(LodLedgerBody, { ledger, meterHeightPx: heightConfig }))
     }
 
     const FOLD_RECEIPT_KIND = 'ctxlod-fold-receipt'

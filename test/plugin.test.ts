@@ -150,6 +150,7 @@ describe('Cordis host entry', () => {
       lod2PlusReplaceTokens: 50_000,
       turnSummaryThresholdTokens: 50_000,
       emergencyCeilingRatio: 0.85,
+      lodMeterHeightPx: 28,
     })).not.toThrow()
     accepted.ctx.dispose()
     for (const config of [
@@ -165,6 +166,10 @@ describe('Cordis host entry', () => {
       { lod1PrebakeTokens: 100_001, lod1ReplaceTokens: 100_000 },
       { lod2PlusPrebakeTokens: 50_001, lod2PlusReplaceTokens: 50_000 },
       { emergencyCeilingRatio: 1.2 },
+      { lodMeterHeightPx: 7 },
+      { lodMeterHeightPx: 49 },
+      { lodMeterHeightPx: 16.5 },
+      { lodMeterHeightPx: '16' },
       { tailMaxTokens: 50_000 },
       { tailTurns: 2 },
     ]) {
@@ -336,7 +341,7 @@ describe('Cordis host entry', () => {
     expect(en.meta.description.length).toBeGreaterThan(20)
   })
 
-  it('exports a native Schemastery schema covering all twelve public options with live metadata', () => {
+  it('exports a native Schemastery schema covering all thirteen public options with live metadata', () => {
     const schema = Config as any
     expect(schema[Symbol.for('schemastery')]).toBe(true)
     expect(schema.type).toBe('object')
@@ -347,7 +352,7 @@ describe('Cordis host entry', () => {
     expect(keys).toEqual([
       'emergencyCeilingRatio', 'enableExpTools', 'lod0PrebakeTokens', 'lod0ReplaceTokens',
       'lod1PrebakeTokens', 'lod1ReplaceTokens', 'lod2PlusPrebakeTokens', 'lod2PlusReplaceTokens',
-      'mode', 'summaryModel', 'summaryProvider', 'turnSummaryThresholdTokens',
+      'lodMeterHeightPx', 'mode', 'summaryModel', 'summaryProvider', 'turnSummaryThresholdTokens',
     ])
     for (const key of keys) {
       const node = json.refs[String(root.dict[key])]
@@ -361,11 +366,15 @@ describe('Cordis host entry', () => {
       lod1PrebakeTokens: 75_000, lod1ReplaceTokens: 100_000,
       lod2PlusPrebakeTokens: 35_000, lod2PlusReplaceTokens: 50_000,
       turnSummaryThresholdTokens: 80_000, emergencyCeilingRatio: 0.85,
+      lodMeterHeightPx: 16,
     })
     expect(parsed.lod0PrebakeTokens).toBeTypeOf('number')
     const ratio = json.refs[String(root.dict.emergencyCeilingRatio)].meta
     expect(ratio).toMatchObject({ min: 0, max: 1, default: 0.85 })
     expect(json.refs[String(root.dict.lod1PrebakeTokens)].meta.min).toBe(1)
+    expect(json.refs[String(root.dict.lodMeterHeightPx)].meta).toMatchObject({
+      min: 8, max: 48, default: 16, step: 1,
+    })
   })
 
   it('ships a grouped visual config page wired to the supported configForms service', () => {
@@ -380,6 +389,7 @@ describe('Cordis host entry', () => {
       'mode', 'summaryProvider', 'summaryModel', 'enableExpTools',
       'lod0PrebakeTokens', 'lod0ReplaceTokens', 'lod1PrebakeTokens', 'lod1ReplaceTokens',
       'lod2PlusPrebakeTokens', 'lod2PlusReplaceTokens', 'turnSummaryThresholdTokens', 'emergencyCeilingRatio',
+      'lodMeterHeightPx',
     ]) expect(client, key).toContain("'" + key + "'")
     expect(client).toContain('摘要 Provider 与摘要 Model 必须成对填写或成对留空')
     expect(client).toContain('不得大于')

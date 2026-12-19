@@ -10,12 +10,22 @@ interface RenderedElement {
 }
 
 /** Run the real browser client entry against the small surface it uses. */
-function createClient() {
+function createClient(configValue?: Record<string, unknown>) {
   let loaded: any
   const effects: unknown[] = []
   const slots = new Map<string, any>()
   let definition: any
   let disposed = false
+  let configuredValue = configValue
+  const configListeners = new Set<() => void>()
+  const configForm = {
+    subscribe(listener: () => void) {
+      configListeners.add(listener)
+      return () => configListeners.delete(listener)
+    },
+    getSnapshot: () => ({ value: configuredValue ?? {}, writable: true, revision: 1 }),
+    mutate: async () => true,
+  }
   let hookCursor = 0
   let hookStates: unknown[] = []
   const React = {
@@ -48,7 +58,9 @@ function createClient() {
     throw new Error('unexpected browser module: ' + name)
   })
   plugin.apply({
-    get: () => null,
+    get: (name: string) => name === 'configForms' && configuredValue !== undefined
+      ? { get: () => configForm }
+      : null,
     uiConversation: {
       events: {
         register(value: any) {
@@ -98,6 +110,10 @@ function createClient() {
     plugin, effects, definition, slots, React, walk, render,
     resetHooks() { hookCursor = 0; hookStates = [] },
     isDisposed: () => disposed,
+    setConfigValue(value: Record<string, unknown>) {
+      configuredValue = value
+      for (const listener of configListeners) listener()
+    },
   }
 }
 
@@ -593,6 +609,35 @@ describe('user-visible LOD context meter', () => {
     expect(text).not.toContain('L1-12')
     expect(text).not.toContain('+3 张')
     expect(text).not.toContain('15 张归档卡')
+  })
+
+  it('automatically gives LOD3 a purple slot and applies the configured track height', () => {
+    const client = createClient({ lodMeterHeightPx: 30 })
+    const panel = client.slots.get('conversation.session.panel.section')!.component
+    const raw = ledgerFixture({
+      totalTokens: 150_000,
+      contextWindow: undefined,
+      meterSegments: [
+        { key: 'card:1', meter: 'lod', layer: 1, tokens: 20_000, count: 1, interimCount: 0, firstId: 'L1-1' },
+        { key: 'card:2', meter: 'lod', layer: 2, tokens: 20_000, count: 1, interimCount: 0, firstId: 'L2-1' },
+        { key: 'card:3', meter: 'lod', layer: 3, tokens: 40_000, count: 1, interimCount: 0, firstId: 'L3-1' },
+        { key: 'card:4', meter: 'lod', layer: 4, tokens: 40_000, count: 1, interimCount: 0, firstId: 'L4-1' },
+        { key: 'card:5', meter: 'lod', layer: 5, tokens: 30_000, count: 1, interimCount: 0, firstId: 'L5-1' },
+      ],
+    })
+    let out = client.render(panel, panelProps(raw))
+    const meter = out.find(item => item?.props?.['data-ctxlod-meter'] !== undefined)
+    expect(meter.props.style.height).toBe('30px')
+    expect(segmentOf(out, 'card:1').props.style.background).toBe('var(--color-blue-500)')
+    expect(segmentOf(out, 'card:2').props.style.background).toBe('var(--color-orange-500)')
+    expect(segmentOf(out, 'card:3').props.style.background).toBe('var(--color-purple-500)')
+    expect(segmentOf(out, 'card:4').props.style.background).toBe('var(--color-teal-500)')
+    expect(segmentOf(out, 'card:5').props.style.background).toBe('var(--color-amber-500)')
+    expect(chipOf(out, 'lod:3')?.props['aria-label']).toContain('LOD3')
+
+    client.setConfigValue({ lodMeterHeightPx: 12 })
+    out = client.render(panel, panelProps(raw))
+    expect(out.find(item => item?.props?.['data-ctxlod-meter'] !== undefined).props.style.height).toBe('12px')
   })
 
   it('stays absent until the Host projection exists and defensively ignores malformed values', () => {
