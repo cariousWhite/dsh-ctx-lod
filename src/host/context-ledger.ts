@@ -2,8 +2,8 @@
  * Read-only context ledger for the current Session surface.
  *
  * The projection is a pure fold over committed Session events. It never writes
- * a Session record: `wire.view` is a compact, client-visible estimate of the
- * context the model currently sees, grouped by ctxlod level and fixed overhead.
+ * a Session record: `wire.view` exposes layer-grouped accounting totals plus
+ * `meterSegments`, the same model-visible context ordered for the user meter.
  */
 
 import { z } from 'zod'
@@ -66,6 +66,24 @@ export interface ContextLedgerLayer {
   readonly cards: readonly ContextLedgerCard[]
 }
 
+/**
+ * One contiguous layer run in model-visible context order. Adjacent
+ * uncompressed system/tools/developer/raw pieces form layer-0 runs at their
+ * real positions; adjacent cards of one LOD level form that level's run.
+ * Content types never split a run, and the Client draws these runs directly.
+ */
+export interface ContextLedgerMeterSegment {
+  readonly key: string
+  readonly layer: number
+  readonly tokens: number
+  /** Surface nodes (or the one tool-schema piece) contributing to this run. */
+  readonly count: number
+  /** Interim S-N cards inside a folded-card run. */
+  readonly interimCount: number
+  readonly firstId?: string
+  readonly lastId?: string
+}
+
 /** JSON-safe value published to every Client attached to this Session. */
 export interface ContextLedgerView {
   readonly version: 1
@@ -76,6 +94,8 @@ export interface ContextLedgerView {
   readonly systemTokens: number
   readonly developerTokens: number
   readonly toolsTokens: number
+  /** Model-visible slices in context order; uncompressed slices are layer 0. */
+  readonly meterSegments: readonly ContextLedgerMeterSegment[]
   /** Existing ctxlod levels in descending order, then LOD0 when it has nodes. */
   readonly layers: readonly ContextLedgerLayer[]
   readonly archivedRawTokens: number
@@ -123,6 +143,16 @@ const contextLedgerLayerSchema = z.object({
   cards: z.array(contextLedgerCardSchema),
 }).strict()
 
+const contextLedgerMeterSegmentSchema = z.object({
+  key: z.string(),
+  layer: nonNegativeInteger,
+  tokens: nonNegativeInteger,
+  count: nonNegativeInteger,
+  interimCount: nonNegativeInteger,
+  firstId: z.string().optional(),
+  lastId: z.string().optional(),
+}).strict()
+
 const contextLedgerViewSchema = z.object({
   version: z.literal(1),
   estimated: z.literal(true),
@@ -131,6 +161,7 @@ const contextLedgerViewSchema = z.object({
   systemTokens: nonNegativeInteger,
   developerTokens: nonNegativeInteger,
   toolsTokens: nonNegativeInteger,
+  meterSegments: z.array(contextLedgerMeterSegmentSchema),
   layers: z.array(contextLedgerLayerSchema),
   archivedRawTokens: nonNegativeInteger,
   surfaceCardTokens: nonNegativeInteger,
@@ -321,6 +352,45 @@ function emptyLayer(level: number): {
 export function contextLedgerView(state: ContextLedgerState): ContextLedgerView {
   const k = finiteNonNegative(state.k) && state.k > 0 ? state.k : 1
   const layers = new Map<number, ReturnType<typeof emptyLayer>>()
+  const meterSegments: ContextLedgerMeterSegment[] = []
+  const toolsTokens = price(state.toolsUnits, k)
+  let toolsPlaced = false
+  const appendMeterPiece = (
+    key: string,
+    layer: number,
+    tokens: number,
+    id?: string,
+    interim = false,
+  ): void => {
+    if (tokens <= 0) return
+    const last = meterSegments[meterSegments.length - 1]
+    if (last !== undefined && last.layer === layer) {
+      meterSegments[meterSegments.length - 1] = {
+        ...last,
+        tokens: last.tokens + tokens,
+        count: last.count + 1,
+        interimCount: last.interimCount + (interim ? 1 : 0),
+        ...(id === undefined ? {} : {
+          ...(last.firstId === undefined ? { firstId: id } : {}),
+          lastId: id,
+        }),
+      }
+      return
+    }
+    meterSegments.push({
+      key,
+      layer,
+      tokens,
+      count: 1,
+      interimCount: interim ? 1 : 0,
+      ...(id === undefined ? {} : { firstId: id, lastId: id }),
+    })
+  }
+  const placeTools = (): void => {
+    if (toolsPlaced || toolsTokens <= 0) return
+    appendMeterPiece('tools', 0, toolsTokens)
+    toolsPlaced = true
+  }
   let systemTokens = 0
   let developerTokens = 0
   let totalTokens = 0
@@ -328,8 +398,18 @@ export function contextLedgerView(state: ContextLedgerState): ContextLedgerView 
   let surfaceCardTokens = 0
 
   for (const node of state.nodes) {
+    // Tool schemas belong to the request header, before the conversation
+    // messages. Leading system messages stay ahead of them in model order.
+    if (node.kind !== 'system') placeTools()
     const tokens = price(node.units, k)
     totalTokens += tokens
+    appendMeterPiece(
+      (node.kind === 'card' ? 'card:' : 'node:') + String(node.seq),
+      node.kind === 'card' ? node.layer : 0,
+      tokens,
+      node.kind === 'card' ? node.id : undefined,
+      node.kind === 'card' && node.interim === true,
+    )
     if (node.kind === 'system') {
       systemTokens += tokens
       continue
@@ -360,7 +440,7 @@ export function contextLedgerView(state: ContextLedgerState): ContextLedgerView 
     }
   }
 
-  const toolsTokens = price(state.toolsUnits, k)
+  placeTools()
   totalTokens += toolsTokens
   const savedTokens = Math.max(0, archivedRawTokens - surfaceCardTokens)
   const savedPercent = archivedRawTokens > 0
@@ -385,6 +465,7 @@ export function contextLedgerView(state: ContextLedgerState): ContextLedgerView 
     systemTokens,
     developerTokens,
     toolsTokens,
+    meterSegments,
     layers: orderedLayers,
     archivedRawTokens,
     surfaceCardTokens,

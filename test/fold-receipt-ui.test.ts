@@ -10,12 +10,14 @@ interface RenderedElement {
 }
 
 /** Run the real browser client entry against the small surface it uses. */
-function createClient(options: { openInitial?: boolean } = {}) {
+function createClient() {
   let loaded: any
   const effects: unknown[] = []
   const slots = new Map<string, any>()
   let definition: any
   let disposed = false
+  let hookCursor = 0
+  let hookStates: unknown[] = []
   const React = {
     createElement(type: any, props: any, ...children: any[]): RenderedElement {
       return {
@@ -23,7 +25,16 @@ function createClient(options: { openInitial?: boolean } = {}) {
         props: { ...(props ?? {}), children: children.length === 1 ? children[0] : children },
       }
     },
-    useState(initial: any) { return [options.openInitial === true ? true : initial, () => {}] },
+    useState(initial: any) {
+      const index = hookCursor++
+      if (!(index in hookStates)) {
+        hookStates[index] = typeof initial === 'function' ? initial() : initial
+      }
+      const setState = (next: any) => {
+        hookStates[index] = typeof next === 'function' ? next(hookStates[index]) : next
+      }
+      return [hookStates[index], setState]
+    },
     useRef(initial: any) { return { current: initial } },
     useEffect() {},
     useCallback(fn: any) { return fn },
@@ -76,7 +87,18 @@ function createClient(options: { openInitial?: boolean } = {}) {
     walk(node.props?.children, out)
   }
 
-  return { plugin, effects, definition, slots, React, walk, isDisposed: () => disposed }
+  function render(component: any, props: any): any[] {
+    hookCursor = 0
+    const out: any[] = []
+    walk(React.createElement(component, props), out)
+    return out
+  }
+
+  return {
+    plugin, effects, definition, slots, React, walk, render,
+    resetHooks() { hookCursor = 0; hookStates = [] },
+    isDisposed: () => disposed,
+  }
 }
 
 function replacement(overrides: Record<string, unknown> = {}): any {
@@ -104,35 +126,24 @@ function replacement(overrides: Record<string, unknown> = {}): any {
 }
 
 describe('formal fold receipt conversation projection', () => {
-  it('registers a read-only Chat node definition and renderer beside the config page', () => {
+  it('registers the read-only Chat receipt and right Session-panel section, but no composer dock entry', () => {
     const client = createClient()
     expect(client.plugin.inject).toEqual(['slots', 'uiConversation'])
     expect(client.definition.kind).toBe('ctxlod-fold-receipt')
     expect(client.definition.target).toBe('chat')
     expect(client.slots.get('conversation.chat.node')?.key).toBe('ctxlod-fold-receipt')
-    expect(client.effects).toHaveLength(2)
-    expect(typeof client.effects[1]).toBe('function')
-    ;(client.effects[1] as () => void)()
-    expect(client.isDisposed()).toBe(true)
-  })
-
-  it('registers a fresh composer-dock stat and a right Session-panel section on rc4', () => {
-    const client = createClient()
-    expect(client.slots.get('conversation.composer.dock')).toMatchObject({
-      name: 'conversation.composer.dock',
-      id: 'ctxlod',
-      order: 2,
-    })
+    expect(client.slots.has('conversation.composer.dock')).toBe(false)
     expect(client.slots.get('conversation.session.panel.section')).toMatchObject({
       name: 'conversation.session.panel.section',
       id: 'ctxlod-context',
       order: 10,
       label: 'LOD 上下文',
     })
-    expect(client.slots.get('conversation.composer.dock')?.component).toBeTypeOf('function')
     expect(client.slots.get('conversation.session.panel.section')?.component).toBeTypeOf('function')
-    // Existing registration shape is untouched: one config page and one Chat node.
-    expect(client.slots.get('conversation.chat.node')?.key).toBe('ctxlod-fold-receipt')
+    expect(client.effects).toHaveLength(2)
+    expect(typeof client.effects[1]).toBe('function')
+    ;(client.effects[1] as () => void)()
+    expect(client.isDisposed()).toBe(true)
   })
 
   it('matches only formal ctxlod replacements, including interim segments and higher LODs', () => {
@@ -231,10 +242,10 @@ describe('formal fold receipt conversation projection', () => {
     expect(oldState.summary.endsWith('…')).toBe(true)
   })
 
-  it('orders delayed fold receipts by their covered range end instead of by commit seq', () => {
+  it('orders delayed fold receipts by their covered turn span instead of asynchronous commit seq', () => {
     const { definition } = createClient()
     // Real observed order: L1-16 committed first at seq 8707, then L1-15 at
-    // 8708. Their covered range ends are 8699 and 8285 respectively.
+    // 8708. Their covered turn spans end at 8699 and 8285 respectively.
     const make = (seq: number, id: string, coveredMinSeq: number, coveredMaxSeq: number) => ({
       ...replacement({
         source: {
@@ -263,6 +274,26 @@ describe('formal fold receipt conversation projection', () => {
     ])
     expect([...states].sort((left, right) => left.anchorSeq - right.anchorSeq).map(state => state.id))
       .toEqual(['L1-15', 'L1-16', 'L1-17'])
+
+    // A higher-level fold follows the last turn it covers, regardless of the
+    // later log seq at which its asynchronous summary happened to commit.
+    const parentEvent = {
+      ...replacement({
+        source: {
+          kind: 'ctxlod-lod2',
+          level: 2,
+          cardId: 'L2-8',
+          summary: 'L2-8 · 覆盖 L1-15~L1-16',
+          coveredMinSeq: 7531,
+          coveredMaxSeq: 8699,
+          sourceSpans: [[7531, 8285], [8298, 8699]],
+        },
+      }),
+      seq: 9800,
+    }
+    const parent = definition.start({}, { event: parentEvent, role: 'start', location: { kind: 'session' } }, {})
+    expect(parent.anchorSeq).toBe(8699)
+
     // Deriving the display anchor is read-only: durable events stay untouched.
     expect(JSON.stringify(events)).toBe(before)
     const state = states[1]!
@@ -289,6 +320,13 @@ function ledgerFixture(overrides: Record<string, unknown> = {}): any {
     systemTokens: 18_000,
     developerTokens: 2_000,
     toolsTokens: 7_000,
+    meterSegments: [
+      { key: 'node:0', layer: 0, tokens: 67_000, count: 4, interimCount: 0 },
+      { key: 'card:8', layer: 1, tokens: 70_000, count: 1, interimCount: 0, firstId: 'L1-2', lastId: 'L1-2' },
+      { key: 'node:9', layer: 0, tokens: 60_000, count: 1, interimCount: 0 },
+      { key: 'card:11', layer: 1, tokens: 10_000, count: 1, interimCount: 1, firstId: 'S2-1', lastId: 'S2-1' },
+      { key: 'card:6', layer: 2, tokens: 13_000, count: 1, interimCount: 0, firstId: 'L2-1', lastId: 'L2-1' },
+    ],
     layers: [
       {
         level: 2, tokens: 13_000, count: 1, interimCount: 0, rawTokens: 300_000,
@@ -311,14 +349,21 @@ function ledgerFixture(overrides: Record<string, unknown> = {}): any {
   }
 }
 
-describe('user-visible LOD accounting UI', () => {
-  it('renders the right Session-panel section with totals, savings, layers, cards and fixed overhead', () => {
+function panelProps(raw: any) {
+  return { useProjection: (key: string) => key === 'ctxlodLayers' ? raw : undefined }
+}
+
+function segmentOf(out: any[], key: string): any {
+  return out.find(item => item?.props?.['data-ctxlod-meter-seg'] === key)
+}
+
+describe('user-visible LOD context meter', () => {
+  it('sizes model-ordered layer slices against the context window and exposes hover/focus details', () => {
     const client = createClient()
-    const component = client.slots.get('conversation.session.panel.section')!.component
-    const out: any[] = []
-    client.walk(client.React.createElement(component, {
-      useProjection: (key: string) => key === 'ctxlodLayers' ? ledgerFixture() : undefined,
-    }), out)
+    const panel = client.slots.get('conversation.session.panel.section')!.component
+    const raw = ledgerFixture()
+    const props = panelProps(raw)
+    let out = client.render(panel, props)
     const root = out.find(item => item?.props?.['data-ctxlod-panel'] !== undefined)
     expect(root).toBeDefined()
     const text = out.filter(item => typeof item === 'string').join('')
@@ -328,111 +373,176 @@ describe('user-visible LOD accounting UI', () => {
     expect(text).toContain('节省 1.21M tokens')
     expect(text).toContain('等效成本估算 ↓ 92.8%')
     expect(text).toContain('已折叠原始 1.3M → 在屏卡片 93K')
-    expect(text).toContain('LOD2')
-    expect(text).toContain('1 张归档卡')
-    expect(text).toContain('LOD1')
-    expect(text).toContain('1 张正式 · 1 张阶段')
-    expect(text).toContain('LOD0')
-    expect(text).toContain('3 项未折叠原文')
-    expect(text).toContain('L2-1 · 13K')
-    expect(text).toContain('L1-2 · 70K')
-    expect(text).toContain('S2-1 · 10K 阶段')
-    expect(text).toContain('系统提示')
-    expect(text).toContain('工具定义')
-    expect(text).toContain('Developer 指令')
-    expect(text).toContain('只读估算 · 仅当前在屏上下文')
+    expect(text).not.toContain('L2-1')
+    expect(text).not.toContain('L1-2')
+    expect(text).not.toContain('S2-1')
+    expect(text).not.toContain('张归档卡')
+    expect(text).not.toContain('未折叠原文')
     expect(JSON.stringify(root)).not.toContain('MODEL-VISIBLE-CARD-BODY')
-    const meter = out.find(item => item?.props?.role === 'img')
-    expect(meter.props['aria-label']).toContain('LOD2 约 13K tokens')
-    expect(meter.props['aria-label']).toContain('工具定义 约 7K tokens')
-    expect(out.some(item => item?.props?.['data-ctxlod-fixed-row'] === 'system')).toBe(true)
+    expect(out.some(item => item?.props?.['data-ctxlod-dialog'] !== undefined)).toBe(false)
+    expect(out.some(item => item?.props?.['data-ctxlod-dock'] !== undefined)).toBe(false)
+
+    const meter = out.find(item => item?.props?.['data-ctxlod-meter'] !== undefined)
+    expect(meter).toBeDefined()
+    expect(meter.props.role).toBe('group')
+    expect(meter.props['aria-label']).toContain('LOD0 · 未压缩上下文 约 67K tokens，占已用上下文 30%，占窗口 6.7%')
+    expect(meter.props['aria-label']).toContain('LOD1 · L1-2 约 70K tokens，占已用上下文 32%，占窗口 7%')
+    expect(meter.props['aria-label']).not.toContain('系统提示')
+    expect(meter.props['aria-label']).not.toContain('工具定义')
+
+    const expected = [
+      ['node:0', 0, 6.7],
+      ['card:8', 6.7, 7],
+      ['node:9', 13.7, 6],
+      ['card:11', 19.7, 1],
+      ['card:6', 20.7, 1.3],
+    ] as const
+    expect(out
+      .filter(item => item?.props?.['data-ctxlod-meter-seg'] !== undefined)
+      .map(item => item.props['data-ctxlod-meter-seg'])).toEqual(expected.map(([key]) => key))
+    let widthSum = 0
+    for (const [key, left, width] of expected) {
+      const segment = segmentOf(out, key)
+      expect(segment, key).toBeDefined()
+      expect(parseFloat(segment.props.style.left)).toBeCloseTo(left, 5)
+      expect(parseFloat(segment.props.style.width)).toBeCloseTo(width, 5)
+      expect(segment.props.tabIndex).toBe(0)
+      widthSum += parseFloat(segment.props.style.width)
+    }
+    // Contiguous uncompressed pieces form one LOD0 run in their real model
+    // order; only folded cards take LOD colors, never content-type colors.
+    for (const key of ['node:0', 'node:9']) {
+      expect(segmentOf(out, key).props.style.background).toBe('var(--dsw-alias-label-tertiary)')
+    }
+    expect(segmentOf(out, 'card:8').props.style.background).not.toBe('var(--dsw-alias-label-tertiary)')
+    expect(segmentOf(out, 'card:6').props.style.background)
+      .not.toBe(segmentOf(out, 'card:8').props.style.background)
+    // Colored fill equals the 22% window occupancy; the rest is the host track.
+    expect(widthSum).toBeCloseTo(22, 5)
+    expect(out.some(item => item?.props?.['data-ctxlod-meter-tip'] !== undefined)).toBe(false)
+
+    // Pointer hover: only the hovered segment is bright, the others dim.
+    segmentOf(out, 'card:8').props.onMouseEnter()
+    out = client.render(panel, props)
+    const tip = out.find(item => item?.props?.['data-ctxlod-meter-tip'] !== undefined)
+    expect(tip).toBeDefined()
+    expect(tip.props.role).toBe('tooltip')
+    expect(tip.props['data-ctxlod-meter-tip']).toBe('card:8')
+    const tipText = out.filter(item => typeof item === 'string').join('')
+    expect(tipText).toContain('LOD1 · L1-2≈70K tokens · 32% 占已用上下文占窗口 7%')
+    expect(tip.props.style.left).toContain('clamp(96px,')
+    expect(segmentOf(out, 'card:8').props.style.opacity).toBe(1)
+    expect(segmentOf(out, 'card:8').props.style.filter).toBe('brightness(1.18)')
+    expect(segmentOf(out, 'card:6').props.style.opacity).toBe(0.35)
+
+    segmentOf(out, 'card:8').props.onMouseLeave()
+    out = client.render(panel, props)
+    expect(out.some(item => item?.props?.['data-ctxlod-meter-tip'] !== undefined)).toBe(false)
+
+    // Keyboard focus works on an uncompressed run and exposes both denominators.
+    segmentOf(out, 'node:0').props.onFocus()
+    out = client.render(panel, props)
+    const focusedTip = out.find(item => item?.props?.['data-ctxlod-meter-tip'] !== undefined)
+    expect(focusedTip.props['data-ctxlod-meter-tip']).toBe('node:0')
+    const focusedText = out.filter(item => typeof item === 'string').join('')
+    expect(focusedText).toContain('LOD0 · 未压缩上下文≈67K tokens · 30% 占已用上下文占窗口 6.7%')
+    segmentOf(out, 'node:0').props.onBlur()
+    out = client.render(panel, props)
+    expect(out.some(item => item?.props?.['data-ctxlod-meter-tip'] !== undefined)).toBe(false)
   })
 
-  it('renders the fourth composer-dock capsule and its portaled detail dialog only when opened', () => {
-    const closed = createClient()
-    const dock = closed.slots.get('conversation.composer.dock')!.component
-    const projection = (key: string) => key === 'ctxlodLayers' ? ledgerFixture() : undefined
-    const closedOut: any[] = []
-    closed.walk(closed.React.createElement(dock, { useProjection: projection }), closedOut)
-    const pill = closedOut.find(item => item?.type === 'button')
-    expect(pill).toBeDefined()
-    expect(pill.props['aria-haspopup']).toBe('dialog')
-    expect(pill.props['aria-expanded']).toBe(false)
-    expect(pill.props['aria-label']).toContain('LOD 累计节省约 1.21M tokens')
-    expect(pill.props['aria-label']).toContain('等效输入成本估算降低 92.8%')
-    const closedText = closedOut.filter(item => typeof item === 'string').join('')
-    expect(closedText).toContain('LOD 省 ')
-    expect(closedText).toContain('1.21M')
-    expect(closedText).toContain('成本估算↓ 92.8%')
-    expect(closedOut.some(item => item?.props?.['data-ctxlod-dialog'] !== undefined)).toBe(false)
+  it('uses used tokens as an explicit fallback when the context window is unknown', () => {
+    const client = createClient()
+    const panel = client.slots.get('conversation.session.panel.section')!.component
+    const raw = ledgerFixture({ contextWindow: undefined })
+    const props = panelProps(raw)
+    let out = client.render(panel, props)
+    const text = out.filter(item => typeof item === 'string').join('')
+    expect(text).toContain('窗口未知')
+    expect(text).not.toContain('/ 1M')
+    expect(text).toContain('—')
+    let sum = 0
+    for (const key of ['node:0', 'card:8', 'node:9', 'card:11', 'card:6']) {
+      sum += parseFloat(segmentOf(out, key).props.style.width)
+    }
+    expect(sum).toBeCloseTo(100, 5)
 
-    const opened = createClient({ openInitial: true })
-    const openedDock = opened.slots.get('conversation.composer.dock')!.component
-    const Portal = (props: any) => opened.React.createElement('div', { 'data-test-portal': '' }, props.children)
-    const openedOut: any[] = []
-    opened.walk(opened.React.createElement(openedDock, {
-      useProjection: projection,
-      useDocumentPortal: () => Portal,
-    }), openedOut)
-    expect(openedOut.some(item => item?.props?.['data-test-portal'] !== undefined)).toBe(true)
-    const dialog = openedOut.find(item => item?.props?.['data-ctxlod-dialog'] !== undefined)
-    expect(dialog).toBeDefined()
-    expect(dialog.props.role).toBe('dialog')
-    expect(dialog.props['aria-label']).toBe('LOD 上下文分层统计')
-    const openedText = openedOut.filter(item => typeof item === 'string').join('')
-    expect(openedText).toContain('LOD 上下文分层')
-    expect(openedText).toContain('仅当前在屏 · 只读估算')
-    expect(openedText).toContain('节省 1.21M tokens')
-    expect(openedText).toContain('等效成本估算 ↓ 92.8%')
-    expect(openedText).toContain('L1-2 · 70K')
-    expect(openedText).toContain('系统提示')
-    expect(openedText).toContain('不代表账单金额')
-    expect(openedText).toContain('不含缓存折扣与模型单价')
-    expect(JSON.stringify(dialog)).not.toContain('MODEL-VISIBLE-CARD-BODY')
+    segmentOf(out, 'card:8').props.onMouseEnter()
+    out = client.render(panel, props)
+    const tip = out.find(item => item?.props?.['data-ctxlod-meter-tip'] !== undefined)
+    expect(tip).toBeDefined()
+    const tipText = out.filter(item => typeof item === 'string').join('')
+    expect(tipText).toContain('LOD1 · L1-2≈70K tokens · 32% 占已用上下文')
+    expect(tipText).not.toContain('占窗口')
+    expect(segmentOf(out, 'card:8').props['aria-label']).not.toContain('占窗口')
+  })
+
+  it('labels a contiguous same-level card run by count without rendering its cards', () => {
+    const client = createClient()
+    const panel = client.slots.get('conversation.session.panel.section')!.component
+    const raw = ledgerFixture({
+      meterSegments: [
+        { key: 'node:0', layer: 0, tokens: 50_000, count: 3, interimCount: 0 },
+        {
+          key: 'card:4', layer: 1, tokens: 100_000, count: 3, interimCount: 1,
+          firstId: 'L1-1', lastId: 'L1-3',
+        },
+        { key: 'node:7', layer: 0, tokens: 70_000, count: 1, interimCount: 0 },
+      ],
+    })
+    const props = panelProps(raw)
+    let out = client.render(panel, props)
+    const text = out.filter(item => typeof item === 'string').join('')
+    expect(text).not.toContain('L1-1')
+    expect(text).not.toContain('L1-3')
+    const run = segmentOf(out, 'card:4')
+    expect(run.props['aria-label']).toContain('LOD1 · 3 张归档卡（含 1 张阶段卡） 约 100K tokens')
+    expect(run.props['aria-label']).toContain('45% 占已用上下文 · 占窗口 10%')
+    run.props.onMouseEnter()
+    out = client.render(panel, props)
+    expect(out.some(item => item?.props?.['data-ctxlod-meter-tip'] === 'card:4')).toBe(true)
+    expect(out.filter(item => typeof item === 'string').join(''))
+      .toContain('LOD1 · 3 张归档卡（含 1 张阶段卡）≈100K tokens · 45% 占已用上下文占窗口 10%')
+  })
+
+  it('clips overflowing usage to the window track and never renders a card list', () => {
+    const client = createClient()
+    const panel = client.slots.get('conversation.session.panel.section')!.component
+    const cards = Array.from({ length: 15 }, (_, index) => ({
+      id: 'L1-' + String(index + 1), seq: index, tokens: 1000, rawTokens: 5000,
+    }))
+    const raw = ledgerFixture({
+      layers: [{ level: 1, tokens: 180_000, count: 15, interimCount: 0, rawTokens: 900_000, cards }],
+      totalTokens: 205_000,
+      contextWindow: 200_000,
+      meterSegments: [
+        { key: 'card:1', layer: 1, tokens: 180_000, count: 1, interimCount: 0, firstId: 'L1-1', lastId: 'L1-1' },
+        { key: 'node:2', layer: 0, tokens: 25_000, count: 2, interimCount: 0 },
+      ],
+    })
+    const out = client.render(panel, panelProps(raw))
+    let widthSum = 0
+    for (const key of ['card:1', 'node:2']) {
+      const segment = segmentOf(out, key)
+      const width = parseFloat(segment.props.style.width)
+      expect(width).toBeGreaterThanOrEqual(0)
+      widthSum += width
+    }
+    expect(widthSum).toBeCloseTo(100, 5)
+    const text = out.filter(item => typeof item === 'string').join('')
+    expect(text).not.toContain('L1-12')
+    expect(text).not.toContain('+3 张')
+    expect(text).not.toContain('15 张归档卡')
   })
 
   it('stays absent until the Host projection exists and defensively ignores malformed values', () => {
     const client = createClient()
     const panel = client.slots.get('conversation.session.panel.section')!.component
-    const dock = client.slots.get('conversation.composer.dock')!.component
     for (const raw of [undefined, null, {}, { version: 1, layers: 'bad' }, { version: 1, totalTokens: -1, layers: [] }]) {
-      const panelOut: any[] = []
-      client.walk(client.React.createElement(panel, { useProjection: () => raw }), panelOut)
-      expect(panelOut).toEqual([])
-      const dockOut: any[] = []
-      client.walk(client.React.createElement(dock, { useProjection: () => raw }), dockOut)
-      expect(dockOut).toEqual([])
+      const out = client.render(panel, panelProps(raw))
+      expect(out).toEqual([])
     }
-    const missingOut: any[] = []
-    client.walk(client.React.createElement(panel, {}), missingOut)
-    expect(missingOut).toEqual([])
-    client.walk(client.React.createElement(dock, {}), missingOut)
-    expect(missingOut).toEqual([])
-  })
-
-  it('caps long card lists without dropping layer totals or fixed-overhead accounting', () => {
-    const client = createClient()
-    const panel = client.slots.get('conversation.session.panel.section')!.component
-    const cards = Array.from({ length: 15 }, (_, index) => ({
-      id: 'L1-' + String(index + 1),
-      seq: index,
-      tokens: 1000,
-      rawTokens: 5000,
-    }))
-    const raw = ledgerFixture({
-      layers: [{ level: 1, tokens: 15_000, count: 15, interimCount: 0, rawTokens: 75_000, cards }],
-      archivedRawTokens: 75_000,
-      surfaceCardTokens: 15_000,
-      savedTokens: 60_000,
-      savedPercent: 80,
-      totalTokens: 42_000,
-    })
-    const out: any[] = []
-    client.walk(client.React.createElement(panel, { useProjection: () => raw }), out)
-    const text = out.filter(item => typeof item === 'string').join('')
-    expect(text).toContain('L1-12 · 1K')
-    expect(text).not.toContain('L1-13 · 1K')
-    expect(text).toContain('+3 张')
-    expect(text).toContain('15 张归档卡')
+    expect(client.render(panel, {})).toEqual([])
+    expect(client.slots.has('conversation.composer.dock')).toBe(false)
   })
 })

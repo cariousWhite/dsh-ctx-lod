@@ -106,6 +106,14 @@ describe('ctxlod context ledger projection', () => {
     expect(view.developerTokens).toBeGreaterThan(0)
     expect(view.layers[0]!.tokens).toBeGreaterThan(0)
     expect(view.totalTokens).toBe(view.systemTokens + view.developerTokens + view.toolsTokens + view.layers[0]!.tokens)
+    expect(view.meterSegments).toEqual([{
+      key: 'node:0',
+      layer: 0,
+      tokens: view.totalTokens,
+      count: 5,
+      interimCount: 0,
+    }])
+    expect(view.meterSegments.reduce((sum, segment) => sum + segment.tokens, 0)).toBe(view.totalTokens)
     expect(parseContextLedgerView(JSON.parse(JSON.stringify(view)))).toEqual(view)
     expect(contextLedgerProjectionDefinition.wire.viewSchema.parse(view)).toEqual(view)
     expect(contextLedgerProjectionDefinition.stateSchema.parse(JSON.parse(JSON.stringify(state)))).toEqual(state)
@@ -168,7 +176,7 @@ describe('ctxlod context ledger projection', () => {
     expect(l2View.contextWindow).toBe(10_000)
   })
 
-  it('groups LOD2, formal LOD1 and interim S cards separately, then LOD0 and fixed overhead', () => {
+  it('keeps layer accounting grouped while publishing meter slices in model-visible order', () => {
     const state = applyAll([
       event(0, 'system/message', { message: { content: [{ type: 'text', text: '系统提示约束' }] } }),
       event(1, 'developer/message', { message: { content: [{ type: 'text', text: 'developer guidance' }] } }),
@@ -237,6 +245,31 @@ describe('ctxlod context ledger projection', () => {
     expect(view.surfaceCardTokens).toBe(20 + 40 + 30)
     expect(view.savedTokens).toBe(4980 + 1160 + 270)
     expect(view.savedPercent).toBe(Math.round(view.savedTokens / view.archivedRawTokens * 1000) / 10)
+    expect(view.meterSegments.map(segment => [
+      segment.key,
+      segment.layer,
+      segment.count,
+      segment.interimCount,
+      segment.firstId ?? null,
+      segment.lastId ?? null,
+    ])).toEqual([
+      ['node:0', 0, 3, 0, null, null],
+      ['card:6', 2, 1, 0, 'L2-1', 'L2-1'],
+      ['card:8', 1, 1, 0, 'L1-2', 'L1-2'],
+      ['node:9', 0, 1, 0, null, null],
+      ['card:11', 1, 1, 1, 'S2-1', 'S2-1'],
+    ])
+    // Leading system/tools/developer pieces coalesce into one LOD0 run at the
+    // start, a later raw node stays at its real in-between position, and cards
+    // form contiguous runs by level only (never by content type).
+    expect(view.meterSegments.map(segment => segment.tokens)).toEqual([
+      view.systemTokens + view.developerTokens + view.toolsTokens,
+      20,
+      40,
+      l0.tokens,
+      30,
+    ])
+    expect(view.meterSegments.reduce((sum, segment) => sum + segment.tokens, 0)).toBe(view.totalTokens)
     expect(parseContextLedgerView(view)).toEqual(view)
   })
 
@@ -277,6 +310,7 @@ describe('ctxlod context ledger projection', () => {
       systemTokens: 0,
       developerTokens: 0,
       toolsTokens: 0,
+      meterSegments: [],
       layers: [],
       archivedRawTokens: 0,
       surfaceCardTokens: 0,
