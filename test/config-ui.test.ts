@@ -65,12 +65,17 @@ function createConfigUi(initialValue: Record<string, unknown>) {
     throw new Error('unexpected browser module: ' + name)
   })
   const service = { get: () => form }
+  const conversation = { events: { register: () => () => {} } }
   plugin.apply({
     get: (name: string) => name === 'configForms' ? service : undefined,
+    uiConversation: conversation,
     effect: (fn: () => unknown) => fn(),
     slots: {
       inject: (_name: string, fn: () => void) => fn(),
-      register: (_config: unknown, component: any) => { registered = component; return () => {} },
+      register: (config: any, component: any) => {
+        if (config?.name === 'plugins.bundle.config') registered = component
+        return () => {}
+      },
     },
   })
 

@@ -1,10 +1,15 @@
 /*
- * Visual configuration page for dsh-ctx-lod.
+ * Client contributions for dsh-ctx-lod: its visual configuration page and the
+ * user-visible receipt for every formal context fold.
  *
  * DSH passes only `{ view: 'page' }` to `plugins.bundle.config`; the page
  * resolves the plugin's form through the supported `configForms` service.
  * Editing uses that form's `mutate` API, so the host validates and persists
  * every change through the normal settings pipeline.
+ *
+ * Fold receipts are a separate, read-only conversation projection. They come
+ * only from already-persisted ctxlod surface replacements and never write an
+ * event, alter a model-visible card, or enter the prompt.
  */
 window.__ModuleLoader__.load({
   id: 'dsh-ctx-lod',
@@ -71,6 +76,23 @@ window.__ModuleLoader__.load({
       link: { padding: '5px 10px', fontSize: '13px', cursor: 'pointer' },
       error: { fontSize: '12px', color: '#d9534f' },
       ok: { fontSize: '12px', color: '#3c9a5f' },
+      receipt: {
+        display: 'flex', flexDirection: 'column', gap: '5px', boxSizing: 'border-box',
+        margin: '6px 0', padding: '10px 14px', lineHeight: 1.55, overflowWrap: 'anywhere',
+        borderRadius: '8px', border: '1px solid var(--dsw-alias-border-l1)',
+        borderLeft: '3px solid var(--dsw-alias-brand-primary)',
+        background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)',
+      },
+      receiptHead: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
+      receiptMark: {
+        fontSize: '10px', fontWeight: 700, letterSpacing: '0.06em',
+        color: 'var(--dsw-alias-brand-primary)',
+      },
+      receiptTitle: { fontSize: '12px', fontWeight: 600 },
+      receiptScope: {
+        marginLeft: 'auto', fontSize: '11px', color: 'var(--dsw-alias-label-secondary)',
+      },
+      receiptBody: { fontSize: '13px', fontVariantNumeric: 'tabular-nums' },
     }
 
     function shapeOf(form) {
@@ -246,8 +268,94 @@ window.__ModuleLoader__.load({
       return h('p', { style: style.hint }, '正在读取插件配置…')
     }
 
+    const FOLD_RECEIPT_KIND = 'ctxlod-fold-receipt'
+    const LOD_SOURCE_KIND = /^ctxlod-lod([1-9]\d*)$/
+
+    /*
+     * Read only the durable receipt already attached to a formal replacement.
+     * Sidecar bricks, prebake tasks, appended messages and unrelated notices
+     * deliberately do not match.
+     */
+    function foldReceiptOf(event) {
+      if (event === null || typeof event !== 'object' || event.type !== 'user/message') return null
+      const op = event.surfaceOp
+      if (op === null || typeof op !== 'object' || op.op !== 'replace') return null
+      const data = event.data
+      const source = data !== null && typeof data === 'object' ? data.source : undefined
+      if (source === null || typeof source !== 'object' || typeof source.kind !== 'string') return null
+      const lod = LOD_SOURCE_KIND.exec(source.kind)
+      const segment = source.kind === 'ctxlod-segment'
+      if (lod === null && !segment) return null
+      const level = segment ? 1 : Number(lod[1])
+      if (!Number.isSafeInteger(level) || level < 1) return null
+      const cardId = segment ? source.segmentId : source.cardId
+      const id = typeof cardId === 'string' && cardId.trim().length > 0
+        ? cardId.trim()
+        : (segment ? 'S' : 'L' + String(level))
+      const raw = typeof source.summary === 'string' ? source.summary.trim().replace(/\s+/g, ' ') : ''
+      // Very old records could store a multi-paragraph model narrative in
+      // `summary`; keep those historical rows compact without rewriting them.
+      const summary = raw.length === 0
+        ? id + ' · 上下文已折叠'
+        : raw.length > 320 ? raw.slice(0, 319) + '…' : raw
+      const seq = Number(event.seq)
+      if (!Number.isSafeInteger(seq) || seq < 0) return null
+      return { id, level, summary, seq }
+    }
+
+    function matchFoldReceipt(event) {
+      const receipt = foldReceiptOf(event)
+      return receipt === null ? null : { id: String(receipt.seq), role: 'start' }
+    }
+
+    const foldReceiptDefinition = {
+      kind: FOLD_RECEIPT_KIND,
+      target: 'chat',
+      match: matchFoldReceipt,
+      start(_context, match) {
+        return foldReceiptOf(match.event)
+      },
+      update(context) {
+        return context.state
+      },
+      buildViewNode(context) {
+        const receipt = context.state
+        if (receipt === null || receipt === undefined) return null
+        return {
+          key: context.key,
+          kind: FOLD_RECEIPT_KIND,
+          id: context.id,
+          target: 'chat',
+          anchorSeq: receipt.seq,
+          location: context.start ? context.start.location : { kind: 'unresolved' },
+          visibility: 'visible',
+          // A fold receipt is outside the turn's collapsible process run.
+          groupTree: 'turn',
+          data: receipt,
+        }
+      },
+    }
+
+    /** Always-visible chat receipt; no controls, data fetching, or session writes. */
+    function FoldReceiptView(props) {
+      const receipt = props && props.node && props.node.data
+      if (receipt === null || typeof receipt !== 'object' || typeof receipt.summary !== 'string') return null
+      return h('div', {
+        style: style.receipt,
+        role: 'note',
+        'aria-label': '上下文折叠统计：' + receipt.summary,
+        'data-ctxlod-receipt': String(receipt.id),
+        'data-ctxlod-level': String(receipt.level),
+      },
+      h('div', { style: style.receiptHead },
+        h('span', { style: style.receiptMark }, 'LOD'),
+        h('strong', { style: style.receiptTitle }, '上下文已折叠'),
+        h('span', { style: style.receiptScope }, '仅界面提示 · 不进入模型上下文')),
+      h('div', { style: style.receiptBody }, receipt.summary))
+    }
+
     return {
-      inject: ['slots'],
+      inject: ['slots', 'uiConversation'],
       apply(ctx) {
         const resolve = () => {
           try { return ctx.get('configForms') || null } catch { return null }
@@ -257,6 +365,13 @@ window.__ModuleLoader__.load({
         ctx.effect(() => () => setForms(null), 'ctxlod: configForms')
         ctx.slots.inject('plugins.bundle.config', () =>
           ctx.slots.register({ name: 'plugins.bundle.config', key: 'dsh-ctx-lod' }, BundleConfig))
+
+        ctx.effect(
+          () => ctx.uiConversation.events.register(foldReceiptDefinition),
+          'ctxlod: fold receipts',
+        )
+        ctx.slots.inject('conversation.chat.node', () =>
+          ctx.slots.register({ name: 'conversation.chat.node', key: FOLD_RECEIPT_KIND }, FoldReceiptView))
       },
     }
   },

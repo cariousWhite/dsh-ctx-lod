@@ -95,8 +95,10 @@ export interface LodCardSourceBase {
   /**
    * Required by the host's `ContextFormed` notice form. New records store a
    * concise, one-line fold receipt here (id, coverage, token ratio, summary
-   * and gravity status) so DSH renders it directly in the collapsed row.
-   * Legacy records may still contain their original summary text.
+   * and gravity status). DSH keeps replacement-surface copies model-only, so
+   * the plugin's Client conversation projection reads this field to render the
+   * separate user-visible receipt card. Legacy records may still contain their
+   * original summary text.
    */
   readonly summary: string
   readonly schemaVersion: 1

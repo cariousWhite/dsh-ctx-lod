@@ -1,4 +1,8 @@
-/** Human-facing, deterministic one-line receipts shown by DSH notice context rows. */
+/**
+ * Deterministic one-line receipts persisted beside a formal fold. The Client
+ * conversation projection renders them as a user-visible receipt card; they
+ * are not part of the model-visible Markdown body.
+ */
 
 export interface FoldNoticeInput {
   readonly level: number
